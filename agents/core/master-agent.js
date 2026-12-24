@@ -337,8 +337,12 @@ class MasterAgent extends EventEmitter {
       try {
         const maker = this.registry.get('maker-quoter');
         const check = maker?.toxicCheck?.();
-        if (check?.shouldCancel) {
-          await this.orchestrator.dispatch({ action: 'cancel-quotes', params: {} });
+        if (!check?.shouldCancel) return;
+        const result = typeof maker.handleToxicCancel === 'function'
+          ? await maker.handleToxicCancel()
+          : await this.orchestrator.dispatch({ action: 'cancel-quotes', params: {} });
+        // One log per incident: actual cancel or clear→active cooldown transition
+        if (result?.shouldLog !== false && !result?.suppressed) {
           this.log(`Toxic jump-cancel: ${JSON.stringify(check.jump || {})}`, 'WARN');
         }
       } catch (err) {
@@ -459,7 +463,7 @@ class MasterAgent extends EventEmitter {
         action: 'refresh-quotes',
         params: {},
       });
-      if (result?.cancelled) {
+      if (result?.cancelled && result?.shouldLog !== false) {
         this.log(`Maker quotes cancelled: ${result.reason}`, 'WARN');
       }
     } catch (err) {

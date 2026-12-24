@@ -16,6 +16,7 @@ const TICK = 0.01;
 const DEFAULT_SUMMARY_LOG_MS = 30000;
 const DEFAULT_FILL_COOLDOWN_MS = 2000;
 const DEFAULT_FILL_LOG_MS = 5000;
+const DEFAULT_TOXIC_CANCEL_COOLDOWN_MS = 2000;
 
 function roundTick(px, tick = TICK) {
   return Math.round(Number(px) / tick) * tick;
@@ -51,6 +52,11 @@ class MakerQuoter extends BaseSkill {
     this.summaryLogMs = DEFAULT_SUMMARY_LOG_MS;
     this.fillCooldownMs = DEFAULT_FILL_COOLDOWN_MS;
     this.fillLogMs = DEFAULT_FILL_LOG_MS;
+    this.toxicCancelCooldownMs = DEFAULT_TOXIC_CANCEL_COOLDOWN_MS;
+    /** @type {number} Global toxic-cancel cooldown until (ms epoch) */
+    this._toxicCooldownUntil = 0;
+    /** @type {Map<string, number>} Per-ticker toxic-cancel cooldown */
+    this._toxicCooldownByTicker = new Map();
 
     this.metrics = {
       quoteCycles: 0,
@@ -87,6 +93,10 @@ class MakerQuoter extends BaseSkill {
       1000,
       Number(context.config.PAPER_FILL_LOG_MS) || DEFAULT_FILL_LOG_MS
     );
+    this.toxicCancelCooldownMs = Math.max(
+      0,
+      Number(context.config.TOXIC_CANCEL_COOLDOWN_MS) || DEFAULT_TOXIC_CANCEL_COOLDOWN_MS
+    );
     const startCash = Number(context.config.PAPER_STARTING_CASH);
     this.paperCash = Number.isFinite(startCash) ? startCash : 300;
   }
@@ -99,6 +109,8 @@ class MakerQuoter extends BaseSkill {
         return this.cancelQuotes(task.params?.ticker);
       case 'toxic-check':
         return this.toxicCheck();
+      case 'toxic-cancel':
+        return this.handleToxicCancel(task.params || {});
       case 'refresh-quotes':
         return this.refreshAll();
       case 'paper-status':
@@ -242,22 +254,108 @@ class MakerQuoter extends BaseSkill {
     return { shouldCancel: should, jump: this.toxic.lastJump(), sigma };
   }
 
+  isToxicCooldownActive(ticker = null, now = Date.now()) {
+    if (now < this._toxicCooldownUntil) return true;
+    if (ticker && (this._toxicCooldownByTicker.get(ticker) || 0) > now) return true;
+    return false;
+  }
+
+  /**
+   * Cancel on toxic jump with per-incident cooldown.
+   * Suppresses duplicate cancels/logs while cooldown is active and quotes
+   * are already flat. Logs only when quotes are actually cancelled or the
+   * cooldown transitions clear → active.
+   */
+  async handleToxicCancel({ ticker = null } = {}) {
+    const check = this.toxicCheck();
+    if (!check.shouldCancel) {
+      return { cancelled: false, shouldLog: false, reason: null, jump: check.jump };
+    }
+
+    const now = Date.now();
+    const inCooldown = this.isToxicCooldownActive(ticker, now);
+    const hadQuotes = ticker
+      ? this.activeQuotes.has(ticker)
+      : this.activeQuotes.size > 0;
+
+    // Duplicate cancel during cooldown with nothing resting — full no-op
+    if (inCooldown && !hadQuotes) {
+      return {
+        cancelled: false,
+        suppressed: true,
+        shouldLog: false,
+        reason: 'toxic_flow',
+        jump: check.jump,
+        cooldownUntil: ticker
+          ? (this._toxicCooldownByTicker.get(ticker) || this._toxicCooldownUntil)
+          : this._toxicCooldownUntil,
+      };
+    }
+
+    // Arm cooldown synchronously so concurrent toxic checks collapse into one incident
+    const wasClear = !inCooldown;
+    const until = now + this.toxicCancelCooldownMs;
+    if (ticker) {
+      this._toxicCooldownByTicker.set(ticker, until);
+    } else {
+      this._toxicCooldownUntil = until;
+      this._toxicCooldownByTicker.clear();
+    }
+
+    let cancelledCount = 0;
+    if (hadQuotes) {
+      const result = await this.cancelQuotes(ticker);
+      cancelledCount = result.cancelled || 0;
+    }
+
+    // Log once per incident: actual cancel, or clear→active transition
+    const shouldLog = wasClear || cancelledCount > 0;
+    if (shouldLog) this._maybeSummaryLog('toxic_cancel');
+
+    return {
+      cancelled: cancelledCount > 0 || wasClear,
+      shouldLog,
+      reason: 'toxic_flow',
+      jump: check.jump,
+      cooldownUntil: until,
+      quotesCancelled: cancelledCount,
+    };
+  }
+
   async refreshAll() {
     if (!this.enabled) return { quoted: 0 };
     this.metrics.quoteCycles += 1;
 
+    const now = Date.now();
+    if (this.isToxicCooldownActive(null, now)) {
+      return {
+        quoted: 0,
+        cancelled: true,
+        reason: 'toxic_flow',
+        cooldown: true,
+        shouldLog: false,
+        jump: this.toxic.lastJump(),
+      };
+    }
+
     const check = this.toxicCheck();
     if (check.shouldCancel) {
-      await this.cancelQuotes();
-      this._maybeSummaryLog('toxic_cancel');
-      return { quoted: 0, cancelled: true, reason: 'toxic_flow', jump: check.jump };
+      const toxic = await this.handleToxicCancel();
+      return {
+        quoted: 0,
+        cancelled: true,
+        reason: 'toxic_flow',
+        jump: check.jump,
+        shouldLog: toxic.shouldLog,
+        cooldownUntil: toxic.cooldownUntil,
+      };
     }
 
     const risk = this.context.registry.get('risk-manager');
     const gate = risk.isTradingAllowed();
     if (!gate.allowed) {
       await this.cancelQuotes();
-      return { quoted: 0, cancelled: true, reason: gate.reason };
+      return { quoted: 0, cancelled: true, reason: gate.reason, shouldLog: true };
     }
 
     const breakers = await risk.execute({ action: 'check-circuit-breakers' });
@@ -637,6 +735,11 @@ class MakerQuoter extends BaseSkill {
 
   async quoteMarket({ ticker }) {
     if (!this.enabled || !ticker) return { quoted: false };
+    const now = Date.now();
+    if (this.isToxicCooldownActive(ticker, now)) {
+      return { quoted: false, reason: 'toxic_cooldown' };
+    }
+
     const orderExecutor = this.context.registry.get('order-executor');
     this.dryRun = !orderExecutor?.canSubmitLive?.();
 
@@ -644,7 +747,6 @@ class MakerQuoter extends BaseSkill {
     const market = state.activeMarkets.find((m) => m.ticker === ticker);
     if (!market) return { quoted: false, reason: 'no_market' };
 
-    const now = Date.now();
     const timeRemainingMs = market.closeTime - now;
     if (timeRemainingMs < 45000) {
       await this.cancelQuotes(ticker);
@@ -907,6 +1009,9 @@ class MakerQuoter extends BaseSkill {
     const client = this.context.registry.get('kalshi-market-data').getClient();
     const tickers = ticker ? [ticker] : [...this.activeQuotes.keys()];
     let cancelled = 0;
+
+    // No-op when there is nothing resting (avoids duplicate cancel spam)
+    if (tickers.length === 0) return { cancelled: 0, noop: true };
 
     for (const t of tickers) {
       const q = this.activeQuotes.get(t);

@@ -16,7 +16,7 @@ class PolymarketPriceFeed extends BaseSkill {
       name: 'polymarket-price-feed',
       description: 'Polymarket prediction contract prices for cross-market arbitrage',
       domain: 'market-data',
-      capabilities: ['get-polymarket-price', 'get-cached-polymarket-price'],
+      capabilities: ['get-polymarket-price', 'get-cached-polymarket-price', 'get-polymarket-status'],
       dependencies: ['state-manager'],
     });
 
@@ -49,6 +49,9 @@ class PolymarketPriceFeed extends BaseSkill {
         return { price: this.feed.getCachedPrice(closeTime) };
       }
 
+      case 'get-polymarket-status':
+        return this.getStatus();
+
       default:
         throw new Error(`Unknown action: ${task.action}`);
     }
@@ -59,6 +62,22 @@ class PolymarketPriceFeed extends BaseSkill {
    */
   getCachedPrice(closeTimeMs) {
     return this.feed ? this.feed.getCachedPrice(closeTimeMs) : null;
+  }
+
+  getStatus() {
+    if (!this.feed?.getStatus) {
+      return {
+        connected: false,
+        transport: 'none',
+        slug: null,
+        bid: null,
+        ask: null,
+        mid: null,
+        updatedAt: null,
+        rateLimitHits: 0,
+      };
+    }
+    return this.feed.getStatus();
   }
 
   async stop() {
