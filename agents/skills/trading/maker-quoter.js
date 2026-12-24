@@ -7,7 +7,7 @@
  */
 
 const BaseSkill = require('../../core/base-skill');
-const { quotePrices } = require('../../../lib/avellaneda-stoikov');
+const { quotePrices, clampPostOnlyQuotes } = require('../../../lib/avellaneda-stoikov');
 const { ToxicFlowGuard } = require('../../../lib/toxic-flow');
 const { buildCreateOrderV2 } = require('../../../lib/kalshi-v2');
 const { effectiveTau } = require('../../../lib/brti-settlement');
@@ -68,6 +68,12 @@ class MakerQuoter extends BaseSkill {
       lastFillLogAt: 0,
       pendingFillLogs: 0,
     };
+    /**
+     * Monotonic book/trade event counter. Resting paper quotes record the
+     * generation at placement and may only fill on a *subsequent* event —
+     * never on the same tick they were posted/repriced (no immediate self-fill).
+     */
+    this._marketEventGeneration = 0;
   }
 
   async initialize(context) {
@@ -375,11 +381,35 @@ class MakerQuoter extends BaseSkill {
   }
 
   /**
+   * Advance market-event generation. Resting quotes placed at generation G
+   * can only fill on events with generation > G.
+   */
+  _nextMarketEvent() {
+    this._marketEventGeneration += 1;
+    return this._marketEventGeneration;
+  }
+
+  _sideFillEligible(quote, side, eventGen) {
+    if (!quote) return false;
+    const restedAt = side === 'bid' ? quote.bidRestGeneration : quote.askRestGeneration;
+    if (!Number.isFinite(restedAt)) return true; // legacy fixtures without generation
+    return eventGen > restedAt;
+  }
+
+  _clampFillPrice(price) {
+    const px = Number(price);
+    if (!Number.isFinite(px)) return null;
+    return Math.max(0.01, Math.min(0.99, roundTick(px, TICK)));
+  }
+
+  /**
    * Event-driven book update: check virtual fills against resting paper quotes.
    * Post-only: bid fills when live ask crosses <= bid; ask fills when live bid >= ask.
+   * Never fills on the same market-event generation the quote was (re)posted.
    */
   onBookUpdate({ ticker, quotes }) {
     if (!this.dryRun || !ticker || !quotes) return { fills: 0 };
+    const eventGen = this._nextMarketEvent();
     const q = this.activeQuotes.get(ticker);
     if (!q) return { fills: 0 };
 
@@ -389,18 +419,22 @@ class MakerQuoter extends BaseSkill {
     const askSize = Number(quotes.yesAsk?.quantity) || 0;
     const bidSize = Number(quotes.yesBid?.quantity) || 0;
 
-    // Resting bid: fill when live best ask crosses through our bid
-    if (Number.isFinite(yesAsk) && Number.isFinite(q.bid) && yesAsk <= q.bid && q.bidRemaining > 0) {
+    // Resting bid: fill when live best ask crosses through our bid (subsequent event only)
+    if (
+      this._sideFillEligible(q, 'bid', eventGen)
+      && Number.isFinite(yesAsk) && Number.isFinite(q.bid) && yesAsk <= q.bid && q.bidRemaining > 0
+    ) {
       const ahead = Math.max(0, q.bidQueue || 0);
       const available = Math.max(0, askSize - ahead * 0.1);
-      const room = this._buyRoom(ticker, q.bid);
+      const fillPx = this._clampFillPrice(q.bid);
+      const room = this._buyRoom(ticker, fillPx);
       const fillSize = Math.min(q.bidRemaining, room, Math.max(0, Math.floor(available || 0)));
-      if (fillSize > 0 && (yesAsk < q.bid || available >= 1)) {
+      if (fillPx != null && fillSize > 0 && (yesAsk < q.bid || available >= 1)) {
         const fill = this._recordVirtualFill({
           ticker,
           side: 'yes',
           action: 'buy',
-          price: q.bid,
+          price: fillPx,
           size: fillSize,
           reason: 'bbo_cross_bid',
           quoteId: q.id,
@@ -419,18 +453,22 @@ class MakerQuoter extends BaseSkill {
       }
     }
 
-    // Resting ask: fill when live best bid crosses through our ask
-    if (Number.isFinite(yesBid) && Number.isFinite(q.ask) && yesBid >= q.ask && q.askRemaining > 0) {
+    // Resting ask: fill when live best bid crosses through our ask (subsequent event only)
+    if (
+      this._sideFillEligible(q, 'ask', eventGen)
+      && Number.isFinite(yesBid) && Number.isFinite(q.ask) && yesBid >= q.ask && q.askRemaining > 0
+    ) {
       const ahead = Math.max(0, q.askQueue || 0);
       const available = Math.max(0, bidSize - ahead * 0.1);
+      const fillPx = this._clampFillPrice(q.ask);
       const room = this._sellRoom(ticker);
       const fillSize = Math.min(q.askRemaining, room, Math.max(0, Math.floor(available || 0)));
-      if (fillSize > 0 && (yesBid > q.ask || available >= 1)) {
+      if (fillPx != null && fillSize > 0 && (yesBid > q.ask || available >= 1)) {
         const fill = this._recordVirtualFill({
           ticker,
           side: 'yes',
           action: 'sell',
-          price: q.ask,
+          price: fillPx,
           size: fillSize,
           reason: 'bbo_cross_ask',
           quoteId: q.id,
@@ -456,6 +494,7 @@ class MakerQuoter extends BaseSkill {
 
   onTrade({ ticker, price, count, side }) {
     if (!this.dryRun || !ticker) return { fills: 0 };
+    const eventGen = this._nextMarketEvent();
     const q = this.activeQuotes.get(ticker);
     if (!q) return { fills: 0 };
     const px = Number(price);
@@ -463,12 +502,13 @@ class MakerQuoter extends BaseSkill {
     if (!Number.isFinite(px) || sz <= 0) return { fills: 0 };
 
     const fills = [];
-    if (q.bidRemaining > 0 && px <= q.bid) {
-      const room = this._buyRoom(ticker, q.bid);
+    if (this._sideFillEligible(q, 'bid', eventGen) && q.bidRemaining > 0 && px <= q.bid) {
+      const fillPx = this._clampFillPrice(q.bid);
+      const room = this._buyRoom(ticker, fillPx);
       const fillSize = Math.min(q.bidRemaining, room, sz);
-      if (fillSize > 0) {
+      if (fillPx != null && fillSize > 0) {
         const fill = this._recordVirtualFill({
-          ticker, side: 'yes', action: 'buy', price: q.bid, size: fillSize,
+          ticker, side: 'yes', action: 'buy', price: fillPx, size: fillSize,
           reason: 'trade_cross_bid', quoteId: q.id, markMid: px,
         });
         if (fill) {
@@ -481,12 +521,13 @@ class MakerQuoter extends BaseSkill {
         }
       }
     }
-    if (q.askRemaining > 0 && px >= q.ask) {
+    if (this._sideFillEligible(q, 'ask', eventGen) && q.askRemaining > 0 && px >= q.ask) {
+      const fillPx = this._clampFillPrice(q.ask);
       const room = this._sellRoom(ticker);
       const fillSize = Math.min(q.askRemaining, room, sz);
-      if (fillSize > 0) {
+      if (fillPx != null && fillSize > 0) {
         const fill = this._recordVirtualFill({
-          ticker, side: 'yes', action: 'sell', price: q.ask, size: fillSize,
+          ticker, side: 'yes', action: 'sell', price: fillPx, size: fillSize,
           reason: 'trade_cross_ask', quoteId: q.id, markMid: px,
         });
         if (fill) {
@@ -758,6 +799,19 @@ class MakerQuoter extends BaseSkill {
     if (!floorStrike || !spot) return { quoted: false, reason: 'missing_spot_or_strike' };
 
     const kalshi = this.context.registry.get('kalshi-market-data');
+    const bookQuotes = kalshi.getWs?.()?.getQuotes?.(ticker);
+    const bestBid = bookQuotes?.yesBid?.price ?? market.yesBid;
+    const bestAsk = bookQuotes?.yesAsk?.price ?? market.yesAsk;
+    const kalshiMid = Number.isFinite(bestBid) && Number.isFinite(bestAsk)
+      ? (bestBid + bestAsk) / 2
+      : (Number.isFinite(bestBid) ? bestBid : (Number.isFinite(bestAsk) ? bestAsk : null));
+
+    const polySkill = this.context.registry.get('polymarket-price-feed');
+    const polyStatus = polySkill?.getArbStatus?.(market.closeTime) || polySkill?.getStatus?.() || null;
+    const polymarketLeadLag = Number.isFinite(polyStatus?.leadLagDelta)
+      ? polyStatus.leadLagDelta
+      : null;
+
     const observed = timeRemainingMs <= 60000
       ? kalshi.getBrtiWindow().count(market.closeTime, 60)
       : 0;
@@ -769,7 +823,8 @@ class MakerQuoter extends BaseSkill {
       timeRemainingMs,
       market.closeTime - market.openTime,
       this.context.registry.get('binance-price-feed').getFeed(),
-      observed
+      observed,
+      { kalshiMid, polymarketLeadLag }
     );
 
     const inventory = this._liveInventory(ticker, state);
@@ -777,7 +832,7 @@ class MakerQuoter extends BaseSkill {
     const sigmaP = Math.max(0.02, Math.min(0.5, fair.remainingSigma * 10 || 0.05));
     const tick = market.priceLevelStructure === 'tapered_deci_cent' ? 0.01 : 0.01;
 
-    const quotes = quotePrices({
+    const rawQuotes = quotePrices({
       pFair: fair.probUp,
       inventory,
       gamma: this.gamma,
@@ -787,9 +842,37 @@ class MakerQuoter extends BaseSkill {
       tick,
     });
 
+    // Strict post_only: never cross the live Kalshi BBO (live + DRY_RUN)
+    const clamped = clampPostOnlyQuotes({
+      bid: rawQuotes.bid,
+      ask: rawQuotes.ask,
+      bestBid,
+      bestAsk,
+      tick,
+    });
+    if (clamped.bid == null && clamped.ask == null) {
+      await this.cancelQuotes(ticker);
+      return {
+        quoted: false,
+        reason: clamped.reason || 'post_only_reject',
+        bestBid,
+        bestAsk,
+        fair: fair.probUp,
+      };
+    }
+
+    const quotes = {
+      ...rawQuotes,
+      bid: clamped.bid,
+      ask: clamped.ask,
+      bidRejected: clamped.bidRejected,
+      askRejected: clamped.askRejected,
+      postOnlyReason: clamped.reason,
+    };
+
     const existing = this.activeQuotes.get(ticker);
-    const bidUnchanged = existing && ticksEqual(existing.bid, quotes.bid, tick);
-    const askUnchanged = existing && ticksEqual(existing.ask, quotes.ask, tick);
+    const bidUnchanged = existing && quotes.bid != null && ticksEqual(existing.bid, quotes.bid, tick);
+    const askUnchanged = existing && quotes.ask != null && ticksEqual(existing.ask, quotes.ask, tick);
 
     // Persist resting quotes across cycles when target prices haven't moved a tick
     if (this.dryRun && existing && bidUnchanged && askUnchanged) {
@@ -797,21 +880,34 @@ class MakerQuoter extends BaseSkill {
       existing.inventory = inventory;
       existing.quoteCycle = this.metrics.quoteCycles;
       // Replenish a fully-filled side only after cooldown + inventory room
-      this._maybeReplenishSide(existing, 'bid', quotes.bid, tick);
-      this._maybeReplenishSide(existing, 'ask', quotes.ask, tick);
+      if (quotes.bid != null) this._maybeReplenishSide(existing, 'bid', quotes.bid, tick);
+      if (quotes.ask != null) this._maybeReplenishSide(existing, 'ask', quotes.ask, tick);
       return { quoted: true, unchanged: true, dryRun: true, quotes };
     }
 
     // Price moved ≥1 tick on at least one side — cancel/repost only moved sides in paper
     if (this.dryRun && existing) {
-      const bookQuotes = kalshi.getWs?.()?.getQuotes?.(ticker);
       let changed = false;
       if (!bidUnchanged) {
-        this._repostSide(existing, 'bid', quotes.bid, bookQuotes);
+        if (quotes.bid == null) {
+          existing.bidRemaining = 0;
+          existing.bidSize = 0;
+          existing.bidOrderId = null;
+          existing.bid = null;
+        } else {
+          this._repostSide(existing, 'bid', quotes.bid, bookQuotes);
+        }
         changed = true;
       }
       if (!askUnchanged) {
-        this._repostSide(existing, 'ask', quotes.ask, bookQuotes);
+        if (quotes.ask == null) {
+          existing.askRemaining = 0;
+          existing.askSize = 0;
+          existing.askOrderId = null;
+          existing.ask = null;
+        } else {
+          this._repostSide(existing, 'ask', quotes.ask, bookQuotes);
+        }
         changed = true;
       }
       existing.pFair = fair.probUp;
@@ -830,80 +926,95 @@ class MakerQuoter extends BaseSkill {
     // Fresh quote (LIVE always cancels+replaces; paper first rest)
     if (!this.dryRun) await this.cancelQuotes(ticker);
 
-    const bidSize = Math.min(
-      this._maxContractsForPrice(quotes.bid),
-      this._buyRoom(ticker, quotes.bid) || this._maxContractsForPrice(quotes.bid)
-    );
-    const askSize = Math.min(
-      this._maxContractsForPrice(quotes.ask),
-      Math.max(1, this._sellRoom(ticker)) // LIVE may short; paper ask size handled in _repostSide
-    );
+    const liveBid = quotes.bid;
+    const liveAsk = quotes.ask;
+    const bidSize = liveBid != null
+      ? Math.min(
+        this._maxContractsForPrice(liveBid),
+        this._buyRoom(ticker, liveBid) || this._maxContractsForPrice(liveBid)
+      )
+      : 0;
+    const askSize = liveAsk != null
+      ? Math.min(
+        this._maxContractsForPrice(liveAsk),
+        Math.max(1, this._sellRoom(ticker))
+      )
+      : 0;
     // For initial paper ask with zero inventory, rest size 0 (no phantom short)
-    const paperAskSize = this.dryRun ? this._sellRoom(ticker) : askSize;
+    const paperAskSize = this.dryRun
+      ? (liveAsk != null ? this._sellRoom(ticker) : 0)
+      : askSize;
     const paperBidSize = this.dryRun
-      ? Math.min(this._maxContractsForPrice(quotes.bid), Math.max(0, this._buyRoom(ticker, quotes.bid)))
+      ? (liveBid != null
+        ? Math.min(this._maxContractsForPrice(liveBid), Math.max(0, this._buyRoom(ticker, liveBid)))
+        : 0)
       : bidSize;
 
     if (this.dryRun && paperBidSize <= 0 && paperAskSize <= 0) {
       return { quoted: false, reason: 'no_inventory_room' };
     }
+    if (!this.dryRun && bidSize <= 0 && askSize <= 0) {
+      return { quoted: false, reason: 'post_only_no_size' };
+    }
 
     const client = kalshi.getClient();
-    const size = this.dryRun ? Math.max(paperBidSize, paperAskSize, 1) : Math.max(1, bidSize);
+    const size = this.dryRun ? Math.max(paperBidSize, paperAskSize, 1) : Math.max(1, bidSize, askSize);
+    const restGen = this._marketEventGeneration;
 
-    const bidIntent = buildCreateOrderV2({
+    const bidIntent = liveBid != null ? buildCreateOrderV2({
       ticker,
       outcomeSide: 'yes',
       action: 'buy',
-      priceDecimal: quotes.bid,
-      count: this.dryRun ? Math.max(1, paperBidSize) : size,
+      priceDecimal: liveBid,
+      count: this.dryRun ? Math.max(1, paperBidSize) : Math.max(1, bidSize || size),
       clientOrderId: `maker-bid-${Date.now()}`,
       postOnly: true,
       timeInForce: 'good_till_canceled',
-    });
-    const askIntent = buildCreateOrderV2({
+    }) : null;
+    const askIntent = liveAsk != null ? buildCreateOrderV2({
       ticker,
       outcomeSide: 'yes',
       action: 'sell',
-      priceDecimal: quotes.ask,
-      count: this.dryRun ? Math.max(1, paperAskSize || 1) : size,
+      priceDecimal: liveAsk,
+      count: this.dryRun ? Math.max(1, paperAskSize || 1) : Math.max(1, askSize || size),
       clientOrderId: `maker-ask-${Date.now()}`,
       postOnly: true,
       timeInForce: 'good_till_canceled',
-    });
+    }) : null;
 
     let bidOrder = null;
     let askOrder = null;
     try {
       if (orderExecutor.canSubmitLive()) {
-        bidOrder = await client.placeOrder(bidIntent);
-        askOrder = await client.placeOrder(askIntent);
+        if (bidIntent && bidSize > 0) bidOrder = await client.placeOrder(bidIntent);
+        if (askIntent && askSize > 0) askOrder = await client.placeOrder(askIntent);
       } else {
-        bidOrder = paperBidSize > 0
+        bidOrder = paperBidSize > 0 && bidIntent
           ? { orderId: `dry-${bidIntent.client_order_id}`, status: 'resting' }
           : { orderId: null, status: 'skipped' };
-        askOrder = paperAskSize > 0
+        askOrder = paperAskSize > 0 && askIntent
           ? { orderId: `dry-${askIntent.client_order_id}`, status: 'resting' }
           : { orderId: null, status: 'skipped' };
       }
 
-      const bookQuotes = kalshi.getWs?.()?.getQuotes?.(ticker);
       const quoteId = `paper-${ticker}`;
       const quoteState = {
         id: quoteId,
         ticker,
-        bidOrderId: bidOrder.orderId || bidOrder.order_id || null,
-        askOrderId: askOrder.orderId || askOrder.order_id || null,
-        bid: quotes.bid,
-        ask: quotes.ask,
-        bidSize: this.dryRun ? paperBidSize : size,
-        askSize: this.dryRun ? paperAskSize : size,
-        bidRemaining: this.dryRun ? paperBidSize : size,
-        askRemaining: this.dryRun ? paperAskSize : size,
+        bidOrderId: bidOrder?.orderId || bidOrder?.order_id || null,
+        askOrderId: askOrder?.orderId || askOrder?.order_id || null,
+        bid: liveBid,
+        ask: liveAsk,
+        bidSize: this.dryRun ? paperBidSize : (bidSize || 0),
+        askSize: this.dryRun ? paperAskSize : (askSize || 0),
+        bidRemaining: this.dryRun ? paperBidSize : (bidSize || 0),
+        askRemaining: this.dryRun ? paperAskSize : (askSize || 0),
         bidQueue: bookQuotes?.yesBid?.quantity || 0,
         askQueue: bookQuotes?.yesAsk?.quantity || 0,
-        bidRestingAt: paperBidSize > 0 ? Date.now() : null,
-        askRestingAt: paperAskSize > 0 ? Date.now() : null,
+        bidRestingAt: paperBidSize > 0 || bidSize > 0 ? Date.now() : null,
+        askRestingAt: paperAskSize > 0 || askSize > 0 ? Date.now() : null,
+        bidRestGeneration: restGen,
+        askRestGeneration: restGen,
         bidCooldownUntil: 0,
         askCooldownUntil: 0,
         pFair: fair.probUp,
@@ -919,14 +1030,14 @@ class MakerQuoter extends BaseSkill {
 
       if (this.dryRun && this.tradingStore) {
         this.tradingStore.savePaperQuote(quoteState);
-        if (quoteState.bidOrderId) {
+        if (quoteState.bidOrderId && bidIntent) {
           this.tradingStore.saveOrder({
             orderId: quoteState.bidOrderId,
             clientOrderId: bidIntent.client_order_id,
             ticker,
             side: 'yes',
             action: 'buy',
-            priceDecimal: quotes.bid,
+            priceDecimal: liveBid,
             contracts: paperBidSize,
             status: 'resting',
             postOnly: true,
@@ -935,14 +1046,14 @@ class MakerQuoter extends BaseSkill {
             closeTime: market.closeTime,
           });
         }
-        if (quoteState.askOrderId) {
+        if (quoteState.askOrderId && askIntent) {
           this.tradingStore.saveOrder({
             orderId: quoteState.askOrderId,
             clientOrderId: askIntent.client_order_id,
             ticker,
             side: 'yes',
             action: 'sell',
-            priceDecimal: quotes.ask,
+            priceDecimal: liveAsk,
             contracts: paperAskSize,
             status: 'resting',
             postOnly: true,
@@ -973,6 +1084,7 @@ class MakerQuoter extends BaseSkill {
     const cooldownKey = isBid ? 'bidCooldownUntil' : 'askCooldownUntil';
     if (quote[remainingKey] > 0) return false;
     if ((quote[cooldownKey] || 0) > Date.now()) return false;
+    if (!Number.isFinite(price)) return false;
     const room = isBid ? this._buyRoom(quote.ticker, price) : this._sellRoom(quote.ticker);
     if (room <= 0) return false;
     this._repostSide(quote, side, price, null);
@@ -981,16 +1093,19 @@ class MakerQuoter extends BaseSkill {
 
   _repostSide(quote, side, price, bookQuotes) {
     const isBid = side === 'bid';
+    if (!Number.isFinite(price)) return;
     const room = isBid
       ? this._buyRoom(quote.ticker, price)
       : this._sellRoom(quote.ticker);
     const size = Math.min(this._maxContractsForPrice(price), room);
+    const restGen = this._marketEventGeneration;
     if (isBid) {
       quote.bid = price;
       quote.bidSize = size;
       quote.bidRemaining = size;
       quote.bidQueue = bookQuotes?.yesBid?.quantity || quote.bidQueue || 0;
       quote.bidRestingAt = size > 0 ? Date.now() : null;
+      quote.bidRestGeneration = restGen;
       quote.bidCooldownUntil = 0;
       quote.bidOrderId = size > 0 ? `dry-maker-bid-${Date.now()}` : null;
     } else {
@@ -999,6 +1114,7 @@ class MakerQuoter extends BaseSkill {
       quote.askRemaining = size;
       quote.askQueue = bookQuotes?.yesAsk?.quantity || quote.askQueue || 0;
       quote.askRestingAt = size > 0 ? Date.now() : null;
+      quote.askRestGeneration = restGen;
       quote.askCooldownUntil = 0;
       quote.askOrderId = size > 0 ? `dry-maker-ask-${Date.now()}` : null;
     }
@@ -1035,3 +1151,4 @@ class MakerQuoter extends BaseSkill {
 module.exports = MakerQuoter;
 module.exports.ticksEqual = ticksEqual;
 module.exports.roundTick = roundTick;
+module.exports.clampPostOnlyQuotes = clampPostOnlyQuotes;
