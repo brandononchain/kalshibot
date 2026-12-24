@@ -38,6 +38,15 @@ const config = {
   PAPER_SUMMARY_LOG_MS: parseInt(process.env.PAPER_SUMMARY_LOG_MS, 10) || 30000,
   PAPER_FILL_COOLDOWN_MS: parseInt(process.env.PAPER_FILL_COOLDOWN_MS, 10) || 2000,
   PAPER_FILL_LOG_MS: parseInt(process.env.PAPER_FILL_LOG_MS, 10) || 5000,
+  PAPER_STARTING_CASH: parseFloat(process.env.PAPER_STARTING_CASH) || 300,
+
+  // Pre-close inventory risk (15m KXBTC15M defaults)
+  NO_NEW_INVENTORY_SECS: parseInt(process.env.NO_NEW_INVENTORY_SECS, 10) || 180,
+  FLATTEN_SECS: parseInt(process.env.FLATTEN_SECS, 10) || 60,
+  FLATTEN_ALLOW_TAKER: process.env.FLATTEN_ALLOW_TAKER !== 'false',
+
+  // Legacy POLY_ARB_* taker — off by default (use Poly WS for lead-lag only)
+  ENABLE_POLY_ARB_TAKER: process.env.ENABLE_POLY_ARB_TAKER === 'true',
 
   SERIES_TICKER: process.env.SERIES_TICKER || 'KXBTC15M',
   SLOT_DURATION: parseInt(process.env.SLOT_DURATION, 10) || 900,
@@ -121,11 +130,12 @@ app.get('/api/status', (req, res) => {
   const state = agent.state;
   const active = state?.activeMarkets?.[0] || null;
   const kalshiCloseMs = active?.closeTime ?? null;
+  const kalshiStrike = active?.floorStrike ?? null;
   let kalshiMid = null;
   if (active && Number.isFinite(active.yesBid) && Number.isFinite(active.yesAsk)) {
     kalshiMid = (active.yesBid + active.yesAsk) / 2;
   }
-  const polymarket = poly?.getStatus?.(kalshiCloseMs, kalshiMid) || {
+  const polymarket = poly?.getStatus?.(kalshiCloseMs, kalshiMid, kalshiStrike) || {
     connected: false,
     transport: 'none',
     slug: null,
@@ -136,6 +146,8 @@ app.get('/api/status', (req, res) => {
     rateLimitHits: 0,
     leadLagDelta: null,
     alignedWindow: false,
+    strikeMatched: false,
+    polyStrike: null,
     arbSpread: null,
   };
   res.json({

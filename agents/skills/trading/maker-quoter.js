@@ -11,12 +11,15 @@ const { quotePrices, clampPostOnlyQuotes } = require('../../../lib/avellaneda-st
 const { ToxicFlowGuard } = require('../../../lib/toxic-flow');
 const { buildCreateOrderV2 } = require('../../../lib/kalshi-v2');
 const { effectiveTau } = require('../../../lib/brti-settlement');
+const { estimateTakerFeeDollars } = require('../../../lib/kalshi-economics');
 
 const TICK = 0.01;
 const DEFAULT_SUMMARY_LOG_MS = 30000;
 const DEFAULT_FILL_COOLDOWN_MS = 2000;
 const DEFAULT_FILL_LOG_MS = 5000;
 const DEFAULT_TOXIC_CANCEL_COOLDOWN_MS = 2000;
+const DEFAULT_NO_NEW_INVENTORY_SECS = 180;
+const DEFAULT_FLATTEN_SECS = 60;
 
 function roundTick(px, tick = TICK) {
   return Math.round(Number(px) / tick) * tick;
@@ -44,7 +47,7 @@ class MakerQuoter extends BaseSkill {
     this.delta = 0.02;
     this.toxic = new ToxicFlowGuard({ sigmaThreshold: 2.5 });
     this.activeQuotes = new Map(); // ticker -> quote state
-    this.inventory = new Map(); // ticker -> { qty, avgEntry, realizedPnL, cash }
+    this.inventory = new Map(); // ticker -> { qty, avgEntry, realizedPnL, cash, closeTime }
     this.enabled = true;
     this.tradingStore = null;
     this.dryRun = true;
@@ -53,6 +56,11 @@ class MakerQuoter extends BaseSkill {
     this.fillCooldownMs = DEFAULT_FILL_COOLDOWN_MS;
     this.fillLogMs = DEFAULT_FILL_LOG_MS;
     this.toxicCancelCooldownMs = DEFAULT_TOXIC_CANCEL_COOLDOWN_MS;
+    this.noNewInventorySecs = DEFAULT_NO_NEW_INVENTORY_SECS;
+    this.flattenSecs = DEFAULT_FLATTEN_SECS;
+    this.flattenAllowTaker = true;
+    /** @type {number} Markets settled via expiry reconciler this process */
+    this.settledMarkets = 0;
     /** @type {number} Global toxic-cancel cooldown until (ms epoch) */
     this._toxicCooldownUntil = 0;
     /** @type {Map<string, number>} Per-ticker toxic-cancel cooldown */
@@ -103,6 +111,16 @@ class MakerQuoter extends BaseSkill {
       0,
       Number(context.config.TOXIC_CANCEL_COOLDOWN_MS) || DEFAULT_TOXIC_CANCEL_COOLDOWN_MS
     );
+    this.noNewInventorySecs = Math.max(
+      0,
+      Number(context.config.NO_NEW_INVENTORY_SECS) || DEFAULT_NO_NEW_INVENTORY_SECS
+    );
+    this.flattenSecs = Math.max(
+      0,
+      Number(context.config.FLATTEN_SECS) || DEFAULT_FLATTEN_SECS
+    );
+    this.flattenAllowTaker = context.config.FLATTEN_ALLOW_TAKER !== false
+      && context.config.FLATTEN_ALLOW_TAKER !== 'false';
     const startCash = Number(context.config.PAPER_STARTING_CASH);
     this.paperCash = Number.isFinite(startCash) ? startCash : 300;
   }
@@ -127,6 +145,8 @@ class MakerQuoter extends BaseSkill {
         return this.markToMid(task.params || {});
       case 'settle-paper':
         return this.settlePaper(task.params || {});
+      case 'reconcile-paper-settlements':
+        return this.reconcilePaperSettlements(task.params || {});
       default:
         throw new Error(`Unknown action: ${task.action}`);
     }
@@ -139,16 +159,44 @@ class MakerQuoter extends BaseSkill {
   _inv(ticker) {
     let row = this.inventory.get(ticker);
     if (!row) {
-      row = { qty: 0, avgEntry: 0, realizedPnL: 0, cash: 0 };
+      row = { qty: 0, avgEntry: 0, realizedPnL: 0, cash: 0, closeTime: null };
       this.inventory.set(ticker, row);
     }
     return row;
   }
 
-  _netInventoryContracts() {
+  /**
+   * Persist Kalshi closeTime on inventory / quote state for expiry settlement.
+   */
+  _touchCloseTime(ticker, closeTime) {
+    const ct = Number(closeTime);
+    if (!ticker || !Number.isFinite(ct) || ct <= 0) return;
+    const inv = this._inv(ticker);
+    inv.closeTime = ct;
+    const q = this.activeQuotes.get(ticker);
+    if (q) q.closeTime = ct;
+  }
+
+  /**
+   * Global inventory for caps — counts only non-expired markets so positions
+   * waiting on Kalshi `finalized` never block the next 15m window.
+   */
+  _netInventoryContracts({ includeExpired = false, now = Date.now() } = {}) {
     let net = 0;
-    for (const row of this.inventory.values()) net += row.qty;
+    for (const row of this.inventory.values()) {
+      if (!(row.qty > 0)) continue;
+      if (!includeExpired && Number.isFinite(row.closeTime) && row.closeTime <= now) continue;
+      net += row.qty;
+    }
     return net;
+  }
+
+  _expiredPendingCount(now = Date.now()) {
+    let n = 0;
+    for (const row of this.inventory.values()) {
+      if (row.qty > 0 && Number.isFinite(row.closeTime) && row.closeTime <= now) n += 1;
+    }
+    return n;
   }
 
   _maxContractsForPrice(price) {
@@ -214,6 +262,7 @@ class MakerQuoter extends BaseSkill {
   }
 
   getPaperStatus() {
+    const now = Date.now();
     const active = [...this.activeQuotes.entries()].map(([ticker, q]) => ({
       ticker,
       bid: q.bid,
@@ -224,6 +273,7 @@ class MakerQuoter extends BaseSkill {
       askRemaining: q.askRemaining,
       pFair: q.pFair,
       inventory: this._inv(ticker).qty,
+      closeTime: q.closeTime ?? this._inv(ticker).closeTime ?? null,
       updatedAt: q.updatedAt,
       mode: 'DRY_RUN',
     }));
@@ -236,12 +286,16 @@ class MakerQuoter extends BaseSkill {
       quoteCycles: this.metrics.quoteCycles,
       quotesPlaced: this.metrics.quotesPlaced,
       virtualFills: this.metrics.virtualFills || storeStats.fills,
-      netInventory: this._netInventoryContracts(),
+      netInventory: this._netInventoryContracts({ now }),
+      expiredPendingSettlement: this._expiredPendingCount(now),
+      settledMarkets: this.settledMarkets,
       inventory: Object.fromEntries(
         [...this.inventory.entries()].map(([t, r]) => [t, {
           qty: r.qty,
           avgEntry: r.avgEntry,
           realizedPnL: r.realizedPnL,
+          closeTime: r.closeTime ?? null,
+          expired: Number.isFinite(r.closeTime) && r.closeTime <= now && r.qty > 0,
         }])
       ),
       paperCash: this.paperCash,
@@ -371,13 +425,36 @@ class MakerQuoter extends BaseSkill {
     }
 
     const state = this.context.registry.get('state-manager').botState;
+
+    // Track closeTimes + settle/cancel expired paper positions every quote cycle
+    for (const market of state.activeMarkets || []) {
+      if (market?.ticker && market.closeTime) this._touchCloseTime(market.ticker, market.closeTime);
+    }
+    let paperSettle = null;
+    if (this.dryRun) {
+      paperSettle = await this.reconcilePaperSettlements({ now });
+    }
+
+    const activeTickers = new Set((state.activeMarkets || []).map((m) => m.ticker));
+    for (const ticker of [...this.activeQuotes.keys()]) {
+      const closeTime = this.activeQuotes.get(ticker)?.closeTime
+        ?? this.inventory.get(ticker)?.closeTime;
+      if (!activeTickers.has(ticker) || (Number.isFinite(closeTime) && closeTime <= now)) {
+        await this.cancelQuotes(ticker);
+      }
+    }
+
     let quoted = 0;
     for (const market of state.activeMarkets) {
       const result = await this.quoteMarket({ ticker: market.ticker });
       if (result.quoted) quoted++;
     }
     this._maybeSummaryLog('refresh');
-    return { quoted, quoteCycles: this.metrics.quoteCycles };
+    return {
+      quoted,
+      quoteCycles: this.metrics.quoteCycles,
+      paperSettle,
+    };
   }
 
   /**
@@ -696,9 +773,9 @@ class MakerQuoter extends BaseSkill {
   }
 
   /**
-   * Settle paper inventory at expiry (0 or 1) against floor_strike/BRTI outcome.
+   * Settle paper inventory at expiry (0 or 1) against Kalshi result / BRTI outcome.
    */
-  settlePaper({ ticker, settlementPrice }) {
+  settlePaper({ ticker, settlementPrice, result = null }) {
     const settle = Number(settlementPrice);
     if (!ticker || !Number.isFinite(settle)) {
       return { settled: false, reason: 'bad_args' };
@@ -706,6 +783,10 @@ class MakerQuoter extends BaseSkill {
     const inv = this._inv(ticker);
     if (inv.qty === 0) {
       this.activeQuotes.delete(ticker);
+      if (this.tradingStore) {
+        const qid = `paper-${ticker}`;
+        try { this.tradingStore.removePaperQuote(qid); } catch (_) { /* ignore */ }
+      }
       return { settled: true, pnl: 0, qty: 0 };
     }
     const pnl = (settle - inv.avgEntry) * inv.qty;
@@ -717,6 +798,13 @@ class MakerQuoter extends BaseSkill {
     inv.avgEntry = 0;
     this.activeQuotes.delete(ticker);
     if (this.tradingStore) {
+      try { this.tradingStore.removePaperQuote(`paper-${ticker}`); } catch (_) { /* ignore */ }
+    }
+    const resultSide = result === 'yes' || result === 'no'
+      ? result
+      : (settle >= 0.5 ? 'yes' : 'no');
+    const reason = resultSide === 'yes' ? 'expiry_settlement_yes' : 'expiry_settlement_no';
+    if (this.tradingStore) {
       this.tradingStore.recordPaperFill({
         mode: 'DRY_RUN',
         ticker,
@@ -725,12 +813,135 @@ class MakerQuoter extends BaseSkill {
         price: settle,
         size: qty,
         pnl,
-        reason: 'settlement',
+        reason,
         filledAt: Date.now(),
       });
     }
+    this.settledMarkets += 1;
+    this.metrics.lastChangeAt = Date.now();
     this._maybeSummaryLog('settlement');
-    return { settled: true, pnl, qty, settlementPrice: settle };
+    return { settled: true, pnl, qty, settlementPrice: settle, result: resultSide, reason };
+  }
+
+  /**
+   * DRY_RUN reconciler: settle expired paper positions via Kalshi V2 market
+   * status/result, clear stale quotes, and free the global inventory cap.
+   */
+  async reconcilePaperSettlements({ now = Date.now() } = {}) {
+    if (!this.dryRun) return { checked: 0, settled: 0, pending: 0 };
+
+    const state = this.context?.registry?.get?.('state-manager')?.botState;
+    for (const market of state?.activeMarkets || []) {
+      if (market?.ticker && market.closeTime) this._touchCloseTime(market.ticker, market.closeTime);
+    }
+
+    // Cancel quotes on expired markets immediately (do not wait for finalized)
+    for (const [ticker, q] of [...this.activeQuotes.entries()]) {
+      const closeTime = q.closeTime ?? this.inventory.get(ticker)?.closeTime;
+      if (Number.isFinite(closeTime) && closeTime <= now) {
+        await this.cancelQuotes(ticker);
+      }
+    }
+
+    const kalshi = this.context?.registry?.get?.('kalshi-market-data');
+    const client = kalshi?.getClient?.();
+    const results = [];
+    let settled = 0;
+
+    for (const [ticker, inv] of [...this.inventory.entries()]) {
+      if (!(inv.qty > 0)) continue;
+      const closeTime = inv.closeTime;
+      const expired = Number.isFinite(closeTime) && closeTime <= now;
+      if (!expired) continue;
+
+      if (!client?.fetchMarket) {
+        results.push({ ticker, settled: false, reason: 'no_client' });
+        continue;
+      }
+
+      try {
+        const market = await client.fetchMarket(ticker);
+        const status = String(market?.status || '').toLowerCase();
+        const result = String(market?.result || '').toLowerCase();
+        const done = result === 'yes' || result === 'no'
+          || status === 'finalized'
+          || status === 'settled';
+        if (!done || (result !== 'yes' && result !== 'no')) {
+          results.push({
+            ticker,
+            settled: false,
+            reason: 'not_settled_yet',
+            status: market?.status ?? null,
+            result: market?.result ?? null,
+          });
+          continue;
+        }
+        const settlementPrice = result === 'yes' ? 1 : 0;
+        const out = this.settlePaper({ ticker, settlementPrice, result });
+        if (out.settled && out.qty > 0) settled += 1;
+        results.push({ ticker, ...out });
+      } catch (err) {
+        results.push({ ticker, settled: false, reason: err.message });
+      }
+    }
+
+    return {
+      checked: results.length,
+      settled,
+      pending: this._expiredPendingCount(now),
+      results,
+    };
+  }
+
+  /**
+   * DRY_RUN pre-close flatten: taker exit at bestBid minus estimated fee.
+   */
+  async _flattenPaperInventory(ticker, { bestBid, reason = 'pre_close_flatten' } = {}) {
+    const inv = this._inv(ticker);
+    if (!(inv.qty > 0)) {
+      await this.cancelQuotes(ticker);
+      return { flattened: true, qty: 0, reason: 'already_flat' };
+    }
+    const px = Number(bestBid);
+    if (!Number.isFinite(px) || px < 0.01) {
+      return { flattened: false, qty: inv.qty, reason: 'no_bid' };
+    }
+    const qty = inv.qty;
+    const feeRate = this.context?.config?.KALSHI_TAKER_FEE_RATE ?? 0.07;
+    const fee = estimateTakerFeeDollars(px, qty, feeRate, 1);
+    const feeSafe = Number.isFinite(fee) ? fee : 0;
+    const realizedDelta = (px - inv.avgEntry) * qty - feeSafe;
+    inv.realizedPnL += realizedDelta;
+    this.metrics.realizedPnL += realizedDelta;
+    this.paperCash += qty * px - feeSafe;
+    inv.cash += qty * px - feeSafe;
+    inv.qty = 0;
+    inv.avgEntry = 0;
+    this.metrics.virtualFills += 1;
+    this.metrics.lastChangeAt = Date.now();
+    await this.cancelQuotes(ticker);
+    if (this.tradingStore) {
+      this.tradingStore.recordPaperFill({
+        mode: 'DRY_RUN',
+        ticker,
+        side: 'yes',
+        action: 'sell',
+        price: px,
+        size: qty,
+        pnl: realizedDelta,
+        reason,
+        filledAt: Date.now(),
+      });
+    }
+    this._maybeSummaryLog('pre_close_flatten');
+    return {
+      flattened: true,
+      qty,
+      price: px,
+      fee: feeSafe,
+      pnl: realizedDelta,
+      reason,
+    };
   }
 
   /**
@@ -788,26 +999,57 @@ class MakerQuoter extends BaseSkill {
     const market = state.activeMarkets.find((m) => m.ticker === ticker);
     if (!market) return { quoted: false, reason: 'no_market' };
 
-    const timeRemainingMs = market.closeTime - now;
-    if (timeRemainingMs < 45000) {
-      await this.cancelQuotes(ticker);
-      return { quoted: false, reason: 'too_close_to_expiry' };
-    }
+    this._touchCloseTime(ticker, market.closeTime);
 
-    const floorStrike = state.marketOpenPrices[ticker] || market.floorStrike;
-    const spot = state.btcPrice.coinbase || state.btcPrice.binance;
-    if (!floorStrike || !spot) return { quoted: false, reason: 'missing_spot_or_strike' };
+    const timeRemainingMs = market.closeTime - now;
+    const secondsUntilClose = timeRemainingMs / 1000;
+    const noNewSecs = this.noNewInventorySecs;
+    const flattenSecs = this.flattenSecs;
 
     const kalshi = this.context.registry.get('kalshi-market-data');
     const bookQuotes = kalshi.getWs?.()?.getQuotes?.(ticker);
     const bestBid = bookQuotes?.yesBid?.price ?? market.yesBid;
     const bestAsk = bookQuotes?.yesAsk?.price ?? market.yesAsk;
+    const inventory = this._liveInventory(ticker, state);
+
+    // Flatten window: actively exit remaining inventory (DRY_RUN taker at bestBid)
+    if (secondsUntilClose <= flattenSecs) {
+      if (inventory > 0) {
+        if (this.dryRun && this.flattenAllowTaker) {
+          const flat = await this._flattenPaperInventory(ticker, { bestBid });
+          return {
+            quoted: false,
+            reason: 'pre_close_flatten',
+            ...flat,
+          };
+        }
+        // Live / taker-disabled: fall through to aggressive ask-only unwind below
+      } else {
+        await this.cancelQuotes(ticker);
+        return { quoted: false, reason: 'pre_close_flat' };
+      }
+    }
+
+    // No-new-inventory window: stop YES bids; ask-only when holding
+    if (secondsUntilClose <= noNewSecs && inventory <= 0) {
+      await this.cancelQuotes(ticker);
+      return { quoted: false, reason: 'pre_close_no_inventory' };
+    }
+
+    const askOnly = secondsUntilClose <= noNewSecs && inventory > 0;
+
+    const floorStrike = state.marketOpenPrices[ticker] || market.floorStrike;
+    const spot = state.btcPrice?.coinbase || state.btcPrice?.binance;
+    if (!floorStrike || !spot) return { quoted: false, reason: 'missing_spot_or_strike' };
+
     const kalshiMid = Number.isFinite(bestBid) && Number.isFinite(bestAsk)
       ? (bestBid + bestAsk) / 2
       : (Number.isFinite(bestBid) ? bestBid : (Number.isFinite(bestAsk) ? bestAsk : null));
 
     const polySkill = this.context.registry.get('polymarket-price-feed');
-    const polyStatus = polySkill?.getArbStatus?.(market.closeTime) || polySkill?.getStatus?.() || null;
+    const polyStatus = polySkill?.getArbStatus?.(market.closeTime, kalshiMid, floorStrike)
+      || polySkill?.getStatus?.()
+      || null;
     const polymarketLeadLag = Number.isFinite(polyStatus?.leadLagDelta)
       ? polyStatus.leadLagDelta
       : null;
@@ -827,7 +1069,6 @@ class MakerQuoter extends BaseSkill {
       { kalshiMid, polymarketLeadLag }
     );
 
-    const inventory = this._liveInventory(ticker, state);
     const tau = effectiveTau(timeRemainingMs / 1000, { observedPrints: observed }) / 900;
     const sigmaP = Math.max(0.02, Math.min(0.5, fair.remainingSigma * 10 || 0.05));
     const tick = market.priceLevelStructure === 'tapered_deci_cent' ? 0.01 : 0.01;
@@ -835,16 +1076,30 @@ class MakerQuoter extends BaseSkill {
     const rawQuotes = quotePrices({
       pFair: fair.probUp,
       inventory,
-      gamma: this.gamma,
+      // Boost inventory skew in the pre-close ask-only window
+      gamma: askOnly ? this.gamma * (1 + Math.min(3, (noNewSecs - secondsUntilClose) / Math.max(1, noNewSecs))) : this.gamma,
       sigmaP,
-      tau: Math.max(tau, 0.01),
+      tau: Math.max(tau, askOnly ? 0.05 : 0.01),
       delta: this.delta,
       tick,
     });
 
+    if (askOnly) {
+      // Progressively tighten ask toward bestBid + tick (still post_only)
+      const span = Math.max(1, noNewSecs - flattenSecs);
+      const urgency = Math.min(1, Math.max(0, (noNewSecs - secondsUntilClose) / span));
+      const floorAsk = Number.isFinite(bestBid) ? bestBid + tick : tick;
+      if (Number.isFinite(rawQuotes.ask)) {
+        rawQuotes.ask = roundTick(rawQuotes.ask * (1 - urgency) + floorAsk * urgency, tick);
+      } else {
+        rawQuotes.ask = roundTick(floorAsk, tick);
+      }
+      rawQuotes.bid = null;
+    }
+
     // Strict post_only: never cross the live Kalshi BBO (live + DRY_RUN)
     const clamped = clampPostOnlyQuotes({
-      bid: rawQuotes.bid,
+      bid: askOnly ? null : rawQuotes.bid,
       ask: rawQuotes.ask,
       bestBid,
       bestAsk,
@@ -871,18 +1126,34 @@ class MakerQuoter extends BaseSkill {
     };
 
     const existing = this.activeQuotes.get(ticker);
-    const bidUnchanged = existing && quotes.bid != null && ticksEqual(existing.bid, quotes.bid, tick);
-    const askUnchanged = existing && quotes.ask != null && ticksEqual(existing.ask, quotes.ask, tick);
+    // Entering ask-only: clear any resting bid before treating quotes as unchanged
+    if (this.dryRun && existing && askOnly && (existing.bid != null || existing.bidRemaining > 0)) {
+      existing.bid = null;
+      existing.bidRemaining = 0;
+      existing.bidSize = 0;
+      existing.bidOrderId = null;
+      existing.askOnly = true;
+      existing.closeTime = market.closeTime;
+      if (this.tradingStore) this.tradingStore.savePaperQuote({ ...existing, mode: 'DRY_RUN' });
+    }
+    const bidUnchanged = existing
+      && ((quotes.bid == null && existing.bid == null)
+        || (quotes.bid != null && ticksEqual(existing.bid, quotes.bid, tick)));
+    const askUnchanged = existing
+      && ((quotes.ask == null && existing.ask == null)
+        || (quotes.ask != null && ticksEqual(existing.ask, quotes.ask, tick)));
 
     // Persist resting quotes across cycles when target prices haven't moved a tick
     if (this.dryRun && existing && bidUnchanged && askUnchanged) {
       existing.pFair = fair.probUp;
       existing.inventory = inventory;
+      existing.closeTime = market.closeTime;
+      existing.askOnly = Boolean(askOnly);
       existing.quoteCycle = this.metrics.quoteCycles;
       // Replenish a fully-filled side only after cooldown + inventory room
-      if (quotes.bid != null) this._maybeReplenishSide(existing, 'bid', quotes.bid, tick);
+      if (quotes.bid != null && !askOnly) this._maybeReplenishSide(existing, 'bid', quotes.bid, tick);
       if (quotes.ask != null) this._maybeReplenishSide(existing, 'ask', quotes.ask, tick);
-      return { quoted: true, unchanged: true, dryRun: true, quotes };
+      return { quoted: true, unchanged: true, dryRun: true, quotes, askOnly: Boolean(askOnly) };
     }
 
     // Price moved ≥1 tick on at least one side — cancel/repost only moved sides in paper
@@ -912,6 +1183,8 @@ class MakerQuoter extends BaseSkill {
       }
       existing.pFair = fair.probUp;
       existing.inventory = inventory;
+      existing.closeTime = market.closeTime;
+      existing.askOnly = Boolean(askOnly);
       existing.updatedAt = Date.now();
       existing.quoteCycle = this.metrics.quoteCycles;
       if (changed) {
@@ -920,7 +1193,15 @@ class MakerQuoter extends BaseSkill {
         if (this.tradingStore) this.tradingStore.savePaperQuote({ ...existing, mode: 'DRY_RUN' });
       }
       this._maybeSummaryLog('quote_amend');
-      return { quoted: true, amended: true, dryRun: true, quotes, fair: fair.probUp, inventory };
+      return {
+        quoted: true,
+        amended: true,
+        dryRun: true,
+        quotes,
+        fair: fair.probUp,
+        inventory,
+        askOnly: Boolean(askOnly),
+      };
     }
 
     // Fresh quote (LIVE always cancels+replaces; paper first rest)
@@ -1001,6 +1282,7 @@ class MakerQuoter extends BaseSkill {
       const quoteState = {
         id: quoteId,
         ticker,
+        closeTime: market.closeTime,
         bidOrderId: bidOrder?.orderId || bidOrder?.order_id || null,
         askOrderId: askOrder?.orderId || askOrder?.order_id || null,
         bid: liveBid,
@@ -1023,6 +1305,7 @@ class MakerQuoter extends BaseSkill {
         quoteCycle: this.metrics.quoteCycles,
         mode: 'DRY_RUN',
         status: 'resting',
+        askOnly: Boolean(askOnly),
       };
       this.activeQuotes.set(ticker, quoteState);
       this.metrics.quotesPlaced += 1;
@@ -1071,6 +1354,7 @@ class MakerQuoter extends BaseSkill {
         quotes,
         fair: fair.probUp,
         inventory,
+        askOnly: Boolean(askOnly),
       };
     } catch (err) {
       await this.cancelQuotes(ticker);
