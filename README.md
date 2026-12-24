@@ -118,7 +118,9 @@ npm run capture:maker -- data/captures/...
 
 Capture defaults: gzip (`.jsonl.gz`), lean `derived_quote` (BBO + top-3, throttled), directory cap `CAPTURE_MAX_DIR_MB=2048`, and US spot feeds (Coinbase + Binance.US; set `CAPTURE_BINANCE_GLOBAL=true` only if you need global Binance). Capture never places or cancels orders.
 
-In `DRY_RUN`, maker paper quotes and virtual fills persist to SQLite (`mode='DRY_RUN'`) and are exposed on `GET /api/status`.
+In `DRY_RUN`, maker paper quotes and virtual fills persist to SQLite (`mode='DRY_RUN'`) and are exposed on `GET /api/status`. That status payload also includes a live `polymarket` object (`connected`, `transport` `ws`|`rest`|`none`, BBO, `rateLimitHits`).
+
+Polymarket US is **read-only**: when `POLYMARKET_US_KEY_ID` + `POLYMARKET_US_SECRET_KEY` are set, the bot and capture prefer the markets WebSocket for sub-second BBO and fall back to polite REST polling (with 429 backoff) if the socket is down.
 
 ---
 
@@ -144,9 +146,13 @@ See `.env.example` for the full list. Important knobs:
 | `MAX_NET_INVENTORY` | `45` | Across open markets |
 | `DAILY_LOSS_LIMIT` | `24` | UTC day stop |
 | `AS_GAMMA` / `AS_DELTA` | `0.1` / `0.02` | Maker skew / half-spread |
+| `TOXIC_CANCEL_COOLDOWN_MS` | `2000` | Suppress duplicate toxic jump-cancel / re-quote |
 | `POLYMARKET_US_GATEWAY` | `https://gateway.polymarket.us` | Cross-venue prior (5m UTC CPC slug) |
-| `POLYMARKET_POLL_MS` | `3000` | Bot Polymarket US BBO poll interval |
-| `CAPTURE_POLYMARKET_POLL_MS` | `5000` | Capture-process Polymarket poll interval |
+| `POLYMARKET_US_KEY_ID` | — | Polymarket US API key id (enables read-only WS) |
+| `POLYMARKET_US_SECRET_KEY` | — | Ed25519 secret (base64 seed/key or PKCS#8 PEM) |
+| `POLYMARKET_US_WS_URL` | `wss://api.polymarket.us/v1/ws/markets` | Read-only markets WebSocket |
+| `POLYMARKET_POLL_MS` | `5000` | Bot REST fallback BBO poll interval |
+| `CAPTURE_POLYMARKET_POLL_MS` | `10000` | Capture REST fallback poll interval |
 | `PAPER_SUMMARY_LOG_MS` | `30000` | Min interval between DRY_RUN summary logs |
 | `QUOTE_COALESCE_MS` | `50` | Event-driven maker/toxic micro-batch |
 | `CAPTURE_GZIP` | `true` | Write `.jsonl.gz` captures |

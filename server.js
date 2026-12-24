@@ -28,7 +28,10 @@ const config = {
   KALSHI_WS_URL: process.env.KALSHI_WS_URL || 'wss://api.elections.kalshi.com/trade-api/ws/v2',
 
   POLYMARKET_US_GATEWAY: process.env.POLYMARKET_US_GATEWAY || 'https://gateway.polymarket.us',
-  POLYMARKET_POLL_MS: parseInt(process.env.POLYMARKET_POLL_MS, 10) || 3000,
+  POLYMARKET_US_WS_URL: process.env.POLYMARKET_US_WS_URL || 'wss://api.polymarket.us/v1/ws/markets',
+  POLYMARKET_US_KEY_ID: process.env.POLYMARKET_US_KEY_ID || '',
+  POLYMARKET_US_SECRET_KEY: process.env.POLYMARKET_US_SECRET_KEY || '',
+  POLYMARKET_POLL_MS: parseInt(process.env.POLYMARKET_POLL_MS, 10) || 5000,
   // Legacy international endpoints kept only for optional tooling — trading uses US gateway
   POLYMARKET_GAMMA_API: process.env.POLYMARKET_GAMMA_API || 'https://gamma-api.polymarket.com',
   POLYMARKET_CLOB_API: process.env.POLYMARKET_CLOB_API || 'https://clob.polymarket.com',
@@ -74,6 +77,7 @@ const config = {
   AS_GAMMA: parseFloat(process.env.AS_GAMMA) || 0.1,
   AS_DELTA: parseFloat(process.env.AS_DELTA) || 0.02,
   TOXIC_SIGMA_THRESHOLD: parseFloat(process.env.TOXIC_SIGMA_THRESHOLD) || 2.5,
+  TOXIC_CANCEL_COOLDOWN_MS: parseInt(process.env.TOXIC_CANCEL_COOLDOWN_MS, 10) || 2000,
   SIGMA_FLOOR: parseFloat(process.env.SIGMA_FLOOR) || 1e-4,
 
   DASHBOARD_TOKEN: process.env.DASHBOARD_TOKEN || '',
@@ -113,6 +117,17 @@ app.get('/api/status', (req, res) => {
   const maker = agent.registry.get('maker-quoter');
   const paper = maker?.getPaperStatus?.() || null;
   const kalshi = agent.registry.get('kalshi-market-data');
+  const poly = agent.registry.get('polymarket-price-feed');
+  const polymarket = poly?.getStatus?.() || {
+    connected: false,
+    transport: 'none',
+    slug: null,
+    bid: null,
+    ask: null,
+    mid: null,
+    updatedAt: null,
+    rateLimitHits: 0,
+  };
   res.json({
     status: 'ok',
     uptime: process.uptime(),
@@ -122,6 +137,7 @@ app.get('/api/status', (req, res) => {
     bindHost: BIND_HOST,
     seriesTicker: config.SERIES_TICKER,
     wsHealthy: Boolean(kalshi?.getWs?.()?.isHealthy?.()),
+    polymarket,
     paper,
   });
 });

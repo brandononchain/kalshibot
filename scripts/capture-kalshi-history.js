@@ -23,6 +23,10 @@ const {
   parseBboPayload,
   nextRolloverMs,
 } = require('../lib/polymarket-us');
+const {
+  PolymarketUsWs,
+  hasWsCredentials,
+} = require('../lib/polymarket-us-ws');
 const { withBackoff, parseRetryAfter } = require('../lib/http-backoff');
 const { buildSubscribeMessage, buildUpdateSubscriptionMessage } = require('../lib/kalshi-ws-messages');
 
@@ -120,8 +124,15 @@ let coinbaseWs;
 let coinbaseRetryMs = 1000;
 let polyTimer = null;
 let polyRolloverTimer = null;
+let polyUsWs = null;
+let polyTransport = 'none';
+let polyRateLimitHits = 0;
 const polyGateway = process.env.POLYMARKET_US_GATEWAY || 'https://gateway.polymarket.us';
-const polyPollMs = Math.max(2000, Number(process.env.CAPTURE_POLYMARKET_POLL_MS) || 5000);
+const polyPollMs = Math.max(2000, Number(process.env.CAPTURE_POLYMARKET_POLL_MS) || 10000);
+const polyWsWanted = hasWsCredentials({
+  keyId: process.env.POLYMARKET_US_KEY_ID,
+  secretKey: process.env.POLYMARKET_US_SECRET_KEY,
+});
 let polyBackoffUntil = 0;
 let polyBackoffMs = 0;
 let polyLastRateLimitLog = 0;
@@ -133,7 +144,7 @@ const polyHttp = axios.create({
 const lastDerivedEmit = new Map(); // ticker -> { key, at }
 
 function pauseFeeds() {
-  if (polyTimer) clearInterval(polyTimer);
+  stopPolyRestPolling();
   for (const ws of [kalshiWs, binanceWs, binanceUsWs, coinbaseWs]) {
     if (ws && typeof ws.pause === 'function') ws.pause();
   }
@@ -141,10 +152,24 @@ function pauseFeeds() {
 
 function resumeFeeds() {
   if (stopping) return;
-  if (polyTimer) clearInterval(polyTimer);
+  ensurePolyRestPolling();
   for (const ws of [kalshiWs, binanceWs, binanceUsWs, coinbaseWs]) {
     if (ws && typeof ws.resume === 'function') ws.resume();
   }
+}
+
+function stopPolyRestPolling() {
+  if (polyTimer) {
+    clearInterval(polyTimer);
+    polyTimer = null;
+  }
+}
+
+function ensurePolyRestPolling() {
+  if (stopping) return;
+  if (polyTransport === 'ws' && polyUsWs?.connected) return;
+  if (polyTimer) return;
+  polyTimer = setInterval(pollPolymarketUs, polyPollMs);
 }
 
 function finishOutputIfReady() {
@@ -474,8 +499,62 @@ function connectBinanceGlobal() {
   });
 }
 
+function writePolyQuotes(quotes, transport) {
+  if (!quotes) return;
+  writeEvent('polymarket_us_quotes', {
+    gateway: polyGateway,
+    slug: quotes.slug || activeMarketSlug(),
+    transport,
+    count: 1,
+    quotes,
+  });
+}
+
+function startPolymarketUsWs() {
+  if (!polyWsWanted || polyUsWs) return;
+  polyUsWs = new PolymarketUsWs({
+    keyId: process.env.POLYMARKET_US_KEY_ID,
+    secretKey: process.env.POLYMARKET_US_SECRET_KEY,
+    wsUrl: process.env.POLYMARKET_US_WS_URL,
+  });
+  polyUsWs.on('open', () => {
+    polyTransport = 'ws';
+    console.log('[capture] Polymarket US WebSocket connected (read-only markets)');
+    stopPolyRestPolling();
+  });
+  polyUsWs.on('bbo', (quotes) => {
+    polyTransport = 'ws';
+    writePolyQuotes(quotes, 'ws');
+  });
+  polyUsWs.on('fallback', ({ reason, error }) => {
+    if (polyTransport === 'ws') {
+      console.warn(
+        `[capture] Polymarket US WS fallback → REST (${reason}${error ? `: ${error}` : ''})`
+      );
+    }
+    polyTransport = 'rest';
+    ensurePolyRestPolling();
+  });
+  polyUsWs.on('close', () => {
+    if (!stopping && polyTransport === 'ws') {
+      polyTransport = 'rest';
+      ensurePolyRestPolling();
+    }
+  });
+  const started = polyUsWs.start();
+  if (!started) {
+    polyTransport = 'rest';
+    ensurePolyRestPolling();
+  } else {
+    console.log(
+      `[capture] Polymarket US WS → ${polyUsWs.wsUrl} (REST fallback poll=${polyPollMs}ms)`
+    );
+  }
+}
+
 async function pollPolymarketUs() {
   if (stopping) return;
+  if (polyTransport === 'ws' && polyUsWs?.connected) return;
   if (Date.now() < polyBackoffUntil) return;
   const slug = activeMarketSlug();
   try {
@@ -485,6 +564,7 @@ async function pollPolymarketUs() {
           return await polyHttp.get(`${polyGateway}/v1/markets/${encodeURIComponent(slug)}/bbo`);
         } catch (error) {
           if (error.response?.status === 429) {
+            polyRateLimitHits += 1;
             const header = error.response.headers?.['retry-after']
               ?? error.response.headers?.['Retry-After'];
             const retryMs = parseRetryAfter(header);
@@ -500,6 +580,7 @@ async function pollPolymarketUs() {
                 slug,
                 backoff_ms: polyBackoffMs,
                 retry_after: header || null,
+                rate_limit_hits: polyRateLimitHits,
               });
             }
           }
@@ -509,13 +590,9 @@ async function pollPolymarketUs() {
       { maxRetries: 3, baseDelayMs: Math.max(1000, polyPollMs), maxDelayMs: 60000 }
     );
     polyBackoffMs = 0;
+    polyTransport = 'rest';
     const quotes = parseBboPayload(resp.data, slug);
-    writeEvent('polymarket_us_quotes', {
-      gateway: polyGateway,
-      slug,
-      count: quotes ? 1 : 0,
-      quotes,
-    });
+    writePolyQuotes(quotes, 'rest');
   } catch (error) {
     // Rate limits are handled via backoff events — do not spam capture_error
     if (error.response?.status === 429) return;
@@ -531,7 +608,12 @@ function schedulePolyRollover() {
   if (polyRolloverTimer) clearTimeout(polyRolloverTimer);
   const delay = Math.max(250, nextRolloverMs() - Date.now() + 50);
   polyRolloverTimer = setTimeout(() => {
-    pollPolymarketUs().finally(() => schedulePolyRollover());
+    // WS client rolls its own subscription; REST path refreshes here
+    if (polyTransport !== 'ws') {
+      pollPolymarketUs().finally(() => schedulePolyRollover());
+    } else {
+      schedulePolyRollover();
+    }
   }, delay);
 }
 
@@ -593,8 +675,13 @@ function stopCaptureNow(reason = 'requested') {
   if (retentionTimer) clearInterval(retentionTimer);
   if (reason !== 'requested') console.error(`Stopping capture safely: ${reason}`);
   writeEvent('capture_stopped', { elapsed_ms: Date.now() - startTime, reason });
-  if (polyTimer) clearInterval(polyTimer);
+  stopPolyRestPolling();
   if (polyRolloverTimer) clearTimeout(polyRolloverTimer);
+  if (polyUsWs) {
+    try { polyUsWs.stop(); } catch (_) { /* ignore */ }
+    polyUsWs = null;
+  }
+  polyTransport = 'none';
   for (const ws of [kalshiWs, binanceWs, binanceUsWs, coinbaseWs]) {
     if (ws && ws.readyState < WebSocket.CLOSING) ws.close();
   }
@@ -634,9 +721,19 @@ async function main() {
   if (enableBinanceUs) connectBinanceUs();
   if (enableBinanceGlobal) connectBinanceGlobal();
   if (enableCoinbase) connectCoinbase();
+  if (polyWsWanted) {
+    startPolymarketUsWs();
+  } else {
+    polyTransport = 'rest';
+    console.log(
+      `[capture] No POLYMARKET_US_KEY_ID/SECRET — REST only (poll=${polyPollMs}ms)`
+    );
+  }
   await pollPolymarketUs();
-  polyTimer = setInterval(pollPolymarketUs, polyPollMs);
-  console.log(`Polymarket US poll interval: ${polyPollMs}ms`);
+  ensurePolyRestPolling();
+  if (polyTransport !== 'ws') {
+    console.log(`Polymarket US REST poll interval: ${polyPollMs}ms`);
+  }
   schedulePolyRollover();
   retentionTimer = setInterval(() => pruneCaptureDir(outputDir, maxDirMb, { keepPath: outputPath }), 60000);
   await refreshMarkets();
