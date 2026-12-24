@@ -562,7 +562,8 @@ function createHarness({ legacy = false, clock = null } = {}) {
       return null;
     }
 
-    // No spot/strike: realize at last book mid (soft mark, labeled inferred)
+    // No spot/strike: realize at last book mid (soft mark, labeled inferred).
+    // Long YES: credit mid; short YES / long NO: credit (1 - mid) (sell NO).
     const mid = bookMid(books.get(ticker));
     if (!Number.isFinite(mid) || !Number.isFinite(inv.avgEntry)) return null;
     const qty = inv.qty;
@@ -574,8 +575,8 @@ function createHarness({ legacy = false, clock = null } = {}) {
       mq.paperCash += mid * absQ;
       inv.cash += mid * absQ;
     } else {
-      mq.paperCash -= mid * absQ;
-      inv.cash -= mid * absQ;
+      mq.paperCash += (1 - mid) * absQ;
+      inv.cash += (1 - mid) * absQ;
     }
     inv.qty = 0;
     inv.avgEntry = 0;
@@ -599,6 +600,22 @@ function createHarness({ legacy = false, clock = null } = {}) {
     return out;
   }
 
+  async function maybeFlattenExpiring(ts = nowFn()) {
+    for (const [ticker, m] of markets.entries()) {
+      const inv = mq._inv(ticker);
+      if (!inv || inv.qty === 0) continue;
+      if (!Number.isFinite(m.closeTime)) continue;
+      const secs = (m.closeTime - ts) / 1000;
+      if (secs > mq.flattenSecs) continue;
+      const book = books.get(ticker);
+      await mq._flattenPaperInventory(ticker, {
+        bestBid: book?.yesBid?.price,
+        bestAsk: book?.yesAsk?.price,
+        reason: 'pre_close_flatten',
+      });
+    }
+  }
+
   function maybeInferExpired(ts = nowFn()) {
     for (const [ticker, m] of markets.entries()) {
       inferSettle(ticker, m, ts);
@@ -617,6 +634,7 @@ function createHarness({ legacy = false, clock = null } = {}) {
     get maxDrawdown() { return maxDrawdown; },
     recordShield,
     markEquity,
+    maybeFlattenExpiring,
     maybeInferExpired,
     inferSettle,
     setSpot(price, ts) {
@@ -743,6 +761,7 @@ function summarize(harness, label) {
   harness.markouts.flush(harness.nowFn());
   const marks = harness.markouts.summary();
 
+  const conservation = harness.mq.checkCashConservation();
   return {
     label,
     markets: markets.size,
@@ -759,6 +778,9 @@ function summarize(harness, label) {
     estimatedTakerFees: takerFees,
     totalNetPnL,
     paperCash: status.paperCash,
+    openCostBasis: status.openCostBasis,
+    cashConservationOk: conservation.ok,
+    cashConservationDrift: conservation.drift,
     openPositionsAtEnd: openPositions,
     maxDrawdown: harness.maxDrawdown,
     markout5s: marks.markout5s,
@@ -887,6 +909,8 @@ async function processRecord(harness, replay, record, clock) {
     harness.setPolyMid(mid, ts);
   }
 
+  // Force taker flatten in the last FLATTEN_SECS even when books are quiet
+  await harness.maybeFlattenExpiring(ts);
   harness.maybeInferExpired(ts);
 
   const outputs = replay.consume(record);
@@ -929,8 +953,9 @@ async function processRecord(harness, replay, record, clock) {
   }
 }
 
-function finalizeHarness(harness, clock) {
+async function finalizeHarness(harness, clock) {
   const endTs = clock.get();
+  await harness.maybeFlattenExpiring(endTs);
   harness.maybeInferExpired(endTs);
   for (const [ticker, m] of harness.markets.entries()) {
     if ((m.result === 'yes' || m.result === 'no') && harness.mq._inv(ticker).qty !== 0) {
@@ -976,7 +1001,7 @@ async function runBacktest({ records = null, filePaths = null, legacy = false } 
       return summarize(harness, legacy ? 'legacy' : 'two-sided');
     }
 
-    finalizeHarness(harness, clock);
+    await finalizeHarness(harness, clock);
     return summarize(harness, legacy ? 'legacy' : 'two-sided');
   } finally {
     clock.restore();

@@ -405,6 +405,9 @@ class MakerQuoter extends BaseSkill {
         }])
       ),
       paperCash: this.paperCash,
+      openCostBasis: this.openCostBasis(),
+      startingCash: this.startingPaperCash(),
+      cashConservation: this.checkCashConservation(),
       realizedPnL,
       unrealizedPnL,
       totalPnL: realizedPnL + unrealizedPnL,
@@ -784,9 +787,54 @@ class MakerQuoter extends BaseSkill {
   }
 
   /**
+   * Open cost basis locked in paper inventory (cash already spent).
+   * Long YES: qty * avgYesEntry
+   * Short YES / long NO: |qty| * (1 - avgYesEntry) = |qty| * avgNoEntry
+   */
+  openCostBasis(ticker = null) {
+    let total = 0;
+    const rows = ticker
+      ? [[ticker, this._inv(ticker)]]
+      : [...this.inventory.entries()];
+    for (const [, inv] of rows) {
+      if (!inv || inv.qty === 0 || !Number.isFinite(inv.avgEntry)) continue;
+      if (inv.qty > 0) total += inv.qty * inv.avgEntry;
+      else total += Math.abs(inv.qty) * (1 - inv.avgEntry);
+    }
+    return total;
+  }
+
+  startingPaperCash() {
+    const start = Number(this.context?.config?.PAPER_STARTING_CASH);
+    return Number.isFinite(start) ? start : 300;
+  }
+
+  /**
+   * Cash conservation:
+   *   paperCash + openCostBasis === startingCash + realizedPnL - fees
+   * Returns { ok, left, right, drift } (ok if |drift| <= eps).
+   */
+  checkCashConservation({ fees = 0, eps = 1e-6 } = {}) {
+    const left = this.paperCash + this.openCostBasis();
+    const right = this.startingPaperCash() + this._totalRealized() - (Number(fees) || 0);
+    const drift = left - right;
+    return {
+      ok: Math.abs(drift) <= eps,
+      left,
+      right,
+      drift,
+      paperCash: this.paperCash,
+      openCostBasis: this.openCostBasis(),
+      realizedPnL: this._totalRealized(),
+      fees: Number(fees) || 0,
+    };
+  }
+
+  /**
    * Apply average-cost signed inventory accounting.
-   * - buy YES: qty↑; closing short realizes (avgEntry - yesPx) * cover
-   * - sell YES: qty↓ (long only); realizes (yesPx - avgEntry) * fill
+   * - buy YES: qty↑; covering short sells NO at (1 - yesPx) → cash += (1 - yesPx);
+   *   opening long spends yesPx. Realized on cover: (avgEntry - yesPx) * cover
+   * - sell YES: qty↓ (long only); cash += yesPx; realizes (yesPx - avgEntry) * fill
    * - buy NO: qty↓ (open/add short); YES-equivalent avgEntry = 1 - noPx;
    *   cash spends noPx = 1 - yesPx
    * Returns fill record or null if rejected.
@@ -837,22 +885,35 @@ class MakerQuoter extends BaseSkill {
       const room = this._buyRoom(ticker, px);
       let fillQty = Math.min(qty, room);
       if (fillQty <= 0) return null;
-      const cost = fillQty * px;
+
+      // Covering a short returns (1 - yesPx) cash (sell NO); only the long-open
+      // remainder spends yesPx. Do not require yesPx capital for the cover leg.
+      const coverPreview = inv.qty < 0 ? Math.min(fillQty, -inv.qty) : 0;
+      const openLongPreview = fillQty - coverPreview;
+      const cost = openLongPreview * px;
       if (cost > this.paperCash + 1e-9) {
         const affordable = Math.floor(this.paperCash / Math.max(px, TICK));
-        if (affordable <= 0) return null;
-        fillQty = Math.min(fillQty, affordable);
+        if (affordable <= 0 && coverPreview <= 0) return null;
+        // Keep full cover; shrink only the long-open remainder
+        fillQty = coverPreview + Math.min(openLongPreview, Math.max(0, affordable));
+        if (fillQty <= 0) return null;
       }
 
       let realizedDelta = 0;
       let remaining = fillQty;
-      // Cover short first: realize (avgEntry - yesPx) per contract
+      let covered = 0;
+      // Cover short first: realize (avgEntry - yesPx) per contract.
+      // Cash: credit (1 - yesPx) = sell NO / redeem YES+NO pair net of buy.
       if (inv.qty < 0 && remaining > 0) {
         const cover = Math.min(remaining, -inv.qty);
         realizedDelta += (inv.avgEntry - px) * cover;
         inv.qty += cover;
         remaining -= cover;
+        covered = cover;
         if (inv.qty === 0) inv.avgEntry = 0;
+        const credit = cover * (1 - px);
+        this.paperCash += credit;
+        inv.cash += credit;
       }
       // Open / add long with any remainder
       if (remaining > 0) {
@@ -861,9 +922,9 @@ class MakerQuoter extends BaseSkill {
           ? ((inv.avgEntry * inv.qty) + (px * remaining)) / newQty
           : 0;
         inv.qty = newQty;
+        this.paperCash -= remaining * px;
+        inv.cash -= remaining * px;
       }
-      this.paperCash -= fillQty * px;
-      inv.cash -= fillQty * px;
       if (realizedDelta !== 0) {
         inv.realizedPnL += realizedDelta;
         this.metrics.realizedPnL += realizedDelta;
@@ -872,6 +933,7 @@ class MakerQuoter extends BaseSkill {
       return this._emitFill({
         ticker, side: 'yes', action: 'buy', price: px, size: fillQty,
         pnl: realizedDelta, realizedDelta, quoteId, reason, markMid,
+        covered,
       });
     }
 
@@ -1154,7 +1216,9 @@ class MakerQuoter extends BaseSkill {
       };
     }
 
-    // Short YES / long NO: buy YES at bestAsk to cover
+    // Short YES / long NO: cover by buying YES at bestAsk ≡ sell NO at (1 - ask).
+    // Cash credits (1 - yesPx) per contract (do NOT debit yesPx — that double-counts
+    // the NO collateral already paid at entry and leaks ~$1/contract).
     const px = Number(bestAsk);
     if (!Number.isFinite(px) || px > 0.99 || px < 0.01) {
       return { flattened: false, qty: inv.qty, reason: 'no_ask' };
@@ -1165,8 +1229,9 @@ class MakerQuoter extends BaseSkill {
     const realizedDelta = (inv.avgEntry - px) * absQ - feeSafe;
     inv.realizedPnL += realizedDelta;
     this.metrics.realizedPnL += realizedDelta;
-    this.paperCash -= absQ * px + feeSafe;
-    inv.cash -= absQ * px + feeSafe;
+    const credit = absQ * (1 - px) - feeSafe;
+    this.paperCash += credit;
+    inv.cash += credit;
     const qty = inv.qty;
     inv.qty = 0;
     inv.avgEntry = 0;
@@ -1252,9 +1317,16 @@ class MakerQuoter extends BaseSkill {
   }
 
   /**
-   * Anti-panic-dump exit guard: within EXIT_PROTECT_SECS of entry (and outside
-   * FLATTEN_SECS), do not let inventory skew slash the exit quote through
-   * avgEntry ± EXIT_PROTECT_MIN_EDGE unless hard stop-loss or pre-close window.
+   * Anti-panic-dump exit guard: within EXIT_PROTECT_SECS of entry, do not let
+   * inventory skew slash the exit quote through avgEntry ± EXIT_PROTECT_MIN_EDGE
+   * unless hard stop-loss fires.
+   *
+   * Disabled entirely during the pre-close window (secsToClose <= NO_NEW_INVENTORY_SECS)
+   * so both long and short inventory can always exit at BBO before expiry.
+   *
+   * Stop-loss signs (YES-equivalent avgEntry):
+   *  - qty > 0 (long YES): adverse when fair falls (avgEntry - pFair >= stop)
+   *  - qty < 0 (short YES): adverse when fair rises (pFair - avgEntry >= stop)
    */
   _applyExitProtect({
     bid,
@@ -1280,9 +1352,9 @@ class MakerQuoter extends BaseSkill {
     if (ageSec > this.exitProtectSecs) {
       return { bid: outBid, ask: outAsk, protectedSide };
     }
-    // Pre-close no-new-inventory window disables the soft guard
-    if (secondsUntilClose <= this.noNewInventorySecs) {
-      return { bid: outBid, ask: outAsk, protectedSide };
+    // Pre-close: disable soft guard so flatten / one-sided unwind can hit BBO
+    if (Number.isFinite(secondsUntilClose) && secondsUntilClose <= this.noNewInventorySecs) {
+      return { bid: outBid, ask: outAsk, protectedSide, disabled: 'pre_close' };
     }
 
     const stop = this.stopLossCents || DEFAULT_STOP_LOSS_CENTS;
@@ -1298,6 +1370,7 @@ class MakerQuoter extends BaseSkill {
         }
       }
     } else if (inventory < 0) {
+      // Short YES loses when YES price rises
       const adverse = Number.isFinite(pFair) && (pFair - avgEntry) >= stop;
       if (!adverse && Number.isFinite(outBid)) {
         const capBid = roundTick(avgEntry - edge, tick);
@@ -1321,24 +1394,29 @@ class MakerQuoter extends BaseSkill {
     this.dryRun = !orderExecutor?.canSubmitLive?.();
 
     const state = this.context.registry.get('state-manager').botState;
-    const market = state.activeMarkets.find((m) => m.ticker === ticker);
-    if (!market) return { quoted: false, reason: 'no_market' };
-
-    this._touchCloseTime(ticker, market.closeTime);
-
-    const timeRemainingMs = market.closeTime - now;
-    const secondsUntilClose = timeRemainingMs / 1000;
-    const noNewSecs = this.noNewInventorySecs;
-    const flattenSecs = this.flattenSecs;
-
     const kalshi = this.context.registry.get('kalshi-market-data');
     const bookQuotes = kalshi.getWs?.()?.getQuotes?.(ticker);
-    const bestBid = bookQuotes?.yesBid?.price ?? market.yesBid;
-    const bestAsk = bookQuotes?.yesAsk?.price ?? market.yesAsk;
-    const inventory = this._liveInventory(ticker, state);
     const invRow = this._inv(ticker);
+    const inventory = this._liveInventory(ticker, state);
 
-    // Flatten window: actively exit remaining signed inventory
+    // Resolve close time even if market row briefly drops out of activeMarkets
+    const market = state.activeMarkets.find((m) => m.ticker === ticker);
+    const closeTime = market?.closeTime
+      ?? invRow.closeTime
+      ?? null;
+    if (Number.isFinite(closeTime)) this._touchCloseTime(ticker, closeTime);
+
+    const bestBid = bookQuotes?.yesBid?.price ?? market?.yesBid;
+    const bestAsk = bookQuotes?.yesAsk?.price ?? market?.yesAsk;
+    const noNewSecs = this.noNewInventorySecs;
+    const flattenSecs = this.flattenSecs;
+    const secondsUntilClose = Number.isFinite(closeTime)
+      ? (closeTime - now) / 1000
+      : Infinity;
+
+    // Flatten window: actively exit remaining signed inventory (long AND short).
+    // Runs even if the market row is missing from activeMarkets, as long as we
+    // have a closeTime + BBO — prevents expiry traps after quiet books.
     if (secondsUntilClose <= flattenSecs) {
       if (inventory !== 0) {
         if (this.dryRun && this.flattenAllowTaker) {
@@ -1349,12 +1427,17 @@ class MakerQuoter extends BaseSkill {
             ...flat,
           };
         }
-        // Live / taker-disabled: fall through to one-sided unwind below
+        // Live / taker-disabled: need market row to continue one-sided quoting
+        if (!market) return { quoted: false, reason: 'pre_close_no_market' };
       } else {
         await this.cancelQuotes(ticker);
         return { quoted: false, reason: 'pre_close_flat' };
       }
     }
+
+    if (!market) return { quoted: false, reason: 'no_market' };
+
+    const timeRemainingMs = market.closeTime - now;
 
     // No-new-inventory window: block inventory-increasing quotes on both sides
     // qty===0 → stop; qty>0 → ask-only (sell YES); qty<0 → bid-only (buy YES)

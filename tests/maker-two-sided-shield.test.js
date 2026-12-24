@@ -182,14 +182,18 @@ test('signed inventory: buy NO opens short; buy YES closes with (avgEntry - yesP
   assert.ok(Math.abs(mq._inv('T1').avgEntry - 0.53) < 1e-9);
   const cashAfterOpen = mq.paperCash;
   assert.ok(Math.abs(cashAfterOpen - (300 - 10 * 0.47)) < 1e-9);
+  assert.equal(mq.checkCashConservation().ok, true);
 
   // Cover 4 contracts by buying YES at 0.50 → realize (0.53 - 0.50) * 4
+  // Cash credits 4 * (1 - 0.50) = 2.00 (sell NO), NOT debit 4 * 0.50
   const cover = mq._recordVirtualFill({
     ticker: 'T1', side: 'yes', action: 'buy', price: 0.50, size: 4, reason: 'cover',
   });
   assert.ok(cover);
   assert.equal(mq._inv('T1').qty, -6);
   assert.ok(Math.abs(cover.pnl - 4 * (0.53 - 0.50)) < 1e-9);
+  assert.ok(Math.abs(mq.paperCash - (cashAfterOpen + 4 * (1 - 0.50))) < 1e-9);
+  assert.equal(mq.checkCashConservation().ok, true);
 
   store.close();
   try { fs.unlinkSync(dbPath); } catch (_) { /* ignore */ }
@@ -583,4 +587,245 @@ test('backtest-maker.js runs on synthetic .jsonl.gz fixture', () => {
   try {
     fs.rmSync(dir, { recursive: true, force: true });
   } catch (_) { /* ignore */ }
+});
+
+// ---------------------------------------------------------------------------
+// 5. Cash conservation invariant + short exit-protect / pre-close flatten
+// ---------------------------------------------------------------------------
+
+function assertConserved(mq, label = '') {
+  const c = mq.checkCashConservation();
+  assert.equal(
+    c.ok,
+    true,
+    `cash conservation failed ${label}: drift=${c.drift} cash=${c.paperCash} `
+    + `basis=${c.openCostBasis} realized=${c.realizedPnL}`
+  );
+}
+
+test('cash conservation: long YES open/close and settlements', () => {
+  const dbPath = tmpDb();
+  const store = new TradingStore(dbPath);
+  const mq = makeQuoter(store);
+  assertConserved(mq, 'start');
+
+  mq._recordVirtualFill({
+    ticker: 'L', side: 'yes', action: 'buy', price: 0.40, size: 10, reason: 'open',
+  });
+  assert.ok(Math.abs(mq.openCostBasis() - 4.0) < 1e-9);
+  assertConserved(mq, 'long open');
+
+  mq._recordVirtualFill({
+    ticker: 'L', side: 'yes', action: 'sell', price: 0.45, size: 4, reason: 'partial',
+  });
+  assertConserved(mq, 'long partial close');
+
+  mq._recordVirtualFill({
+    ticker: 'L', side: 'yes', action: 'sell', price: 0.42, size: 6, reason: 'flat',
+  });
+  assert.equal(mq._inv('L').qty, 0);
+  assertConserved(mq, 'long flat');
+
+  mq._recordVirtualFill({
+    ticker: 'L2', side: 'yes', action: 'buy', price: 0.30, size: 5, reason: 'open',
+  });
+  mq.settlePaper({ ticker: 'L2', settlementPrice: 1, result: 'yes' });
+  assertConserved(mq, 'long settle YES=1');
+
+  mq._recordVirtualFill({
+    ticker: 'L3', side: 'yes', action: 'buy', price: 0.30, size: 5, reason: 'open',
+  });
+  mq.settlePaper({ ticker: 'L3', settlementPrice: 0, result: 'no' });
+  assertConserved(mq, 'long settle YES=0');
+
+  store.close();
+  try { fs.unlinkSync(dbPath); } catch (_) { /* ignore */ }
+});
+
+test('cash conservation: short YES (buy NO) open/cover/flip and settlements', () => {
+  const dbPath = tmpDb();
+  const store = new TradingStore(dbPath);
+  const mq = makeQuoter(store);
+
+  // Open short: buy NO @ 0.48 → yesEntry 0.52, cash -= 4.80
+  mq._recordVirtualFill({
+    ticker: 'S', side: 'no', action: 'buy', price: 0.48, size: 10, reason: 'open',
+  });
+  assert.equal(mq._inv('S').qty, -10);
+  assert.ok(Math.abs(mq.openCostBasis() - 10 * 0.48) < 1e-9);
+  assertConserved(mq, 'short open');
+
+  // Partial cover buy YES @ 0.55 → cash += 5*(1-0.55)=2.25, pnl=(0.52-0.55)*5
+  const before = mq.paperCash;
+  mq._recordVirtualFill({
+    ticker: 'S', side: 'yes', action: 'buy', price: 0.55, size: 5, reason: 'cover',
+  });
+  assert.equal(mq._inv('S').qty, -5);
+  assert.ok(Math.abs(mq.paperCash - (before + 5 * 0.45)) < 1e-9);
+  assertConserved(mq, 'short partial cover');
+
+  // Flip through zero: buy 8 YES @ 0.50 → cover 5, open long 3
+  mq._recordVirtualFill({
+    ticker: 'S', side: 'yes', action: 'buy', price: 0.50, size: 8, reason: 'flip',
+  });
+  assert.equal(mq._inv('S').qty, 3);
+  assertConserved(mq, 'flip short→long');
+
+  mq._recordVirtualFill({
+    ticker: 'S', side: 'yes', action: 'sell', price: 0.50, size: 3, reason: 'flat',
+  });
+  assert.equal(mq._inv('S').qty, 0);
+  assertConserved(mq, 'flat after flip');
+
+  // Settle short: YES=1 (NO loses) → cash unchanged on settle, pnl = -noEntry*size
+  mq._recordVirtualFill({
+    ticker: 'S1', side: 'no', action: 'buy', price: 0.40, size: 5, reason: 'open',
+  });
+  const cashBeforeLose = mq.paperCash;
+  const lose = mq.settlePaper({ ticker: 'S1', settlementPrice: 1, result: 'yes' });
+  assert.ok(Math.abs(lose.pnl - 5 * (0.60 - 1)) < 1e-9);
+  assert.ok(Math.abs(mq.paperCash - cashBeforeLose) < 1e-9);
+  assertConserved(mq, 'short settle YES=1');
+
+  // Settle short: YES=0 (NO wins) → cash += size, pnl = yesEntry*size
+  mq._recordVirtualFill({
+    ticker: 'S2', side: 'no', action: 'buy', price: 0.40, size: 5, reason: 'open',
+  });
+  const cashBeforeWin = mq.paperCash;
+  const win = mq.settlePaper({ ticker: 'S2', settlementPrice: 0, result: 'no' });
+  assert.ok(Math.abs(win.pnl - 5 * (0.60 - 0)) < 1e-9);
+  assert.ok(Math.abs(mq.paperCash - (cashBeforeWin + 5)) < 1e-9);
+  assertConserved(mq, 'short settle YES=0');
+
+  store.close();
+  try { fs.unlinkSync(dbPath); } catch (_) { /* ignore */ }
+});
+
+test('pre-close flatten closes qty>0 and qty<0 inside EXIT_PROTECT_SECS', async () => {
+  const dbPath = tmpDb();
+  const store = new TradingStore(dbPath);
+  const now = Date.now();
+
+  // --- Long flatten ---
+  const mqLong = makeQuoter(store, {
+    activeMarkets: [{
+      ticker: 'LONG',
+      closeTime: now + 30_000, // inside flatten + exit-protect age
+      openTime: now - 870_000,
+      floorStrike: 87000,
+      yesBid: 0.40,
+      yesAsk: 0.45,
+      priceLevelStructure: 'tapered_deci_cent',
+    }],
+    book: { yesBid: { price: 0.40, quantity: 50 }, yesAsk: { price: 0.45, quantity: 50 } },
+  });
+  mqLong._recordVirtualFill({
+    ticker: 'LONG', side: 'yes', action: 'buy', price: 0.50, size: 10, reason: 'seed',
+  });
+  mqLong._inv('LONG').openedAt = now - 2000; // still inside EXIT_PROTECT_SECS
+  mqLong._touchCloseTime('LONG', now + 30_000);
+  assertConserved(mqLong, 'long before flatten');
+
+  const flatLong = await mqLong.quoteMarket({ ticker: 'LONG' });
+  assert.equal(flatLong.reason, 'pre_close_flatten');
+  assert.equal(flatLong.flattened, true);
+  assert.equal(mqLong._inv('LONG').qty, 0);
+  assertConserved(mqLong, 'long after flatten');
+
+  // --- Short flatten ---
+  const mqShort = makeQuoter(store, {
+    activeMarkets: [{
+      ticker: 'SHORT',
+      closeTime: now + 30_000,
+      openTime: now - 870_000,
+      floorStrike: 87000,
+      yesBid: 0.40,
+      yesAsk: 0.45,
+      priceLevelStructure: 'tapered_deci_cent',
+    }],
+    book: { yesBid: { price: 0.40, quantity: 50 }, yesAsk: { price: 0.45, quantity: 50 } },
+  });
+  mqShort._recordVirtualFill({
+    ticker: 'SHORT', side: 'no', action: 'buy', price: 0.55, size: 10, reason: 'seed',
+  });
+  mqShort._inv('SHORT').openedAt = now - 2000;
+  mqShort._touchCloseTime('SHORT', now + 30_000);
+  const cashBefore = mqShort.paperCash;
+  assertConserved(mqShort, 'short before flatten');
+
+  const flatShort = await mqShort.quoteMarket({ ticker: 'SHORT' });
+  assert.equal(flatShort.reason, 'pre_close_flatten');
+  assert.equal(flatShort.flattened, true);
+  assert.equal(mqShort._inv('SHORT').qty, 0);
+  // Cover @ bestAsk 0.45 → credit 10*(1-0.45) - fee
+  assert.ok(mqShort.paperCash > cashBefore, 'covering short must credit cash, not debit yesPx');
+  assertConserved(mqShort, 'short after flatten');
+
+  // Exit protect disabled during pre-close (noNew window)
+  const preCloseGuard = mqShort._applyExitProtect({
+    bid: 0.60,
+    ask: 0.40,
+    inventory: -10,
+    avgEntry: 0.50,
+    openedAt: now - 1000,
+    pFair: 0.50,
+    secondsUntilClose: 100, // inside NO_NEW_INVENTORY_SECS=180
+    now,
+  });
+  assert.equal(preCloseGuard.disabled, 'pre_close');
+  assert.equal(preCloseGuard.bid, 0.60, 'bid not capped during pre-close');
+
+  store.close();
+  try { fs.unlinkSync(dbPath); } catch (_) { /* ignore */ }
+});
+
+test('short YES exit-protect caps bid; stop-loss lifts when YES rises', () => {
+  const dbPath = tmpDb();
+  const store = new TradingStore(dbPath);
+  const mq = makeQuoter(store);
+  const now = Date.now();
+
+  // Short @ avgEntry 0.50; raw bid would be 0.55 (too eager to cover)
+  const soft = mq._applyExitProtect({
+    bid: 0.55,
+    ask: null,
+    inventory: -10,
+    avgEntry: 0.50,
+    openedAt: now - 2000,
+    pFair: 0.50, // not adverse
+    secondsUntilClose: 600,
+    now,
+  });
+  assert.equal(soft.protectedSide, 'bid');
+  assert.ok(soft.bid <= 0.49 + 1e-9, `cap bid at avgEntry-edge, got ${soft.bid}`);
+
+  // YES fair rises 9¢ → stop-loss (≥8¢) lifts protect
+  const hard = mq._applyExitProtect({
+    bid: 0.55,
+    ask: null,
+    inventory: -10,
+    avgEntry: 0.50,
+    openedAt: now - 2000,
+    pFair: 0.59, // +9¢ adverse for short
+    secondsUntilClose: 600,
+    now,
+  });
+  assert.equal(hard.protectedSide, null);
+  assert.equal(hard.bid, 0.55, 'stop-loss allows covering when YES rises');
+
+  // Falling YES is favorable for shorts — protect stays
+  const favorable = mq._applyExitProtect({
+    bid: 0.55,
+    ask: null,
+    inventory: -10,
+    avgEntry: 0.50,
+    openedAt: now - 2000,
+    pFair: 0.40,
+    secondsUntilClose: 600,
+    now,
+  });
+  assert.equal(favorable.protectedSide, 'bid');
+
+  store.close();
+  try { fs.unlinkSync(dbPath); } catch (_) { /* ignore */ }
 });
