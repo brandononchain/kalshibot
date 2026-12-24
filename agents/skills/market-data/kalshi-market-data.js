@@ -1,35 +1,36 @@
 /**
- * KalshiMarketData Skill
- *
- * Wraps the existing KalshiClient as an agent skill.
- * Handles market discovery, price refresh, balance checks, position reconciliation.
- *
- * Capabilities: fetch-balance, discover-markets, refresh-markets, fetch-market,
- *               reconcile-positions, place-order, get-order, cancel-order, sell-position
+ * KalshiMarketData Skill — V2 *_dollars / position_fp + WebSocket streaming.
  */
 
 const BaseSkill = require('../../core/base-skill');
 const KalshiClient = require('../../../bot/kalshi');
+const KalshiWebSocket = require('../../../bot/kalshi-ws');
+const { normalizeMarket } = require('../../../lib/kalshi-v2');
+const { BrtiWindow } = require('../../../lib/brti-settlement');
 
 class KalshiMarketData extends BaseSkill {
   constructor() {
     super({
       name: 'kalshi-market-data',
-      description: 'Kalshi API client for market data, orders, and account management',
+      description: 'Kalshi V2 market data, orders, WS orderbook/fills, BRTI window',
       domain: 'market-data',
       capabilities: [
         'fetch-balance', 'discover-markets', 'refresh-markets', 'fetch-market',
         'reconcile-positions', 'place-order', 'get-order', 'cancel-order', 'sell-position',
+        'get-quotes', 'get-brti-window',
       ],
       dependencies: ['state-manager', 'binance-price-feed'],
     });
 
     this.client = null;
+    this.ws = null;
     this.seriesTicker = null;
     this.slotDuration = 900;
     this.binanceFeed = null;
     this._marketCache = { data: [], ts: 0 };
-    this._marketCacheTTL = 3000;
+    this.brtiWindow = new BrtiWindow(180);
+    this._brtiTimer = null;
+    this.restFallback = true;
   }
 
   async initialize(context) {
@@ -39,70 +40,160 @@ class KalshiMarketData extends BaseSkill {
     this.seriesTicker = context.config.SERIES_TICKER || 'KXBTC15M';
     this.slotDuration = context.config.SLOT_DURATION || 900;
     this.binanceFeed = context.registry.get('binance-price-feed').getFeed();
+    this.ws = new KalshiWebSocket(this.client, {
+      wsUrl: context.config.KALSHI_WS_URL,
+      subscribeTrades: true,
+    });
   }
 
   async start() {
     await super.start();
+    this.ws.on('orderbook', (evt) => this._onOrderbook(evt));
+    this.ws.on('fill', (fill) => {
+      const orderExecutor = this.context.registry.get('order-executor');
+      if (orderExecutor?.orderManager) {
+        orderExecutor.orderManager.handleFillEvent(fill);
+      }
+      this.emit?.('fill', fill);
+    });
+    this.ws.on('fallback', () => {
+      this.restFallback = true;
+    });
+    this.ws.on('connected', () => {
+      this.restFallback = false;
+    });
+    this.ws.start([]);
+
+    // Poll BRTI via CF passthrough when available; also seed from Coinbase/Binance spot
+    this._brtiTimer = setInterval(() => this._pollBrtiProxy(), 1000);
+  }
+
+  async _pollBrtiProxy() {
+    const state = this.context.registry.get('state-manager').botState;
+    // Prefer live Coinbase if present, else Binance — BRTI proxy for modeling when CF feed unavailable
+    const coinbase = this.context.registry.get('coinbase-price-feed');
+    const spot = coinbase?.getFeed?.()?.getPrice?.()
+      || state.btcPrice?.coinbase
+      || state.btcPrice?.binance;
+    if (Number.isFinite(spot) && spot > 0) {
+      this.brtiWindow.push(Date.now(), spot);
+    }
+    try {
+      const brti = await this.client.fetchBrti();
+      if (brti?.value) this.brtiWindow.push(brti.ts || Date.now(), brti.value);
+    } catch (_) { /* optional entitlement */ }
+  }
+
+  _onOrderbook(evt) {
+    const state = this.context.registry.get('state-manager').botState;
+    const market = state.activeMarkets.find((m) => m.ticker === evt.ticker);
+    if (!market || !evt.quotes) return;
+    const q = evt.quotes;
+    if (q.yesBid) {
+      market.yesBid = q.yesBid.price;
+      market.yesBidCents = Math.round(q.yesBid.price * 100);
+      market.yesBidSize = q.yesBid.quantity;
+    }
+    if (q.yesAsk) {
+      market.yesAsk = q.yesAsk.price;
+      market.yesAskCents = Math.round(q.yesAsk.price * 100);
+      market.yesAskSize = q.yesAsk.quantity;
+    }
+    if (q.noBid) {
+      market.noBid = q.noBid.price;
+      market.noBidCents = Math.round(q.noBid.price * 100);
+    }
+    if (q.noAsk) {
+      market.noAsk = q.noAsk.price;
+      market.noAskCents = Math.round(q.noAsk.price * 100);
+    }
+    market.lastBookUpdate = Date.now();
+    this.restFallback = false;
   }
 
   async handleTask(task) {
     const state = this.context.registry.get('state-manager').botState;
 
     switch (task.action) {
-      case 'fetch-balance': {
-        const balance = await this.client.fetchBalance();
-        return { balance };
-      }
+      case 'fetch-balance':
+        return { balance: await this.client.fetchBalance() };
 
-      case 'discover-markets': {
+      case 'discover-markets':
         return await this._discoverMarkets(state);
-      }
 
-      case 'refresh-markets': {
+      case 'refresh-markets':
         return await this._refreshMarkets(state);
-      }
 
       case 'fetch-market': {
-        const ticker = task.params?.ticker;
-        if (!ticker) throw new Error('ticker required');
-        const market = await this.client.fetchMarket(ticker);
+        const market = await this.client.fetchMarket(task.params?.ticker);
         return { market };
       }
 
-      case 'reconcile-positions': {
+      case 'reconcile-positions':
         return await this._reconcilePositions(state);
-      }
 
-      case 'place-order': {
-        const orderData = task.params?.orderData;
-        if (!orderData) throw new Error('orderData required');
-        const order = await this.client.placeOrder(orderData);
-        return { order };
-      }
+      case 'place-order':
+        return { order: await this.client.placeOrder(task.params?.orderData) };
 
-      case 'get-order': {
-        const orderId = task.params?.orderId;
-        if (!orderId) throw new Error('orderId required');
-        const order = await this.client.getOrder(orderId);
-        return { order };
-      }
+      case 'get-order':
+        return { order: await this.client.getOrder(task.params?.orderId) };
 
       case 'cancel-order': {
-        const orderId = task.params?.orderId;
-        if (!orderId) throw new Error('orderId required');
-        await this.client.cancelOrder(orderId);
+        await this.client.cancelOrder(task.params?.orderId, {
+          marketTicker: task.params?.marketTicker,
+        });
         return { cancelled: true };
       }
 
       case 'sell-position': {
         const { ticker, side, count, priceCents } = task.params || {};
-        const order = await this.client.sellPosition(ticker, side, count, priceCents);
-        return { order };
+        return { order: await this.client.sellPosition(ticker, side, count, priceCents) };
       }
+
+      case 'get-quotes':
+        return { quotes: this.ws.getQuotes(task.params?.ticker) };
+
+      case 'get-brti-window':
+        return { window: this.brtiWindow };
 
       default:
         throw new Error(`Unknown action: ${task.action}`);
     }
+  }
+
+  _processMarketRaw(m, state, now) {
+    const normalized = normalizeMarket(m);
+    if (!normalized || !normalized.closeTime || normalized.closeTime <= now) return null;
+
+    const ticker = normalized.ticker;
+    // Prefer official floor_strike as open reference
+    if (normalized.floorStrike && Number.isFinite(normalized.floorStrike)) {
+      state.marketOpenPrices[ticker] = normalized.floorStrike;
+      state.marketOpenPriceMeta ||= {};
+      state.marketOpenPriceMeta[ticker] = {
+        source: 'floor_strike',
+        timestamp: normalized.openTime || now,
+        floorStrike: normalized.floorStrike,
+      };
+    } else if (!state.marketOpenPrices[ticker]) {
+      const reference = this.binanceFeed?.getPriceAt(normalized.openTime, 2500);
+      if (reference) {
+        state.marketOpenPrices[ticker] = reference.price;
+        state.marketOpenPriceMeta ||= {};
+        state.marketOpenPriceMeta[ticker] = {
+          source: 'binance_at_market_open',
+          timestamp: reference.timestamp,
+        };
+      }
+    }
+
+    return {
+      ...normalized,
+      feeMultiplier: Number.isFinite(normalized.feeMultiplier) ? normalized.feeMultiplier : 1,
+      minutesUntilClose: Math.floor((normalized.closeTime - now) / 60000),
+      secondsUntilClose: Math.floor((normalized.closeTime - now) / 1000),
+      title: normalized.title || m.title,
+    };
   }
 
   async _discoverMarkets(state) {
@@ -112,46 +203,15 @@ class KalshiMarketData extends BaseSkill {
       const processed = [];
 
       for (const m of markets) {
-        const closeTime = new Date(m.close_time).getTime();
-        if (closeTime <= now) continue;
-
-        const ticker = m.ticker;
-        if (!state.marketOpenPrices[ticker]) {
-          const reference = this.binanceFeed?.getPriceAt(new Date(m.open_time).getTime(), 2500);
-          if (reference) {
-            state.marketOpenPrices[ticker] = reference.price;
-            state.marketOpenPriceMeta ||= {};
-            state.marketOpenPriceMeta[ticker] = { source: 'binance_at_market_open', timestamp: reference.timestamp };
-          }
-        }
-
-        processed.push({
-          ticker,
-          eventTicker: m.event_ticker,
-          title: m.title,
-          openTime: new Date(m.open_time).getTime(),
-          closeTime,
-          yesBid: m.yes_bid / 100,
-          yesAsk: m.yes_ask / 100,
-          noBid: m.no_bid / 100,
-          noAsk: m.no_ask / 100,
-          yesBidCents: m.yes_bid,
-          yesAskCents: m.yes_ask,
-          noBidCents: m.no_bid,
-          noAskCents: m.no_ask,
-          lastPrice: m.last_price / 100,
-          feeMultiplier: m.fee_multiplier == null || !Number.isFinite(Number(m.fee_multiplier)) ? 1 : Number(m.fee_multiplier),
-          minutesUntilClose: Math.floor((closeTime - now) / 60000),
-          secondsUntilClose: Math.floor((closeTime - now) / 1000),
-          status: m.status,
-        });
+        const row = this._processMarketRaw(m, state, now);
+        if (row) processed.push(row);
       }
 
       state.updateMarkets(processed);
+      this.ws.setTickers(processed.map((m) => m.ticker));
 
-      // Clean up old open prices
       for (const ticker of Object.keys(state.marketOpenPrices)) {
-        if (!processed.find(m => m.ticker === ticker)) {
+        if (!processed.find((m) => m.ticker === ticker)) {
           delete state.marketOpenPrices[ticker];
           if (state.marketOpenPriceMeta) delete state.marketOpenPriceMeta[ticker];
         }
@@ -167,57 +227,66 @@ class KalshiMarketData extends BaseSkill {
     const markets = state.activeMarkets;
     if (markets.length === 0) return { markets: [], count: 0 };
 
-    const results = await Promise.allSettled(
-      markets.map(m => this.client.fetchMarket(m.ticker))
-    );
+    // Prefer WS quotes when healthy; still refresh REST periodically for floor_strike/status
+    const useRest = this.restFallback || this.ws.restFallback || !this.ws.isHealthy();
+    let refreshed = markets;
 
-    const refreshed = markets.map((m, i) => {
-      if (results[i].status === 'fulfilled' && results[i].value) {
-        return { ...m, ...results[i].value };
-      }
-      return m;
-    });
+    if (useRest) {
+      const results = await Promise.allSettled(
+        markets.map((m) => this.client.fetchMarket(m.ticker))
+      );
+      refreshed = markets.map((m, i) => {
+        if (results[i].status === 'fulfilled' && results[i].value) {
+          return { ...m, ...results[i].value };
+        }
+        return m;
+      });
+    } else {
+      // Light REST refresh every ~15s via discovery; keep WS prices
+      refreshed = markets.map((m) => ({ ...m }));
+    }
 
     state.updateMarkets(refreshed);
     this._marketCache = { data: refreshed, ts: Date.now() };
 
-    // Update unrealized P&L
     if (state.openPositions.length > 0) {
       let unrealized = 0;
       for (const pos of state.openPositions) {
-        const market = refreshed.find(m => m.ticker === pos.ticker);
+        const market = refreshed.find((m) => m.ticker === pos.ticker);
         if (!market) continue;
         const currentBid = pos.side === 'yes' ? (market.yesBid || 0) : (market.noBid || 0);
-        unrealized += (currentBid - pos.priceDecimal) * (pos.filledContracts || pos.contracts);
+        unrealized += (currentBid - pos.priceDecimal) * (pos.remainingContracts || pos.filledContracts || pos.contracts);
       }
       state.updateUnrealizedPnL(unrealized);
     }
 
-    return { markets: refreshed, count: refreshed.length };
+    return { markets: refreshed, count: refreshed.length, source: useRest ? 'rest' : 'ws' };
   }
 
   async _reconcilePositions(state) {
     try {
-      // Prune ghost orders
       const beforePrune = state.openPositions.length;
-      state.openPositions = state.openPositions.filter(p => {
+      state.openPositions = state.openPositions.filter((p) => {
         if ((p.filledContracts || 0) === 0 && p.type !== 'RECONCILED') return false;
         return true;
       });
       const pruned = beforePrune - state.openPositions.length;
 
-      // Clear stale pending orders
-      const stalePending = state.pendingOrders.length;
-      if (stalePending > 0) state.pendingOrders = [];
+      // Cancel exchange-side stale bot orders instead of only clearing local state
+      const orderExecutor = this.context.registry.get('order-executor');
+      if (orderExecutor) {
+        await orderExecutor.cancelStaleOpenOrders(this);
+      } else {
+        state.pendingOrders = [];
+      }
 
       const kalshiPositions = await this.client.fetchPositions(this.seriesTicker);
       const localPositions = state.openPositions;
 
-      // Build maps
       const kalshiMap = new Map();
       for (const kp of kalshiPositions) {
-        if (kp.yes_sub_total > 0) kalshiMap.set(`${kp.ticker}:yes`, { ticker: kp.ticker, side: 'yes', contracts: kp.yes_sub_total });
-        if (kp.no_sub_total > 0) kalshiMap.set(`${kp.ticker}:no`, { ticker: kp.ticker, side: 'no', contracts: kp.no_sub_total });
+        if (!kp.side || !(kp.contracts > 0)) continue;
+        kalshiMap.set(`${kp.ticker}:${kp.side}`, kp);
       }
 
       const localMap = new Map();
@@ -225,58 +294,97 @@ class KalshiMarketData extends BaseSkill {
         const key = `${lp.ticker}:${lp.side}`;
         const existing = localMap.get(key);
         if (existing) {
-          existing.contracts += (lp.filledContracts || lp.contracts);
+          existing.contracts += (lp.remainingContracts || lp.filledContracts || lp.contracts);
           existing.positions.push(lp);
         } else {
-          localMap.set(key, { contracts: lp.filledContracts || lp.contracts, positions: [lp] });
+          localMap.set(key, {
+            contracts: lp.remainingContracts || lp.filledContracts || lp.contracts,
+            positions: [lp],
+          });
         }
       }
 
-      let added = 0, removed = 0;
+      let added = 0;
+      let removed = 0;
 
-      // Add missing positions from Kalshi
       for (const [key, kp] of kalshiMap) {
         if (!localMap.has(key)) {
-          state.openPositions.push({
+          const pos = {
             orderId: `reconciled-${kp.ticker}-${kp.side}-${Date.now()}`,
             clientOrderId: 'reconciled',
-            ticker: kp.ticker, type: 'RECONCILED', side: kp.side,
-            contracts: kp.contracts, filledContracts: kp.contracts,
-            priceCents: 0, priceDecimal: 0, totalCost: 0,
-            edge: 0, modelProb: 0, reason: 'Reconciled from Kalshi portfolio',
-            entryTime: Date.now(), closeTime: 0, status: 'executed', isDualSide: false,
-          });
+            ticker: kp.ticker,
+            type: 'RECONCILED',
+            side: kp.side,
+            contracts: kp.contracts,
+            filledContracts: kp.contracts,
+            remainingContracts: kp.contracts,
+            priceCents: 0,
+            priceDecimal: 0,
+            totalCost: 0,
+            edge: 0,
+            modelProb: 0,
+            reason: 'Reconciled from Kalshi portfolio',
+            entryTime: Date.now(),
+            closeTime: 0,
+            status: 'executed',
+            isDualSide: false,
+          };
+          state.openPositions.push(pos);
+          if (this.context.tradingStore) this.context.tradingStore.savePosition(pos);
           added++;
         }
       }
 
-      // Remove phantom local positions
       const tickersToRemove = [];
       for (const [key, lp] of localMap) {
         if (!kalshiMap.has(key)) {
-          for (const pos of lp.positions) tickersToRemove.push(pos.orderId);
-          removed += lp.positions.length;
+          for (const pos of lp.positions) {
+            if (pos.dryRun) continue;
+            tickersToRemove.push(pos.orderId);
+          }
+          removed += lp.positions.filter((p) => !p.dryRun).length;
         }
       }
       if (tickersToRemove.length > 0) {
-        state.openPositions = state.openPositions.filter(p => !tickersToRemove.includes(p.orderId));
+        state.openPositions = state.openPositions.filter((p) => !tickersToRemove.includes(p.orderId));
       }
 
-      if (added > 0 || removed > 0) state.saveNow();
+      // Restore from SQLite on empty local after restart
+      if (this.context.tradingStore && state.openPositions.length === 0) {
+        for (const row of this.context.tradingStore.listOpenPositions()) {
+          state.openPositions.push({
+            orderId: row.order_id || row.id,
+            ticker: row.ticker,
+            side: row.side,
+            type: 'RESTORED',
+            contracts: row.contracts,
+            filledContracts: row.filled_contracts,
+            remainingContracts: row.remaining_contracts ?? row.filled_contracts,
+            priceDecimal: row.price_dollars,
+            totalCost: row.total_cost,
+            entryTime: row.entry_time,
+            closeTime: row.close_time,
+            status: row.status || 'open',
+            exitOrderId: row.exit_order_id,
+          });
+        }
+      }
 
+      if (added > 0 || removed > 0 || pruned > 0) state.saveNow();
       return { added, removed, pruned, total: state.openPositions.length };
     } catch (err) {
       return { error: err.message, added: 0, removed: 0 };
     }
   }
 
-  /**
-   * Direct access to underlying client and cache.
-   */
   getClient() { return this.client; }
   getMarketCache() { return this._marketCache; }
+  getWs() { return this.ws; }
+  getBrtiWindow() { return this.brtiWindow; }
 
   async stop() {
+    if (this._brtiTimer) clearInterval(this._brtiTimer);
+    if (this.ws) this.ws.stop();
     await super.stop();
   }
 }

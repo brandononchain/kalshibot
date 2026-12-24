@@ -1,6 +1,18 @@
+'use strict';
+
 const axios = require('axios');
 const crypto = require('crypto');
 const fs = require('fs');
+const {
+  normalizeMarket,
+  normalizeOrder,
+  normalizePosition,
+  buildCreateOrderV2,
+  extractFillCount,
+  formatDollars,
+  formatFixedPointCount,
+} = require('../lib/kalshi-v2');
+const { withBackoff } = require('../lib/http-backoff');
 
 class KalshiClient {
   constructor(config, state) {
@@ -8,11 +20,12 @@ class KalshiClient {
     this.state = state;
     this.privateKeyPem = null;
     this.baseUrl = config.KALSHI_API_BASE || 'https://api.elections.kalshi.com';
+    this.readBaseUrl = config.KALSHI_READ_API_BASE || this.baseUrl;
+    this.maxRetries = config.KALSHI_HTTP_MAX_RETRIES ?? 5;
   }
 
   loadPrivateKey() {
     if (!this.privateKeyPem) {
-      // Support base64-encoded key from env var (for Vercel/serverless)
       if (process.env.KALSHI_PRIVATE_KEY_BASE64) {
         this.privateKeyPem = Buffer.from(process.env.KALSHI_PRIVATE_KEY_BASE64, 'base64').toString('utf8');
       } else {
@@ -52,19 +65,39 @@ class KalshiClient {
     };
   }
 
+  async _request(method, apiPath, { body, baseUrl, timeout = 8000 } = {}) {
+    const urlBase = baseUrl || this.baseUrl;
+    return withBackoff(async () => {
+      const auth = this.generateAuth(method, apiPath);
+      const url = `${urlBase}${apiPath}`;
+      if (method === 'GET') {
+        return axios.get(url, { ...auth, timeout });
+      }
+      if (method === 'POST') {
+        return axios.post(url, body, { ...auth, timeout });
+      }
+      if (method === 'DELETE') {
+        return axios.delete(url, { ...auth, timeout, data: body });
+      }
+      throw new Error(`Unsupported method: ${method}`);
+    }, {
+      maxRetries: this.maxRetries,
+      onRetry: ({ attempt, delay }) => {
+        console.warn(`[Kalshi] HTTP 429 — retry ${attempt} after ${delay}ms (${method} ${apiPath})`);
+      },
+    });
+  }
+
   async get(apiPath) {
-    const auth = this.generateAuth('GET', apiPath);
-    return axios.get(`${this.baseUrl}${apiPath}`, { ...auth, timeout: 8000 });
+    return this._request('GET', apiPath);
   }
 
   async post(apiPath, body) {
-    const auth = this.generateAuth('POST', apiPath);
-    return axios.post(`${this.baseUrl}${apiPath}`, body, { ...auth, timeout: 8000 });
+    return this._request('POST', apiPath, { body });
   }
 
   async delete(apiPath) {
-    const auth = this.generateAuth('DELETE', apiPath);
-    return axios.delete(`${this.baseUrl}${apiPath}`, { ...auth, timeout: 8000 });
+    return this._request('DELETE', apiPath);
   }
 
   async fetchBalance() {
@@ -79,11 +112,11 @@ class KalshiClient {
         reserved: reservedCents / 100,
       };
 
-      this.state.updateBalance(balance);
-      this.state.updateKalshiConnection(true);
+      if (this.state?.updateBalance) this.state.updateBalance(balance);
+      if (this.state?.updateKalshiConnection) this.state.updateKalshiConnection(true);
       return balance;
     } catch (error) {
-      this.state.updateKalshiConnection(false);
+      if (this.state?.updateKalshiConnection) this.state.updateKalshiConnection(false);
       throw error;
     }
   }
@@ -98,74 +131,140 @@ class KalshiClient {
     try {
       const resp = await this.get(`/trade-api/v2/markets/${ticker}`);
       const m = resp.data.market;
-      return {
-        ticker: m.ticker,
-        status: m.status,
-        result: m.result,
-        yesBid: m.yes_bid / 100,
-        yesAsk: m.yes_ask / 100,
-        noBid: m.no_bid / 100,
-        noAsk: m.no_ask / 100,
-        lastPrice: m.last_price / 100,
-        yesBidCents: m.yes_bid,
-        yesAskCents: m.yes_ask,
-        noBidCents: m.no_bid,
-        noAskCents: m.no_ask,
-        openTime: new Date(m.open_time).getTime(),
-        closeTime: new Date(m.close_time).getTime(),
-      };
+      return normalizeMarket(m);
     } catch (error) {
       if (error.response?.status === 404) return null;
       throw error;
     }
   }
 
+  /**
+   * Place an order via V2 /portfolio/events/orders.
+   * Accepts either a raw V2 body or a legacy-style intent converted via buildCreateOrderV2.
+   */
   async placeOrder(orderData) {
-    const resp = await this.post('/trade-api/v2/portfolio/orders', orderData);
-    return resp.data.order;
+    const body = orderData?.side && orderData?.price && orderData?.count && orderData?.time_in_force
+      ? orderData
+      : buildCreateOrderV2({
+        ticker: orderData.ticker,
+        outcomeSide: orderData.outcomeSide || orderData.side,
+        action: orderData.action || 'buy',
+        priceDecimal: orderData.priceDecimal
+          ?? (orderData.yes_price != null ? orderData.yes_price / 100 : null)
+          ?? (orderData.no_price != null ? orderData.no_price / 100 : null)
+          ?? (orderData.price != null ? Number(orderData.price) : null),
+        count: orderData.count ?? orderData.contracts,
+        clientOrderId: orderData.client_order_id || orderData.clientOrderId,
+        postOnly: orderData.post_only ?? orderData.postOnly,
+        timeInForce: orderData.time_in_force || orderData.timeInForce,
+        selfTradePreventionType: orderData.self_trade_prevention_type || orderData.selfTradePreventionType,
+        expirationTime: orderData.expiration_time || orderData.expirationTime,
+      });
+
+    const resp = await this.post('/trade-api/v2/portfolio/events/orders', body);
+    const order = resp.data.order || resp.data;
+    return normalizeOrder(order) || order;
   }
 
   async getOrder(orderId) {
     const resp = await this.get(`/trade-api/v2/portfolio/orders/${orderId}`);
-    return resp.data.order;
+    const order = resp.data.order || resp.data;
+    return normalizeOrder(order) || order;
   }
 
-  async cancelOrder(orderId) {
-    const resp = await this.delete(`/trade-api/v2/portfolio/orders/${orderId}`);
+  /**
+   * Cancel via V2. marketTicker is required for auto-routing across exchange shards.
+   */
+  async cancelOrder(orderId, { marketTicker, exchangeIndex } = {}) {
+    const params = new URLSearchParams();
+    if (marketTicker) params.set('market_ticker', marketTicker);
+    if (exchangeIndex !== undefined && exchangeIndex !== null) {
+      params.set('exchange_index', String(exchangeIndex));
+    } else if (marketTicker) {
+      params.set('exchange_index', '-1');
+    }
+    const qs = params.toString();
+    const path = `/trade-api/v2/portfolio/events/orders/${orderId}${qs ? `?${qs}` : ''}`;
+    const resp = await this.delete(path);
     return resp.data;
   }
 
-  // Fetch actual positions from Kalshi (for reconciliation on startup)
+  async fetchOpenOrders({ ticker, eventTicker, limit = 100 } = {}) {
+    const params = new URLSearchParams({ status: 'resting', limit: String(limit) });
+    if (ticker) params.set('ticker', ticker);
+    if (eventTicker) params.set('event_ticker', eventTicker);
+    const resp = await this.get(`/trade-api/v2/portfolio/orders?${params.toString()}`);
+    const orders = resp.data.orders || [];
+    return orders.map((o) => normalizeOrder(o) || o);
+  }
+
   async fetchPositions(seriesTicker) {
     try {
-      // Fetch ALL unsettled positions (ticker filter requires exact market ticker, not series)
       const apiPath = `/trade-api/v2/portfolio/positions?settlement_status=unsettled&limit=200`;
       const resp = await this.get(apiPath);
       const all = resp.data.market_positions || [];
-      // Filter client-side to our series only
-      return all.filter(p => p.ticker && p.ticker.startsWith(seriesTicker));
+      const filtered = all.filter((p) => p.ticker && (!seriesTicker || p.ticker.startsWith(seriesTicker)));
+      const normalized = [];
+      for (const p of filtered) {
+        const n = normalizePosition(p);
+        if (!n) continue;
+        if (Array.isArray(n)) normalized.push(...n);
+        else if (n.contracts > 0) normalized.push(n);
+      }
+      return normalized;
     } catch (error) {
       console.error('[Kalshi] Failed to fetch positions:', error.message);
       return [];
     }
   }
 
-  // Sell existing position (for take-profit before settlement)
-  async sellPosition(ticker, side, count, priceCents) {
-    const orderData = {
+  /**
+   * Sell existing position (take-profit). Uses V2 ask/bid with YES-leg price.
+   */
+  async sellPosition(ticker, side, count, priceCentsOrDecimal, options = {}) {
+    const priceDecimal = priceCentsOrDecimal > 1
+      ? priceCentsOrDecimal / 100
+      : priceCentsOrDecimal;
+
+    return this.placeOrder(buildCreateOrderV2({
       ticker,
+      outcomeSide: side,
       action: 'sell',
-      side,
+      priceDecimal,
       count,
-      type: 'limit',
-      client_order_id: `sell-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
-    };
+      clientOrderId: options.clientOrderId || `sell-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      postOnly: options.postOnly === true,
+      timeInForce: options.timeInForce || (options.postOnly ? 'good_till_canceled' : 'immediate_or_cancel'),
+      selfTradePreventionType: options.selfTradePreventionType || 'taker_at_cross',
+      reduceOnly: options.reduceOnly !== false,
+    }));
+  }
 
-    if (side === 'yes') orderData.yes_price = priceCents;
-    else orderData.no_price = priceCents;
-
-    return this.placeOrder(orderData);
+  /**
+   * Optional CF Benchmarks BRTI passthrough (requires entitlement).
+   * Falls back gracefully when unauthorized.
+   */
+  async fetchBrti() {
+    try {
+      const path = '/trade-api/v2/cfbenchmarks/values?id=BRTI';
+      const resp = await this._request('GET', path, {
+        baseUrl: this.readBaseUrl.replace('api.elections.kalshi.com', 'external-api-read.kalshi.com')
+          .replace('external-api.kalshi.com', 'external-api-read.kalshi.com'),
+        timeout: 5000,
+      });
+      const data = resp.data?.data || resp.data;
+      const value = Number(data?.value ?? data?.price ?? data?.amount);
+      if (!Number.isFinite(value)) return null;
+      return { value, raw: data, ts: Date.now() };
+    } catch (err) {
+      if (err.response?.status === 401 || err.response?.status === 403) return null;
+      throw err;
+    }
   }
 }
 
 module.exports = KalshiClient;
+module.exports.buildCreateOrderV2 = buildCreateOrderV2;
+module.exports.formatDollars = formatDollars;
+module.exports.formatFixedPointCount = formatFixedPointCount;
+module.exports.extractFillCount = extractFillCount;
