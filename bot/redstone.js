@@ -1,12 +1,16 @@
 const axios = require('axios');
 
 class RedstoneFeed {
-  constructor(state) {
+  constructor(state, options = {}) {
     this.state = state;
     this.pollInterval = null;
     this.running = false;
+    this.enabled = options.enabled !== false;
     this.lastPrice = null;
     this.lastTimestamp = null;
+    this._failStreak = 0;
+    this._nextAttemptAt = 0;
+    this._loggedDisable = false;
 
     // RedStone gateway endpoints for direct data package fetching
     this.gateways = [
@@ -16,15 +20,17 @@ class RedstoneFeed {
   }
 
   start() {
+    if (!this.enabled) return;
     this.running = true;
-    // Poll every 3 seconds
+    // Poll every 3 seconds (backs off quietly when unreachable)
     this.fetchPrice();
     this.pollInterval = setInterval(() => this.fetchPrice(), 3000);
     console.log('[RedstoneFeed] Started polling (3s interval)');
   }
 
   async fetchPrice() {
-    if (!this.running) return;
+    if (!this.running || !this.enabled) return;
+    if (Date.now() < this._nextAttemptAt) return;
 
     // Try gateway API for fast signed data
     for (const gateway of this.gateways) {
@@ -56,6 +62,8 @@ class RedstoneFeed {
 
             this.lastPrice = median;
             this.lastTimestamp = timestamp;
+            this._failStreak = 0;
+            this._nextAttemptAt = 0;
             this.state.updateRedstonePrice(median, timestamp);
             return;
           }
@@ -77,11 +85,22 @@ class RedstoneFeed {
         const timestamp = resp.data[0].timestamp;
         this.lastPrice = price;
         this.lastTimestamp = timestamp;
+        this._failStreak = 0;
+        this._nextAttemptAt = 0;
         this.state.updateRedstonePrice(price, timestamp);
+        return;
       }
     } catch (err) {
-      // All sources failed, stay with last known price
-      this.state.connections.redstone = false;
+      // All sources failed — quiet backoff, avoid noisy reconnect loops
+    }
+
+    this._failStreak += 1;
+    this.state.connections.redstone = false;
+    const backoff = Math.min(300000, 5000 * (2 ** Math.min(this._failStreak, 5)));
+    this._nextAttemptAt = Date.now() + backoff;
+    if (!this._loggedDisable || this._failStreak === 3) {
+      console.warn(`[RedstoneFeed] Unreachable — backing off ${Math.round(backoff / 1000)}s (failures=${this._failStreak})`);
+      this._loggedDisable = true;
     }
   }
 

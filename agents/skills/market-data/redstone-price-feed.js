@@ -26,11 +26,17 @@ class RedstonePriceFeed extends BaseSkill {
   async initialize(context) {
     await super.initialize(context);
     const stateManager = context.registry.get('state-manager');
-    this.feed = new RedstoneFeed(stateManager.botState);
+    this.enabled = context.config.REDSTONE_ENABLED !== false
+      && process.env.REDSTONE_ENABLED !== 'false';
+    this.feed = new RedstoneFeed(stateManager.botState, { enabled: this.enabled });
   }
 
   async start() {
     await super.start();
+    if (!this.enabled) {
+      console.log('[RedstonePriceFeed] Disabled (REDSTONE_ENABLED=false) — skipping poll loop');
+      return;
+    }
     this.feed.start();
   }
 

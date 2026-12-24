@@ -7,6 +7,7 @@ const readline = require('readline');
 const { once } = require('events');
 const { finished } = require('stream/promises');
 const { KalshiCaptureReplay } = require('../lib/kalshi-capture-replay');
+const { openCaptureReadStream, captureStem } = require('../lib/capture-io');
 
 function usage() {
   return `Replay captured Kalshi JSONL without connecting to an exchange or placing orders.
@@ -38,9 +39,9 @@ function parseArgs(argv) {
     if (arg.startsWith('-')) throw new Error(`Unknown option: ${arg}`);
     inputs.push(arg);
   }
-  if (!inputs.length) throw new Error('Provide at least one capture JSONL file');
+  if (!inputs.length) throw new Error('Provide at least one capture JSONL/.jsonl.gz file');
   const first = path.resolve(inputs[0]);
-  const stem = first.replace(/\.jsonl$/i, '');
+  const stem = captureStem(first);
   return {
     help: false,
     inputs: inputs.map(file => path.resolve(file)),
@@ -75,7 +76,7 @@ async function replay(options) {
   let lineCount = 0;
   try {
     for (const input of options.inputs) {
-      const source = fs.createReadStream(input, { encoding: 'utf8' });
+      const source = openCaptureReadStream(input);
       const lines = readline.createInterface({ input: source, crlfDelay: Infinity });
       lineCount = 0;
       for await (const line of lines) {

@@ -105,6 +105,23 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+app.get('/api/status', (req, res) => {
+  const maker = agent.registry.get('maker-quoter');
+  const paper = maker?.getPaperStatus?.() || null;
+  const kalshi = agent.registry.get('kalshi-market-data');
+  res.json({
+    status: 'ok',
+    uptime: process.uptime(),
+    botRunning: Boolean(agent.running),
+    dryRun: config.DRY_RUN,
+    liveAck: config.LIVE_TRADING_ACK,
+    bindHost: BIND_HOST,
+    seriesTicker: config.SERIES_TICKER,
+    wsHealthy: Boolean(kalshi?.getWs?.()?.isHealthy?.()),
+    paper,
+  });
+});
+
 app.post('/api/bot/start', auth.requireAuth, (req, res) => {
   if (agent.running) {
     return res.json({ status: 'already_running' });
@@ -112,7 +129,8 @@ app.post('/api/bot/start', auth.requireAuth, (req, res) => {
   res.json({ status: 'starting', dryRun: config.DRY_RUN });
   agent.start()
     .then(() => {
-      io.emit('bot:status', { running: true, dryRun: config.DRY_RUN });
+      // Only advertise running after start() succeeds (start() clears running on failure)
+      io.emit('bot:status', { running: agent.running, dryRun: config.DRY_RUN });
     })
     .catch((err) => {
       console.error('[Server] Bot start failed:', err.message);

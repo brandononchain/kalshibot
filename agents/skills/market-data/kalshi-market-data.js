@@ -109,6 +109,12 @@ class KalshiMarketData extends BaseSkill {
     }
     market.lastBookUpdate = Date.now();
     this.restFallback = false;
+
+    // Virtual fill check for DRY_RUN paper quotes (event-driven)
+    const maker = this.context.registry.get('maker-quoter');
+    if (maker?.onBookUpdate) {
+      try { maker.onBookUpdate({ ticker: evt.ticker, quotes: q }); } catch (_) { /* ignore */ }
+    }
   }
 
   async handleTask(task) {

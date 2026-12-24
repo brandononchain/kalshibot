@@ -6,17 +6,17 @@
  * Produces a 70/30 chronological train/holdout report with 5s markouts + Brier.
  */
 
-const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
 const { KalshiCaptureReplay } = require('../lib/kalshi-capture-replay');
 const { MakerReplay, brierScore, evaluateTrainHoldout } = require('../lib/maker-replay');
 const { fairProbUp, effectiveTau } = require('../lib/brti-settlement');
 const { quotePrices } = require('../lib/avellaneda-stoikov');
+const { openCaptureReadStream } = require('../lib/capture-io');
 
 async function loadEvents(filePath) {
   const rl = readline.createInterface({
-    input: fs.createReadStream(filePath),
+    input: openCaptureReadStream(filePath),
     crlfDelay: Infinity,
   });
   const records = [];
@@ -30,7 +30,7 @@ async function loadEvents(filePath) {
 async function main() {
   const input = process.argv[2];
   if (!input) {
-    console.error('Usage: node scripts/simulate-maker-replay.js <capture.jsonl>');
+    console.error('Usage: node scripts/simulate-maker-replay.js <capture.jsonl|.jsonl.gz>');
     process.exit(2);
   }
   const records = await loadEvents(path.resolve(input));
