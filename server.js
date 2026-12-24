@@ -28,9 +28,13 @@ const config = {
   KALSHI_WS_URL: process.env.KALSHI_WS_URL || 'wss://api.elections.kalshi.com/trade-api/ws/v2',
 
   POLYMARKET_US_GATEWAY: process.env.POLYMARKET_US_GATEWAY || 'https://gateway.polymarket.us',
+  POLYMARKET_POLL_MS: parseInt(process.env.POLYMARKET_POLL_MS, 10) || 3000,
   // Legacy international endpoints kept only for optional tooling — trading uses US gateway
   POLYMARKET_GAMMA_API: process.env.POLYMARKET_GAMMA_API || 'https://gamma-api.polymarket.com',
   POLYMARKET_CLOB_API: process.env.POLYMARKET_CLOB_API || 'https://clob.polymarket.com',
+  PAPER_SUMMARY_LOG_MS: parseInt(process.env.PAPER_SUMMARY_LOG_MS, 10) || 30000,
+  PAPER_FILL_COOLDOWN_MS: parseInt(process.env.PAPER_FILL_COOLDOWN_MS, 10) || 2000,
+  PAPER_FILL_LOG_MS: parseInt(process.env.PAPER_FILL_LOG_MS, 10) || 5000,
 
   SERIES_TICKER: process.env.SERIES_TICKER || 'KXBTC15M',
   SLOT_DURATION: parseInt(process.env.SLOT_DURATION, 10) || 900,

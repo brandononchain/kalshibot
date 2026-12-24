@@ -145,6 +145,9 @@ See `.env.example` for the full list. Important knobs:
 | `DAILY_LOSS_LIMIT` | `24` | UTC day stop |
 | `AS_GAMMA` / `AS_DELTA` | `0.1` / `0.02` | Maker skew / half-spread |
 | `POLYMARKET_US_GATEWAY` | `https://gateway.polymarket.us` | Cross-venue prior (5m UTC CPC slug) |
+| `POLYMARKET_POLL_MS` | `3000` | Bot Polymarket US BBO poll interval |
+| `CAPTURE_POLYMARKET_POLL_MS` | `5000` | Capture-process Polymarket poll interval |
+| `PAPER_SUMMARY_LOG_MS` | `30000` | Min interval between DRY_RUN summary logs |
 | `QUOTE_COALESCE_MS` | `50` | Event-driven maker/toxic micro-batch |
 | `CAPTURE_GZIP` | `true` | Write `.jsonl.gz` captures |
 | `CAPTURE_MAX_DIR_MB` | `2048` | Auto-prune oldest captures |
