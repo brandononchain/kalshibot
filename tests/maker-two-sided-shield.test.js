@@ -483,45 +483,47 @@ test('_applyExitProtect caps short exit bid at avgEntry-edge', () => {
 test('backtest-maker.js runs on synthetic .jsonl.gz fixture', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kalshi-bt-'));
   const gzPath = path.join(dir, 'fixture.jsonl.gz');
-  const now = Date.now();
+  // Historical ISO window — exercises simulated clock + ISO close_time parsing
+  const openIso = '2026-12-22T12:00:00.000Z';
+  const closeIso = '2026-12-22T12:15:00.000Z';
+  const openTime = Date.parse(openIso);
+  const closeTime = Date.parse(closeIso);
   const ticker = 'KXBTC15M-FIXTURE';
-  const closeTime = now + 600_000;
-  const openTime = now - 100_000;
 
   const rows = [
     {
       type: 'market_metadata',
-      received_at_ms: now,
-      source_ts_ms: now,
+      received_at_ms: openTime,
+      source_ts_ms: openTime,
       payload: {
         ticker,
         floor_strike: 87000,
-        open_time: openTime,
-        close_time: closeTime,
+        open_time: openIso,
+        close_time: closeIso,
       },
     },
     {
       type: 'coinbase_ticker',
-      received_at_ms: now + 10,
-      source_ts_ms: now + 10,
+      received_at_ms: openTime + 10,
+      source_ts_ms: openTime + 10,
       payload: { price: 87000 },
     },
     {
       type: 'binance_book_ticker',
-      received_at_ms: now + 20,
-      source_ts_ms: now + 20,
+      received_at_ms: openTime + 20,
+      source_ts_ms: openTime + 20,
       payload: { bid: 86999, ask: 87001 },
     },
     {
       type: 'polymarket_us_quotes',
-      received_at_ms: now + 30,
-      source_ts_ms: now + 30,
+      received_at_ms: openTime + 30,
+      source_ts_ms: openTime + 30,
       payload: { yes_bid: 0.48, yes_ask: 0.52, mid: 0.50 },
     },
     {
       type: 'kalshi_ws',
-      received_at_ms: now + 100,
-      source_ts_ms: now + 100,
+      received_at_ms: openTime + 100,
+      source_ts_ms: openTime + 100,
       payload: {
         type: 'orderbook_snapshot',
         sid: 1,
@@ -535,8 +537,8 @@ test('backtest-maker.js runs on synthetic .jsonl.gz fixture', () => {
     },
     {
       type: 'kalshi_ws',
-      received_at_ms: now + 200,
-      source_ts_ms: now + 200,
+      received_at_ms: openTime + 200,
+      source_ts_ms: openTime + 200,
       payload: {
         type: 'trade',
         sid: 2,
@@ -569,7 +571,7 @@ test('backtest-maker.js runs on synthetic .jsonl.gz fixture', () => {
   assert.equal(run.status, 0, `stdout=${run.stdout}\nstderr=${run.stderr}`);
   assert.match(run.stdout, /markets=/i);
   assert.match(run.stdout, /fills=/i);
-  assert.match(run.stdout, /realized/i);
+  assert.match(run.stdout, /totalNet=/i);
 
   const legacy = spawnSync(process.execPath, [script, gzPath, '--legacy'], {
     encoding: 'utf8',
