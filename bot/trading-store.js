@@ -47,7 +47,8 @@ class TradingStore {
         bot_owned INTEGER DEFAULT 1,
         exit_of_order_id TEXT,
         taker_fill_cost_cents INTEGER DEFAULT 0,
-        taker_fees_cents INTEGER DEFAULT 0
+        taker_fees_cents INTEGER DEFAULT 0,
+        mode TEXT DEFAULT 'LIVE'
       );
 
       CREATE TABLE IF NOT EXISTS bot_positions (
@@ -138,6 +139,16 @@ class TradingStore {
         this.db.exec(`ALTER TABLE bot_orders ADD COLUMN mode TEXT DEFAULT 'LIVE'`);
       }
     } catch (_) { /* ignore */ }
+
+    // Historical paper orders used dry-% ids before mode was tracked — backfill
+    try {
+      this.db.exec(`
+        UPDATE bot_orders
+        SET mode = 'DRY_RUN'
+        WHERE order_id LIKE 'dry-%'
+          AND (mode IS NULL OR mode = '' OR mode = 'LIVE')
+      `);
+    } catch (_) { /* ignore */ }
   }
 
   _prepare() {
@@ -146,12 +157,12 @@ class TradingStore {
         order_id, client_order_id, ticker, side, action, price_dollars, count,
         fill_count, remaining_count, status, post_only, reserved_cost, edge,
         model_prob, signal_type, close_time, placed_at, updated_at, bot_owned,
-        exit_of_order_id, taker_fill_cost_cents, taker_fees_cents
+        exit_of_order_id, taker_fill_cost_cents, taker_fees_cents, mode
       ) VALUES (
         @order_id, @client_order_id, @ticker, @side, @action, @price_dollars, @count,
         @fill_count, @remaining_count, @status, @post_only, @reserved_cost, @edge,
         @model_prob, @signal_type, @close_time, @placed_at, @updated_at, @bot_owned,
-        @exit_of_order_id, @taker_fill_cost_cents, @taker_fees_cents
+        @exit_of_order_id, @taker_fill_cost_cents, @taker_fees_cents, @mode
       )
       ON CONFLICT(order_id) DO UPDATE SET
         fill_count=excluded.fill_count,
@@ -159,6 +170,7 @@ class TradingStore {
         status=excluded.status,
         taker_fill_cost_cents=excluded.taker_fill_cost_cents,
         taker_fees_cents=excluded.taker_fees_cents,
+        mode=COALESCE(excluded.mode, bot_orders.mode),
         updated_at=excluded.updated_at
     `);
 
@@ -248,8 +260,11 @@ class TradingStore {
 
   saveOrder(order) {
     const now = Date.now();
+    const orderId = order.orderId || order.order_id;
+    const inferredMode = order.mode
+      || (orderId && String(orderId).startsWith('dry-') ? 'DRY_RUN' : 'LIVE');
     this._upsertOrder.run({
-      order_id: order.orderId || order.order_id,
+      order_id: orderId,
       client_order_id: order.clientOrderId || order.client_order_id || null,
       ticker: order.ticker,
       side: order.side,
@@ -271,14 +286,8 @@ class TradingStore {
       exit_of_order_id: order.exitOfOrderId || null,
       taker_fill_cost_cents: order.takerFillCostCents || 0,
       taker_fees_cents: order.takerFeesCents || 0,
+      mode: inferredMode,
     });
-    // Persist mode when column exists (DRY_RUN paper orders)
-    if (order.mode) {
-      try {
-        this.db.prepare('UPDATE bot_orders SET mode = ? WHERE order_id = ?')
-          .run(order.mode, order.orderId || order.order_id);
-      } catch (_) { /* older schema */ }
-    }
   }
 
   savePosition(pos) {

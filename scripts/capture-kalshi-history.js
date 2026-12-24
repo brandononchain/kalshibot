@@ -23,6 +23,7 @@ const {
   parseBboPayload,
   nextRolloverMs,
 } = require('../lib/polymarket-us');
+const { withBackoff, parseRetryAfter } = require('../lib/http-backoff');
 const { buildSubscribeMessage, buildUpdateSubscriptionMessage } = require('../lib/kalshi-ws-messages');
 
 const seriesTicker = process.env.CAPTURE_SERIES_TICKER || process.env.SERIES_TICKER || 'KXBTC15M';
@@ -120,6 +121,10 @@ let coinbaseRetryMs = 1000;
 let polyTimer = null;
 let polyRolloverTimer = null;
 const polyGateway = process.env.POLYMARKET_US_GATEWAY || 'https://gateway.polymarket.us';
+const polyPollMs = Math.max(2000, Number(process.env.CAPTURE_POLYMARKET_POLL_MS) || 5000);
+let polyBackoffUntil = 0;
+let polyBackoffMs = 0;
+let polyLastRateLimitLog = 0;
 const polyHttp = axios.create({
   timeout: 5000,
   httpAgent: new http.Agent({ keepAlive: true }),
@@ -471,9 +476,39 @@ function connectBinanceGlobal() {
 
 async function pollPolymarketUs() {
   if (stopping) return;
+  if (Date.now() < polyBackoffUntil) return;
   const slug = activeMarketSlug();
   try {
-    const resp = await polyHttp.get(`${polyGateway}/v1/markets/${encodeURIComponent(slug)}/bbo`);
+    const resp = await withBackoff(
+      async () => {
+        try {
+          return await polyHttp.get(`${polyGateway}/v1/markets/${encodeURIComponent(slug)}/bbo`);
+        } catch (error) {
+          if (error.response?.status === 429) {
+            const header = error.response.headers?.['retry-after']
+              ?? error.response.headers?.['Retry-After'];
+            const retryMs = parseRetryAfter(header);
+            const base = polyBackoffMs > 0 ? polyBackoffMs * 2 : Math.max(polyPollMs, 5000);
+            polyBackoffMs = Math.min(60000, retryMs != null ? Math.max(retryMs, base) : base);
+            polyBackoffUntil = Date.now() + polyBackoffMs;
+            const now = Date.now();
+            if (now - polyLastRateLimitLog > 30000) {
+              console.warn(`[capture] Polymarket US HTTP 429 — backing off ${polyBackoffMs}ms`);
+              polyLastRateLimitLog = now;
+              writeEvent('polymarket_us_rate_limited', {
+                gateway: polyGateway,
+                slug,
+                backoff_ms: polyBackoffMs,
+                retry_after: header || null,
+              });
+            }
+          }
+          throw error;
+        }
+      },
+      { maxRetries: 3, baseDelayMs: Math.max(1000, polyPollMs), maxDelayMs: 60000 }
+    );
+    polyBackoffMs = 0;
     const quotes = parseBboPayload(resp.data, slug);
     writeEvent('polymarket_us_quotes', {
       gateway: polyGateway,
@@ -482,6 +517,8 @@ async function pollPolymarketUs() {
       quotes,
     });
   } catch (error) {
+    // Rate limits are handled via backoff events — do not spam capture_error
+    if (error.response?.status === 429) return;
     writeEvent('capture_error', {
       stage: 'polymarket_us',
       slug,
@@ -598,7 +635,8 @@ async function main() {
   if (enableBinanceGlobal) connectBinanceGlobal();
   if (enableCoinbase) connectCoinbase();
   await pollPolymarketUs();
-  polyTimer = setInterval(pollPolymarketUs, Math.max(intervalMs, 4000));
+  polyTimer = setInterval(pollPolymarketUs, polyPollMs);
+  console.log(`Polymarket US poll interval: ${polyPollMs}ms`);
   schedulePolyRollover();
   retentionTimer = setInterval(() => pruneCaptureDir(outputDir, maxDirMb, { keepPath: outputPath }), 60000);
   await refreshMarkets();

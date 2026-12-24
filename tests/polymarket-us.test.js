@@ -9,9 +9,11 @@ const {
   marketSlugForWindow,
   activeMarketSlug,
   parseBboPayload,
+  moneyValue,
   nextRolloverMs,
   WINDOW_SEC,
 } = require('../lib/polymarket-us');
+const { withBackoff, parseRetryAfter } = require('../lib/http-backoff');
 
 test('UTC 5-minute window slug uses YYYY-MM-DD-HHMMz', () => {
   // 2026-03-24 14:37:12 UTC → window start 14:35
@@ -34,6 +36,13 @@ test('window floors exactly on 5-minute boundaries', () => {
 test('nextRolloverMs lands on the following window', () => {
   const ts = Date.UTC(2026, 2, 24, 14, 37, 12);
   assert.equal(nextRolloverMs(ts), Date.UTC(2026, 2, 24, 14, 40, 0));
+});
+
+test('moneyValue unwraps {value,currency} and plain numbers', () => {
+  assert.equal(moneyValue({ value: '0.9000', currency: 'USD' }), 0.9);
+  assert.equal(moneyValue('0.91'), 0.91);
+  assert.equal(moneyValue(0.55), 0.55);
+  assert.equal(moneyValue(null), null);
 });
 
 test('parseBboPayload reads explicit up/down bid-ask fields', () => {
@@ -68,7 +77,53 @@ test('parseBboPayload handles nested bbo and marketSides', () => {
   assert.equal(fromSides.downMid, 0.45);
 });
 
+test('parseBboPayload reads live Polymarket US marketData + money objects', () => {
+  // Exact live shape observed on copybot-ash gateway.polymarket.us
+  const live = {
+    marketData: {
+      marketSlug: 'cpc-btc-updown-5m-2026-12-24-0510z',
+      bestBid: { value: '0.9000', currency: 'USD' },
+      bestAsk: { value: '0.9100', currency: 'USD' },
+      bestBidSize: { value: '120.0000', currency: 'SHARE' },
+      bestAskSize: { value: '85.5000', currency: 'SHARE' },
+    },
+  };
+  const quotes = parseBboPayload(live);
+  assert.ok(quotes, 'must parse wrapped marketData');
+  assert.equal(quotes.upBid, 0.9);
+  assert.equal(quotes.upAsk, 0.91);
+  assert.ok(Math.abs(quotes.upMid - 0.905) < 1e-9);
+  assert.equal(quotes.slug, 'cpc-btc-updown-5m-2026-12-24-0510z');
+  assert.ok(Number.isFinite(quotes.downMid));
+});
+
+test('parseBboPayload accepts best_bid/best_ask snake_case and plain strings', () => {
+  const q = parseBboPayload({
+    best_bid: '0.42',
+    best_ask: '0.44',
+  });
+  assert.equal(q.upBid, 0.42);
+  assert.equal(q.upAsk, 0.44);
+});
+
 test('parseBboPayload returns null for empty payloads', () => {
   assert.equal(parseBboPayload(null), null);
   assert.equal(parseBboPayload({}), null);
+  assert.equal(parseBboPayload({ marketData: {} }), null);
+});
+
+test('429 backoff honors Retry-After for Polymarket-style errors', async () => {
+  let attempts = 0;
+  const result = await withBackoff(async () => {
+    attempts += 1;
+    if (attempts < 2) {
+      const err = new Error('rate limited');
+      err.response = { status: 429, headers: { 'retry-after': '0' } };
+      throw err;
+    }
+    return { ok: true };
+  }, { maxRetries: 3, baseDelayMs: 1, maxDelayMs: 10 });
+  assert.equal(result.ok, true);
+  assert.equal(attempts, 2);
+  assert.equal(parseRetryAfter('2'), 2000);
 });
