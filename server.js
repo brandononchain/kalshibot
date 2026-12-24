@@ -118,7 +118,14 @@ app.get('/api/status', (req, res) => {
   const paper = maker?.getPaperStatus?.() || null;
   const kalshi = agent.registry.get('kalshi-market-data');
   const poly = agent.registry.get('polymarket-price-feed');
-  const polymarket = poly?.getStatus?.() || {
+  const state = agent.state;
+  const active = state?.activeMarkets?.[0] || null;
+  const kalshiCloseMs = active?.closeTime ?? null;
+  let kalshiMid = null;
+  if (active && Number.isFinite(active.yesBid) && Number.isFinite(active.yesAsk)) {
+    kalshiMid = (active.yesBid + active.yesAsk) / 2;
+  }
+  const polymarket = poly?.getStatus?.(kalshiCloseMs, kalshiMid) || {
     connected: false,
     transport: 'none',
     slug: null,
@@ -127,6 +134,9 @@ app.get('/api/status', (req, res) => {
     mid: null,
     updatedAt: null,
     rateLimitHits: 0,
+    leadLagDelta: null,
+    alignedWindow: false,
+    arbSpread: null,
   };
   res.json({
     status: 'ok',

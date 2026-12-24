@@ -1,5 +1,11 @@
 /**
  * ProbabilityModel — floor_strike + BRTI 60s averaging effective tau.
+ *
+ * Fair value is anchored to BRTI/spot vs floor_strike with horizon-scaled
+ * sigma (per-second vol × √T). Polymarket US is NOT averaged into fair value;
+ * it only contributes a bounded lead-lag micro-adjustment. Liquid Kalshi mid
+ * is used for shrinkage/sanity so fair never runs ±30¢ away unless spot has
+ * clearly moved through the strike.
  */
 
 const BaseSkill = require('../../core/base-skill');
@@ -7,8 +13,12 @@ const {
   fairProbUp,
   effectiveTau,
   calibrateSigma,
+  shrinkFairToKalshiMid,
   normalCDF,
 } = require('../../../lib/brti-settlement');
+
+const MAX_POLY_LEADLAG_ADJ = 0.03;
+const KALSHI_MID_MAX_DEV = 0.30;
 
 class ProbabilityModel extends BaseSkill {
   constructor() {
@@ -19,7 +29,7 @@ class ProbabilityModel extends BaseSkill {
       capabilities: ['calculate-probability', 'kelly-size', 'fair-prob-up'],
       dependencies: ['binance-price-feed', 'state-manager', 'kalshi-market-data'],
     });
-    this.volFloor = 1e-4;
+    this.volFloor = 1e-4; // per-second log-return floor
   }
 
   async initialize(context) {
@@ -32,10 +42,12 @@ class ProbabilityModel extends BaseSkill {
       case 'calculate-probability': {
         const {
           currentPrice, openPrice, timeRemainingMs, totalDurationMs, observedBrtiPrints,
+          kalshiMid, polymarketLeadLag,
         } = task.params || {};
         const binanceFeed = this.context.registry.get('binance-price-feed').getFeed();
         return this.calculateImpliedProbability(
-          currentPrice, openPrice, timeRemainingMs, totalDurationMs, binanceFeed, observedBrtiPrints
+          currentPrice, openPrice, timeRemainingMs, totalDurationMs, binanceFeed,
+          observedBrtiPrints, { kalshiMid, polymarketLeadLag }
         );
       }
 
@@ -60,13 +72,14 @@ class ProbabilityModel extends BaseSkill {
 
   fairValue({
     spot, floorStrike, timeRemainingSec, totalDurationSec = 900, observedBrtiPrints = 0, sigma,
+    kalshiMid = null, polymarketLeadLag = null,
   }) {
     const binanceFeed = this.context.registry.get('binance-price-feed')?.getFeed();
     const returns = binanceFeed?.priceHistory
       ? this._returnsFromHistory(binanceFeed.priceHistory, totalDurationSec)
       : [];
-    const sig = sigma || calibrateSigma(returns, this.volFloor);
-    const probUp = fairProbUp({
+    const sig = sigma || this._horizonSigma(returns, totalDurationSec, binanceFeed);
+    const rawProb = fairProbUp({
       spot,
       floorStrike,
       sigma: sig,
@@ -74,13 +87,19 @@ class ProbabilityModel extends BaseSkill {
       observedBrtiPrints,
       totalDurationSec,
     });
+    const adjusted = this._applyAnchors(rawProb, {
+      spot, floorStrike, kalshiMid, polymarketLeadLag,
+    });
     const tauEff = effectiveTau(timeRemainingSec, { observedPrints: observedBrtiPrints });
     return {
-      probUp,
-      probDown: 1 - probUp,
+      probUp: adjusted.probUp,
+      probDown: 1 - adjusted.probUp,
+      rawProbUp: rawProb,
       sigma: sig,
       tauEff,
       move: floorStrike > 0 ? (spot - floorStrike) / floorStrike : 0,
+      kalshiShrink: adjusted.kalshiShrink,
+      polyLeadLagAdj: adjusted.polyLeadLagAdj,
     };
   }
 
@@ -96,8 +115,49 @@ class ProbabilityModel extends BaseSkill {
     return rets;
   }
 
+  /**
+   * Horizon-scaled sigma over totalDurationSec.
+   * getRecentVolatility already returns horizon vol; calibrateSigma returns
+   * per-sample (≈per-second) and must be × √T. SIGMA_FLOOR is per-second.
+   */
+  _horizonSigma(returns, totalDurationSec, binanceFeed) {
+    const T = Math.max(1, totalDurationSec || 900);
+    const minHorizon = this.volFloor * Math.sqrt(T);
+    let sigma = null;
+    if (binanceFeed?.getRecentVolatility) {
+      sigma = binanceFeed.getRecentVolatility(T);
+    }
+    if (!Number.isFinite(sigma) || sigma <= 0) {
+      sigma = calibrateSigma(returns, this.volFloor, T);
+    }
+    return Math.max(minHorizon, sigma);
+  }
+
+  _applyAnchors(rawProb, { spot, floorStrike, kalshiMid, polymarketLeadLag }) {
+    let polyLeadLagAdj = 0;
+    if (Number.isFinite(polymarketLeadLag)) {
+      polyLeadLagAdj = Math.max(
+        -MAX_POLY_LEADLAG_ADJ,
+        Math.min(MAX_POLY_LEADLAG_ADJ, polymarketLeadLag)
+      );
+    }
+    const withLeadLag = Math.max(0.001, Math.min(0.999, rawProb + polyLeadLagAdj));
+    const probUp = shrinkFairToKalshiMid(withLeadLag, kalshiMid, {
+      spot,
+      floorStrike,
+      maxDev: KALSHI_MID_MAX_DEV,
+    });
+    return {
+      probUp,
+      kalshiShrink: Number.isFinite(kalshiMid) ? probUp - withLeadLag : 0,
+      polyLeadLagAdj,
+    };
+  }
+
   calculateImpliedProbability(
-    currentPrice, openPrice, timeRemainingMs, totalDurationMs, binanceFeed, observedBrtiPrints = 0
+    currentPrice, openPrice, timeRemainingMs, totalDurationMs, binanceFeed,
+    observedBrtiPrints = 0,
+    anchors = {}
   ) {
     if (!currentPrice || !openPrice || openPrice === 0) {
       return { probUp: 0.5, probDown: 0.5 };
@@ -118,13 +178,9 @@ class ProbabilityModel extends BaseSkill {
     const totalDurationSec = totalDurationMs / 1000;
     const timeRemainingSec = Math.max(0, timeRemainingMs / 1000);
     const returns = this._returnsFromHistory(binanceFeed?.priceHistory || [], totalDurationSec);
-    // Scale per-sample returns to a contract-horizon sigma roughly: use getRecentVolatility when available
-    let sigma = binanceFeed?.getRecentVolatility
-      ? binanceFeed.getRecentVolatility(totalDurationSec)
-      : calibrateSigma(returns, this.volFloor);
-    sigma = Math.max(this.volFloor, sigma);
+    const sigma = this._horizonSigma(returns, totalDurationSec, binanceFeed);
 
-    const result = fairProbUp({
+    const rawProb = fairProbUp({
       spot: currentPrice,
       floorStrike: openPrice,
       sigma,
@@ -133,19 +189,30 @@ class ProbabilityModel extends BaseSkill {
       totalDurationSec,
     });
 
+    const { kalshiMid = null, polymarketLeadLag = null } = anchors || {};
+    const adjusted = this._applyAnchors(rawProb, {
+      spot: currentPrice,
+      floorStrike: openPrice,
+      kalshiMid,
+      polymarketLeadLag,
+    });
+
     const move = (currentPrice - openPrice) / openPrice;
     const tauEff = effectiveTau(timeRemainingSec, { observedPrints: observed || 0 });
     const remainingSigma = sigma * Math.sqrt(Math.max(1e-12, tauEff / totalDurationSec));
 
     return {
-      probUp: result,
-      probDown: 1 - result,
+      probUp: adjusted.probUp,
+      probDown: 1 - adjusted.probUp,
+      rawProbUp: rawProb,
       move,
       movePct: move * 100,
       z: remainingSigma > 0 ? move / remainingSigma : 0,
       sigma,
       remainingSigma,
       tauEff,
+      kalshiShrink: adjusted.kalshiShrink,
+      polyLeadLagAdj: adjusted.polyLeadLagAdj,
       reference: 'floor_strike_or_open',
     };
   }
@@ -157,3 +224,5 @@ class ProbabilityModel extends BaseSkill {
 }
 
 module.exports = ProbabilityModel;
+module.exports.MAX_POLY_LEADLAG_ADJ = MAX_POLY_LEADLAG_ADJ;
+module.exports.KALSHI_MID_MAX_DEV = KALSHI_MID_MAX_DEV;

@@ -18,9 +18,11 @@ const {
   WINDOW_SEC,
   activeMarketSlug,
   activeWindowStartMs,
+  activeWindowEndMs,
   nextRolloverMs,
   parseBboPayload,
   marketSlugForWindow,
+  windowsAligned,
 } = require('../lib/polymarket-us');
 const {
   PolymarketUsWs,
@@ -30,6 +32,8 @@ const { withBackoff, parseRetryAfter } = require('../lib/http-backoff');
 
 const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 8 });
 const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 8 });
+const DEFAULT_WS_GRACE_MS = 5000;
+const MID_HISTORY_MAX = 120;
 
 class PolymarketFeed {
   constructor(state, config) {
@@ -51,10 +55,18 @@ class PolymarketFeed {
     this._rateLimitHits = 0;
     this._transport = 'none';
     this._ws = null;
+    this._wsGraceTimer = null;
+    this._wsGraceMs = Math.max(
+      500,
+      Number(config.POLYMARKET_WS_GRACE_MS) || DEFAULT_WS_GRACE_MS
+    );
     this._wsWanted = hasWsCredentials({
       keyId: config.POLYMARKET_US_KEY_ID,
       secretKey: config.POLYMARKET_US_SECRET_KEY,
     });
+    /** @type {{ ts: number, mid: number, slug: string|null }[]} */
+    this._midHistory = [];
+    this._startupRestSkipped = false;
     this._http = axios.create({
       timeout: 4000,
       httpAgent,
@@ -70,17 +82,31 @@ class PolymarketFeed {
     this._scheduleRollover();
 
     if (this._wsWanted) {
+      // WS-first: skip the immediate startup REST poll that caused HTTP 429
+      // while the WebSocket was connecting in the same second.
+      this._startupRestSkipped = true;
       this._startWs();
+      this._wsGraceTimer = setTimeout(() => {
+        this._wsGraceTimer = null;
+        if (!this.running) return;
+        if (this._transport === 'ws' && this._ws?.connected) return;
+        console.warn(
+          `[PolymarketFeed] WS grace ${this._wsGraceMs}ms elapsed without connect — REST fallback`
+        );
+        this._transport = 'rest';
+        this._ensureRestPolling();
+        this.pollActiveMarkets().catch(() => {});
+      }, this._wsGraceMs);
     } else {
       this._transport = 'rest';
+      this._startupRestSkipped = false;
       console.log(
         `[PolymarketFeed] No POLYMARKET_US_KEY_ID/SECRET — REST only ` +
         `(gateway ${this.gateway}, poll=${this.pollMs}ms)`
       );
+      this._ensureRestPolling();
+      this.pollActiveMarkets().catch(() => {});
     }
-
-    this._ensureRestPolling();
-    this.pollActiveMarkets().catch(() => {});
   }
 
   stop() {
@@ -90,6 +116,10 @@ class PolymarketFeed {
       this.pollInterval = null;
     }
     if (this.rolloverTimer) clearTimeout(this.rolloverTimer);
+    if (this._wsGraceTimer) {
+      clearTimeout(this._wsGraceTimer);
+      this._wsGraceTimer = null;
+    }
     if (this._ws) {
       this._ws.stop();
       this._ws = null;
@@ -112,7 +142,11 @@ class PolymarketFeed {
       this._transport = 'ws';
       this.state.updateConnection('polymarket', true);
       console.log('[PolymarketFeed] Polymarket US WebSocket connected (read-only markets)');
-      // WS is primary — stop aggressive REST polling while healthy
+      // WS is primary — cancel grace REST fallback and stop polling while healthy
+      if (this._wsGraceTimer) {
+        clearTimeout(this._wsGraceTimer);
+        this._wsGraceTimer = null;
+      }
       this._stopRestPolling();
     });
 
@@ -165,9 +199,9 @@ class PolymarketFeed {
   }
 
   /**
-   * Prefer the live Polymarket US 5m window as a fair-value prior for KXBTC15M.
-   * closeTimeMs is accepted for API compatibility but the live prior is the
-   * active UTC 5-minute CPC market.
+   * Live Polymarket US 5m CPC market slug. closeTimeMs is accepted for API
+   * compatibility; the active UTC 5-minute window is the cross-venue feed.
+   * Do NOT treat a raw 5m probability as a 15m Kalshi fair-value prior.
    */
   getSlug(_closeTimeMs, nowMs = Date.now()) {
     return activeMarketSlug(nowMs);
@@ -235,6 +269,36 @@ class PolymarketFeed {
     return parseBboPayload(resp.data, slug);
   }
 
+  _recordMid(mid, slug, now = Date.now()) {
+    if (!Number.isFinite(mid)) return;
+    this._midHistory.push({ ts: now, mid, slug: slug || null });
+    const cutoff = now - 15000;
+    while (this._midHistory.length > MID_HISTORY_MAX || (this._midHistory[0] && this._midHistory[0].ts < cutoff)) {
+      this._midHistory.shift();
+    }
+  }
+
+  /**
+   * Recent Δmid over lookbackMs (default 3s) for lead-lag / toxic-flow micro-adj.
+   * Bounded by callers; never averaged raw into 15m fair value.
+   */
+  getLeadLagDelta(lookbackMs = 3000, now = Date.now()) {
+    if (!this._midHistory.length) return null;
+    const latest = this._midHistory[this._midHistory.length - 1];
+    if (!latest || !Number.isFinite(latest.mid)) return null;
+    const target = now - Math.max(250, lookbackMs);
+    let older = null;
+    for (let i = this._midHistory.length - 1; i >= 0; i--) {
+      if (this._midHistory[i].ts <= target) {
+        older = this._midHistory[i];
+        break;
+      }
+      older = this._midHistory[i];
+    }
+    if (!older || older === latest) return 0;
+    return latest.mid - older.mid;
+  }
+
   _applyQuotes(quotes, transport, now = Date.now()) {
     if (!quotes) return null;
     const slug = quotes.slug || this.getSlug(now);
@@ -245,12 +309,14 @@ class PolymarketFeed {
       transport,
       gateway: this.gateway,
       windowSec: WINDOW_SEC,
+      windowEndMs: activeWindowEndMs(now),
       fetchedAt: now,
       updatedAt: quotes.updatedAt || now,
     };
     this._currentSlug = result.slug;
     this._transport = transport;
     this.cache[slug] = { data: result, fetchedAt: now };
+    this._recordMid(result.upMid, result.slug, now);
     this.state.updateConnection('polymarket', true);
     if (this.state.polymarketCache) {
       this.state.polymarketCache[slug] = result;
@@ -332,9 +398,9 @@ class PolymarketFeed {
   }
 
   /**
-   * Snapshot for GET /api/status.
+   * Snapshot for GET /api/status — includes lead-lag delta and aligned-window arb.
    */
-  getStatus() {
+  getStatus(kalshiCloseMs = null, kalshiMid = null) {
     let live = null;
     if (this._ws?.connected) {
       live = this._ws.getLatest();
@@ -344,26 +410,47 @@ class PolymarketFeed {
     }
     if (!live) live = this.getCachedPrice();
 
+    const now = Date.now();
     const connected = this._transport === 'ws'
       ? Boolean(this._ws?.connected)
       : Boolean(live);
+    const mid = live?.upMid ?? null;
+    const closeMs = Number.isFinite(kalshiCloseMs) ? kalshiCloseMs : null;
+    const aligned = closeMs != null ? windowsAligned(closeMs, now) : false;
+    let arbSpread = null;
+    if (aligned && Number.isFinite(mid) && Number.isFinite(kalshiMid)) {
+      arbSpread = mid - kalshiMid;
+    }
+
     return {
       connected,
       transport: this.running ? (this._transport || 'none') : 'none',
       slug: live?.slug || this._currentSlug || (this.running ? activeMarketSlug() : null),
       bid: live?.upBid ?? null,
       ask: live?.upAsk ?? null,
-      mid: live?.upMid ?? null,
+      mid,
       updatedAt: live?.updatedAt || live?.fetchedAt || null,
       rateLimitHits: this._rateLimitHits,
+      leadLagDelta: this.getLeadLagDelta(3000, now),
+      alignedWindow: aligned,
+      arbSpread,
+      windowEndMs: live?.windowEndMs ?? activeWindowEndMs(now),
+      startupRestSkipped: this._startupRestSkipped,
     };
+  }
+
+  /**
+   * Arb / lead-lag snapshot for a specific Kalshi close (maker / signal path).
+   */
+  getArbStatus(kalshiCloseMs, kalshiMid = null) {
+    return this.getStatus(kalshiCloseMs, kalshiMid);
   }
 
   async pollActiveMarkets() {
     if (!this.running) return;
     if (this._transport === 'ws' && this._ws?.connected) return;
     if (Date.now() < this._backoffUntil) return;
-    // Always refresh the live 5m prior (aligns to KXBTC15M as cross-venue signal)
+    // Cross-venue signal only — never treated as 15m fair-value prior
     await this.fetchPrice(Date.now() + this.slotDuration * 1000);
   }
 }

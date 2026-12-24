@@ -28,6 +28,9 @@ function buildStatusHandler(agentStub) {
       mid: null,
       updatedAt: null,
       rateLimitHits: 0,
+      leadLagDelta: null,
+      alignedWindow: false,
+      arbSpread: null,
     };
     const body = JSON.stringify({
       status: 'ok',
@@ -122,6 +125,9 @@ test('GET /api/status defaults polymarket to none when feed missing', async () =
       mid: null,
       updatedAt: null,
       rateLimitHits: 0,
+      leadLagDelta: null,
+      alignedWindow: false,
+      arbSpread: null,
     });
   } finally {
     await new Promise((resolve) => server.close(resolve));
