@@ -64,7 +64,7 @@ class PolymarketPriceFeed extends BaseSkill {
     return this.feed ? this.feed.getCachedPrice(closeTimeMs) : null;
   }
 
-  getStatus(kalshiCloseMs = null, kalshiMid = null) {
+  getStatus(kalshiCloseMs = null, kalshiMid = null, kalshiStrike = null) {
     if (!this.feed?.getStatus) {
       return {
         connected: false,
@@ -77,15 +77,19 @@ class PolymarketPriceFeed extends BaseSkill {
         rateLimitHits: 0,
         leadLagDelta: null,
         alignedWindow: false,
+        strikeMatched: false,
+        polyStrike: null,
         arbSpread: null,
       };
     }
-    return this.feed.getStatus(kalshiCloseMs, kalshiMid);
+    return this.feed.getStatus(kalshiCloseMs, kalshiMid, kalshiStrike);
   }
 
-  getArbStatus(kalshiCloseMs, kalshiMid = null) {
-    if (this.feed?.getArbStatus) return this.feed.getArbStatus(kalshiCloseMs, kalshiMid);
-    return this.getStatus(kalshiCloseMs, kalshiMid);
+  getArbStatus(kalshiCloseMs, kalshiMid = null, kalshiStrike = null) {
+    if (this.feed?.getArbStatus) {
+      return this.feed.getArbStatus(kalshiCloseMs, kalshiMid, kalshiStrike);
+    }
+    return this.getStatus(kalshiCloseMs, kalshiMid, kalshiStrike);
   }
 
   getLeadLagDelta(lookbackMs = 3000) {

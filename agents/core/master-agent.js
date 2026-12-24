@@ -119,6 +119,8 @@ class MasterAgent extends EventEmitter {
     o.route('quote-market', 'maker-quoter');
     o.route('refresh-quotes', 'maker-quoter');
     o.route('cancel-quotes', 'maker-quoter');
+    o.route('reconcile-paper-settlements', 'maker-quoter');
+    o.route('settle-paper', 'maker-quoter');
 
     o.route('save-state', 'state-manager');
     o.route('get-snapshot', 'state-manager');
@@ -265,7 +267,8 @@ class MasterAgent extends EventEmitter {
       this._discoveryInterval = setInterval(() => this._runDiscovery(), 15000);
       this._balanceInterval = setInterval(() => this._runBalanceRefresh(), 15000);
       this._makerInterval = setInterval(() => this._runMakerQuotes(), 5000);
-      this._settlementInterval = setInterval(() => this._runSettlementReconcile(), 30000);
+      // 15s: paper expiry settlement + taker position reconcile
+      this._settlementInterval = setInterval(() => this._runSettlementReconcile(), 15000);
 
       stateManager.botState.updateIntent({
         status: 'scanning',
@@ -477,6 +480,12 @@ class MasterAgent extends EventEmitter {
       await this.orchestrator.dispatch({ action: 'reconcile-settlements', params: {} });
     } catch (err) {
       this.log(`Settlement reconcile error: ${err.message}`, 'WARN');
+    }
+    // DRY_RUN paper maker inventory — settle expired markets so caps unlock
+    try {
+      await this.orchestrator.dispatch({ action: 'reconcile-paper-settlements', params: {} });
+    } catch (err) {
+      this.log(`Paper settlement reconcile error: ${err.message}`, 'WARN');
     }
   }
 

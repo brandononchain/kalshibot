@@ -23,6 +23,8 @@ const {
   parseBboPayload,
   marketSlugForWindow,
   windowsAligned,
+  strikesMatch,
+  extractStrike,
 } = require('../lib/polymarket-us');
 const {
   PolymarketUsWs,
@@ -399,8 +401,10 @@ class PolymarketFeed {
 
   /**
    * Snapshot for GET /api/status — includes lead-lag delta and aligned-window arb.
+   * arbSpread is numeric only when BOTH expiry windows align AND strikes match;
+   * otherwise null (never a misleading raw-mid diff across mismatched strikes).
    */
-  getStatus(kalshiCloseMs = null, kalshiMid = null) {
+  getStatus(kalshiCloseMs = null, kalshiMid = null, kalshiStrike = null) {
     let live = null;
     if (this._ws?.connected) {
       live = this._ws.getLatest();
@@ -417,8 +421,15 @@ class PolymarketFeed {
     const mid = live?.upMid ?? null;
     const closeMs = Number.isFinite(kalshiCloseMs) ? kalshiCloseMs : null;
     const aligned = closeMs != null ? windowsAligned(closeMs, now) : false;
+    const polyStrike = extractStrike(live);
+    const strikeMatched = strikesMatch(kalshiStrike, polyStrike);
     let arbSpread = null;
-    if (aligned && Number.isFinite(mid) && Number.isFinite(kalshiMid)) {
+    if (
+      aligned
+      && strikeMatched
+      && Number.isFinite(mid)
+      && Number.isFinite(kalshiMid)
+    ) {
       arbSpread = mid - kalshiMid;
     }
 
@@ -433,6 +444,8 @@ class PolymarketFeed {
       rateLimitHits: this._rateLimitHits,
       leadLagDelta: this.getLeadLagDelta(3000, now),
       alignedWindow: aligned,
+      strikeMatched,
+      polyStrike,
       arbSpread,
       windowEndMs: live?.windowEndMs ?? activeWindowEndMs(now),
       startupRestSkipped: this._startupRestSkipped,
@@ -442,8 +455,8 @@ class PolymarketFeed {
   /**
    * Arb / lead-lag snapshot for a specific Kalshi close (maker / signal path).
    */
-  getArbStatus(kalshiCloseMs, kalshiMid = null) {
-    return this.getStatus(kalshiCloseMs, kalshiMid);
+  getArbStatus(kalshiCloseMs, kalshiMid = null, kalshiStrike = null) {
+    return this.getStatus(kalshiCloseMs, kalshiMid, kalshiStrike);
   }
 
   async pollActiveMarkets() {

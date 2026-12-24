@@ -36,6 +36,8 @@ class SignalGenerator extends BaseSkill {
     this.tradingWindow = 4 * 60 * 1000;
     this.minContractPrice = 0.48;
     this.maxContractPrice = 0.88;
+    /** Legacy POLY_ARB_* taker — off by default (mismatched 5m/15m strikes). */
+    this.enablePolyArbTaker = false;
   }
 
   async initialize(context) {
@@ -50,6 +52,8 @@ class SignalGenerator extends BaseSkill {
     this.tradingWindow = (config.TRADING_WINDOW || 4) * 60 * 1000;
     this.minContractPrice = (config.MIN_CONTRACT_PRICE ?? 35) / 100;
     this.maxContractPrice = (config.MAX_CONTRACT_PRICE ?? 65) / 100;
+    this.enablePolyArbTaker = config.ENABLE_POLY_ARB_TAKER === true
+      || config.ENABLE_POLY_ARB_TAKER === 'true';
   }
 
   async handleTask(task) {
@@ -155,27 +159,45 @@ class SignalGenerator extends BaseSkill {
       emitDirectional('yes', prob.probUp, market.yesAsk, market.yesAskCents, trendMultYes, currentTrend);
       emitDirectional('no', prob.probDown, market.noAsk, market.noAskCents, trendMultNo, currentTrend);
 
-      // Cross-venue: Polymarket US (gateway.polymarket.us) as optional fair-value prior / spread monitor.
-      if (poly && Number.isFinite(poly.upSell) && Date.now() - poly.fetchedAt <= 5000) {
-        const ask = market.yesAsk;
-        const fee = estimateTakerFeeDollars(ask, 1, feeRate, feeMultiplier);
-        const netEv = expectedValuePerContract(poly.upSell, ask, fee);
-        const spreadVsKalshi = (poly.upMid ?? poly.upSell) - ((market.yesBid + market.yesAsk) / 2);
-        if (netEv * 100 >= this.minEdge * 1.5 && ask >= this.minContractPrice && ask <= this.maxContractPrice) {
-          const contracts = this.useKelly
-            ? sizeContracts(poly.upSell, ask, state.balance.available, this.maxPositionSize, feeRate, feeMultiplier, this.kellyFraction)
-            : Math.floor(Math.min(state.balance.available, this.maxPositionSize) / (ask + fee));
-          if (contracts > 0) signals.push({
-            type: 'POLY_ARB_YES', ticker: market.ticker, side: 'yes',
-            priceCents: market.yesAskCents || Math.round(ask * 100), priceDecimal: ask,
-            edge: netEv * 100, expectedValue: netEv,
-            estimatedEntryFee: estimateTakerFeeDollars(ask, contracts, feeRate, feeMultiplier),
-            contracts, modelProb: poly.upSell,
-            polySpread: spreadVsKalshi,
-            reason: `PolyUS bid ${(poly.upSell * 100).toFixed(1)}% vs Kalshi ask ${(ask * 100).toFixed(1)}%; fee-adj EV ${(netEv * 100).toFixed(2)}¢ | mid-spread ${(spreadVsKalshi * 100).toFixed(1)}¢`,
-            closeTime: market.closeTime, executionMode: 'taker',
-            source: poly.source || 'polymarket_us',
-          });
+      // Legacy POLY_ARB_* taker — disabled by default. Even when enabled, require
+      // aligned expiry window AND verified matching strike (never raw 5m vs 15m mids).
+      // Polymarket US WS lead-lag remains active for MakerQuoter via getArbStatus.
+      if (
+        this.enablePolyArbTaker
+        && poly
+        && Number.isFinite(poly.upSell)
+        && Date.now() - (poly.fetchedAt || poly.updatedAt || 0) <= 5000
+      ) {
+        const kalshiMid = Number.isFinite(market.yesBid) && Number.isFinite(market.yesAsk)
+          ? (market.yesBid + market.yesAsk) / 2
+          : null;
+        const kalshiStrike = market.floorStrike || openPrice;
+        const arb = polySkill.getArbStatus?.(market.closeTime, kalshiMid, kalshiStrike)
+          || polySkill.getStatus?.(market.closeTime, kalshiMid, kalshiStrike)
+          || null;
+        if (arb?.alignedWindow && arb?.strikeMatched) {
+          const ask = market.yesAsk;
+          const fee = estimateTakerFeeDollars(ask, 1, feeRate, feeMultiplier);
+          const netEv = expectedValuePerContract(poly.upSell, ask, fee);
+          const spreadVsKalshi = Number.isFinite(arb.arbSpread)
+            ? arb.arbSpread
+            : ((poly.upMid ?? poly.upSell) - (kalshiMid ?? ask));
+          if (netEv * 100 >= this.minEdge * 1.5 && ask >= this.minContractPrice && ask <= this.maxContractPrice) {
+            const contracts = this.useKelly
+              ? sizeContracts(poly.upSell, ask, state.balance.available, this.maxPositionSize, feeRate, feeMultiplier, this.kellyFraction)
+              : Math.floor(Math.min(state.balance.available, this.maxPositionSize) / (ask + fee));
+            if (contracts > 0) signals.push({
+              type: 'POLY_ARB_YES', ticker: market.ticker, side: 'yes',
+              priceCents: market.yesAskCents || Math.round(ask * 100), priceDecimal: ask,
+              edge: netEv * 100, expectedValue: netEv,
+              estimatedEntryFee: estimateTakerFeeDollars(ask, contracts, feeRate, feeMultiplier),
+              contracts, modelProb: poly.upSell,
+              polySpread: spreadVsKalshi,
+              reason: `PolyUS bid ${(poly.upSell * 100).toFixed(1)}% vs Kalshi ask ${(ask * 100).toFixed(1)}%; fee-adj EV ${(netEv * 100).toFixed(2)}¢ | mid-spread ${(spreadVsKalshi * 100).toFixed(1)}¢ | strike-matched`,
+              closeTime: market.closeTime, executionMode: 'taker',
+              source: poly.source || 'polymarket_us',
+            });
+          }
         }
       }
 

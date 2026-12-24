@@ -9,7 +9,12 @@ const {
   shrinkFairToKalshiMid,
 } = require('../lib/brti-settlement');
 const { clampPostOnlyQuotes, quotePrices } = require('../lib/avellaneda-stoikov');
-const { windowsAligned, activeWindowEndMs, WINDOW_SEC } = require('../lib/polymarket-us');
+const {
+  windowsAligned,
+  activeWindowEndMs,
+  WINDOW_SEC,
+  strikesMatch,
+} = require('../lib/polymarket-us');
 const { hasWsCredentials } = require('../lib/polymarket-us-ws');
 const PolymarketFeed = require('../bot/polymarket');
 const MakerQuoter = require('../agents/skills/trading/maker-quoter');
@@ -118,6 +123,15 @@ test('windowsAligned true only when Polymarket 5m end == Kalshi close', () => {
   const earlier = Date.UTC(2026, 2, 24, 14, 32, 0);
   assert.equal(windowsAligned(close, earlier), false);
   assert.equal(WINDOW_SEC, 300);
+});
+
+test('strikesMatch requires verified finite positive strikes', () => {
+  assert.equal(strikesMatch(87000, 87000), true);
+  assert.equal(strikesMatch(87000, 87000.5), true);
+  assert.equal(strikesMatch(87000, 91000), false);
+  assert.equal(strikesMatch(87000, null), false);
+  assert.equal(strikesMatch(null, 87000), false);
+  assert.equal(strikesMatch(undefined, undefined), false);
 });
 
 // ----- post_only clamping -----
@@ -354,10 +368,12 @@ test('PolymarketFeed lead-lag delta and aligned arbSpread in getStatus', () => {
   feed._applyQuotes({
     slug: 'cpc-btc-updown-5m-test',
     upBid: 0.50, upAsk: 0.52, upMid: 0.51,
+    strike: 87000,
   }, 'ws', t0);
   feed._applyQuotes({
     slug: 'cpc-btc-updown-5m-test',
     upBid: 0.54, upAsk: 0.56, upMid: 0.55,
+    strike: 87000,
   }, 'ws', Date.now());
 
   const delta = feed.getLeadLagDelta(3000);
@@ -365,8 +381,22 @@ test('PolymarketFeed lead-lag delta and aligned arbSpread in getStatus', () => {
   assert.ok(delta > 0.02, `leadLag=${delta}`);
 
   const close = activeWindowEndMs(Date.now());
-  const status = feed.getStatus(close, 0.50);
+  // Without verified strike match, arbSpread stays null (no misleading raw-mid)
+  const noStrike = feed.getStatus(close, 0.50, null);
+  assert.equal(noStrike.alignedWindow, true);
+  assert.equal(noStrike.arbSpread, null);
+  assert.ok(Number.isFinite(noStrike.leadLagDelta));
+
+  // Matching strike + aligned window → numeric arbSpread
+  const status = feed.getStatus(close, 0.50, 87000);
   assert.equal(status.alignedWindow, true);
+  assert.equal(status.strikeMatched, true);
   assert.ok(Math.abs(status.arbSpread - (0.55 - 0.50)) < 1e-9);
   assert.ok(Number.isFinite(status.leadLagDelta));
+
+  // Mismatched strike → null arbSpread even when windows align
+  const mismatch = feed.getStatus(close, 0.50, 91000);
+  assert.equal(mismatch.alignedWindow, true);
+  assert.equal(mismatch.strikeMatched, false);
+  assert.equal(mismatch.arbSpread, null);
 });
