@@ -1,27 +1,26 @@
 /**
- * OrderExecutor Skill
- *
- * Handles order placement and lifecycle management.
- * Wraps the existing OrderManager for fill tracking and stale order cancellation.
- *
- * Capabilities: execute-signals, place-order, cancel-order, check-order-status
+ * OrderExecutor Skill — V2 order placement with DRY_RUN / LIVE_TRADING_ACK gates.
  */
 
 const BaseSkill = require('../../core/base-skill');
 const OrderManager = require('../../../bot/order-manager');
+const { buildCreateOrderV2, extractFillCount } = require('../../../lib/kalshi-v2');
 
 class OrderExecutor extends BaseSkill {
   constructor() {
     super({
       name: 'order-executor',
-      description: 'Places orders on Kalshi and manages order lifecycle (fills, cancellations)',
+      description: 'Places V2 orders on Kalshi and manages order lifecycle',
       domain: 'trading',
-      capabilities: ['execute-signals', 'place-order', 'cancel-order', 'check-order-status'],
+      capabilities: ['execute-signals', 'place-order', 'cancel-order', 'check-order-status', 'cancel-stale-open-orders'],
       dependencies: ['state-manager', 'kalshi-market-data', 'analytics-recorder', 'risk-manager'],
     });
 
     this.orderManager = null;
-    this.maxPositionSize = 25;
+    this.maxPositionSize = 15;
+    this.dryRun = true;
+    this.liveAck = false;
+    this.tradingStore = null;
   }
 
   async initialize(context) {
@@ -35,10 +34,27 @@ class OrderExecutor extends BaseSkill {
       kalshiSkill.getClient(),
       stateManager.botState,
       analyticsSkill.getDB(),
-      context.config
+      context.config,
+      context.tradingStore
     );
 
-    this.maxPositionSize = context.config.MAX_POSITION_SIZE || 25;
+    this.maxPositionSize = context.config.MAX_POSITION_SIZE || 15;
+    this.dryRun = context.config.DRY_RUN !== false;
+    this.liveAck = context.config.LIVE_TRADING_ACK === true
+      || context.config.LIVE_TRADING_ACK === 'true'
+      || process.env.LIVE_TRADING_ACK === 'true';
+    this.tradingStore = context.tradingStore || null;
+
+    if (!this.dryRun && !this.liveAck) {
+      console.warn('[OrderExecutor] LIVE mode requested without LIVE_TRADING_ACK — forcing DRY_RUN');
+      this.dryRun = true;
+    }
+
+    console.log(`[OrderExecutor] Mode: ${this.dryRun ? 'DRY_RUN (paper)' : 'LIVE'} | ACK=${this.liveAck}`);
+  }
+
+  canSubmitLive() {
+    return !this.dryRun && this.liveAck;
   }
 
   async start() {
@@ -63,14 +79,17 @@ class OrderExecutor extends BaseSkill {
         for (const signal of signals) {
           if (executedCount >= maxPerScan) break;
 
-          // Final risk check before execution
           const riskCheck = await riskSkill.execute({
             action: 'check-risk',
             params: { signal },
           });
 
           if (!riskCheck.success || !riskCheck.approved) {
-            results.push({ signal: signal.ticker, status: 'blocked', reason: riskCheck.reason || 'risk_check_failed' });
+            results.push({
+              signal: signal.ticker,
+              status: 'blocked',
+              reason: riskCheck.reason || 'risk_check_failed',
+            });
             continue;
           }
 
@@ -78,7 +97,7 @@ class OrderExecutor extends BaseSkill {
 
           const result = await this._executeSignal(signal, state, kalshiSkill, analyticsSkill);
           results.push(result);
-          if (result.status === 'executed') executedCount++;
+          if (result.status === 'executed' || result.status === 'dry_run') executedCount++;
           lastTicker = signal.ticker;
         }
 
@@ -86,21 +105,30 @@ class OrderExecutor extends BaseSkill {
       }
 
       case 'place-order': {
-        const orderData = task.params?.orderData;
-        const order = await kalshiSkill.getClient().placeOrder(orderData);
+        if (!this.canSubmitLive()) {
+          return { order: this._paperOrder(task.params?.orderData), dryRun: true };
+        }
+        const order = await kalshiSkill.getClient().placeOrder(task.params?.orderData);
         return { order };
       }
 
       case 'cancel-order': {
         const orderId = task.params?.orderId;
-        await kalshiSkill.getClient().cancelOrder(orderId);
+        const marketTicker = task.params?.marketTicker;
+        if (!this.canSubmitLive()) {
+          return { cancelled: true, dryRun: true };
+        }
+        await kalshiSkill.getClient().cancelOrder(orderId, { marketTicker });
         return { cancelled: true };
       }
 
       case 'check-order-status': {
-        const orderId = task.params?.orderId;
-        const order = await kalshiSkill.getClient().getOrder(orderId);
+        const order = await kalshiSkill.getClient().getOrder(task.params?.orderId);
         return { order };
+      }
+
+      case 'cancel-stale-open-orders': {
+        return this.cancelStaleOpenOrders(kalshiSkill);
       }
 
       default:
@@ -108,70 +136,150 @@ class OrderExecutor extends BaseSkill {
     }
   }
 
+  _paperOrder(orderData) {
+    const id = `dry-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    return {
+      order_id: id,
+      orderId: id,
+      status: 'resting',
+      fill_count: 0,
+      fill_count_fp: '0.00',
+      fillCount: 0,
+      remaining_count_fp: String(orderData?.count || '0'),
+      client_order_id: orderData?.client_order_id || id,
+      ticker: orderData?.ticker,
+      post_only: orderData?.post_only,
+    };
+  }
+
+  async cancelStaleOpenOrders(kalshiSkill) {
+    const client = kalshiSkill.getClient();
+    let open = [];
+    try {
+      open = await client.fetchOpenOrders({ limit: 200 });
+    } catch (err) {
+      return { cancelled: 0, error: err.message };
+    }
+
+    const series = this.context.config.SERIES_TICKER || 'KXBTC15M';
+    const botOwned = open.filter((o) => {
+      const ticker = o.ticker || '';
+      const cid = o.clientOrderId || '';
+      return ticker.startsWith(series) && (
+        cid.startsWith('bot-') || cid.startsWith('maker-') || cid.startsWith('sell-')
+      );
+    });
+
+    let cancelled = 0;
+    for (const order of botOwned) {
+      try {
+        if (this.canSubmitLive()) {
+          await client.cancelOrder(order.orderId, { marketTicker: order.ticker });
+        }
+        cancelled++;
+      } catch (err) {
+        console.error(`[OrderExecutor] Failed cancel ${order.orderId}: ${err.message}`);
+      }
+    }
+
+    const state = this.context.registry.get('state-manager').botState;
+    state.pendingOrders = [];
+    console.log(`[OrderExecutor] Cancelled ${cancelled} stale open order(s) (live=${this.canSubmitLive()})`);
+    return { cancelled, scanned: open.length };
+  }
+
   async _executeSignal(signal, state, kalshiSkill, analyticsSkill) {
     const cost = signal.priceDecimal * signal.contracts;
-
-    // Log signal
     const signalId = analyticsSkill.logSignalDirect(signal, true);
 
-    // Snapshot market state
-    const market = state.activeMarkets.find(m => m.ticker === signal.ticker);
+    const market = state.activeMarkets.find((m) => m.ticker === signal.ticker);
     if (market) {
       analyticsSkill.logMarketSnapshotDirect(market, state.btcPrice.binance, 'pre_execution');
     }
 
     try {
-      const clientOrderId = `bot-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`;
-      const orderData = {
+      const clientOrderId = `bot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const postOnly = signal.executionMode === 'maker' || signal.postOnly === true;
+      const orderData = buildCreateOrderV2({
         ticker: signal.ticker,
+        outcomeSide: signal.side,
         action: 'buy',
-        side: signal.side,
+        priceDecimal: signal.priceDecimal,
         count: signal.contracts,
-        type: 'limit',
-        client_order_id: clientOrderId,
-      };
-
-      if (signal.side === 'yes') orderData.yes_price = signal.priceCents;
-      else orderData.no_price = signal.priceCents;
+        clientOrderId,
+        postOnly,
+        timeInForce: postOnly ? 'good_till_canceled' : (signal.timeInForce || 'immediate_or_cancel'),
+        selfTradePreventionType: 'taker_at_cross',
+      });
 
       state.updateIntent({
         status: 'executing',
-        message: `Executing ${signal.type}...`,
-        action: `BUY ${signal.side.toUpperCase()} ${signal.ticker} x${signal.contracts} @ ${signal.priceCents}c`,
+        message: `${this.dryRun ? '[DRY] ' : ''}Executing ${signal.type}...`,
+        action: `BUY ${signal.side.toUpperCase()} ${signal.ticker} x${signal.contracts} @ ${(signal.priceDecimal * 100).toFixed(1)}c`,
       });
 
-      console.log(`[OrderExecutor] Executing: ${signal.type} ${signal.ticker} ${signal.side} x${signal.contracts} @ ${signal.priceCents}c | Edge: ${signal.edge.toFixed(1)}%`);
+      console.log(
+        `[OrderExecutor] ${this.dryRun ? 'DRY ' : ''}Executing: ${signal.type} ${signal.ticker} ${signal.side} ` +
+        `x${signal.contracts} @ ${(signal.priceDecimal * 100).toFixed(1)}c | Edge: ${signal.edge.toFixed(1)}% | post_only=${postOnly}`
+      );
 
-      const order = await kalshiSkill.getClient().placeOrder(orderData);
+      let order;
+      if (!this.canSubmitLive()) {
+        order = this._paperOrder(orderData);
+        // Simulate immediate fill for dry-run taker; resting for maker
+        if (!postOnly) {
+          order.status = 'executed';
+          order.fillCount = signal.contracts;
+          order.fill_count = signal.contracts;
+          order.fill_count_fp = String(signal.contracts);
+        }
+      } else {
+        order = await kalshiSkill.getClient().placeOrder(orderData);
+      }
 
-      console.log(`[OrderExecutor] Order ${order.order_id}: ${order.status} | Filled: ${order.fill_count || 0}/${signal.contracts}`);
+      const fillCount = extractFillCount(order);
+      console.log(`[OrderExecutor] Order ${order.orderId || order.order_id}: ${order.status} | Filled: ${fillCount}/${signal.contracts}`);
 
-      // Log order
       analyticsSkill.logOrderDirect({
-        order_id: order.order_id, client_order_id: clientOrderId,
-        ticker: signal.ticker, side: signal.side, action: 'buy',
-        price_cents: signal.priceCents, count: signal.contracts,
-        status: order.status, fill_count: order.fill_count || 0,
-        taker_fill_cost: order.taker_fill_cost || 0,
-        taker_fees: order.taker_fees || 0, close_time: signal.closeTime,
+        order_id: order.orderId || order.order_id,
+        client_order_id: clientOrderId,
+        ticker: signal.ticker,
+        side: signal.side,
+        action: 'buy',
+        price_cents: signal.priceCents || Math.round(signal.priceDecimal * 100),
+        count: signal.contracts,
+        status: order.status,
+        fill_count: fillCount,
+        taker_fill_cost: order.takerFillCostCents || 0,
+        taker_fees: order.takerFeesCents || 0,
+        close_time: signal.closeTime,
       }, signalId);
 
-      // Add to pending orders
       const pendingOrder = {
-        orderId: order.order_id, clientOrderId,
-        ticker: signal.ticker, signalType: signal.type,
-        side: signal.side, contracts: signal.contracts,
-        fillCount: order.fill_count || 0,
-        priceCents: signal.priceCents, priceDecimal: signal.priceDecimal,
-        reservedCost: cost, edge: signal.edge, modelProb: signal.modelProb,
-        reason: signal.reason, placedAt: Date.now(),
-        closeTime: signal.closeTime, orderStatus: order.status,
+        orderId: order.orderId || order.order_id,
+        clientOrderId,
+        ticker: signal.ticker,
+        signalType: signal.type,
+        side: signal.side,
+        contracts: signal.contracts,
+        fillCount,
+        priceCents: signal.priceCents || Math.round(signal.priceDecimal * 100),
+        priceDecimal: signal.priceDecimal,
+        reservedCost: cost,
+        edge: signal.edge,
+        modelProb: signal.modelProb,
+        reason: signal.reason,
+        placedAt: Date.now(),
+        closeTime: signal.closeTime,
+        orderStatus: order.status,
         isDualSide: signal.isDualSide || false,
+        postOnly,
+        dryRun: !this.canSubmitLive(),
       };
 
       this.orderManager.addPendingOrder(pendingOrder);
+      if (this.tradingStore) this.tradingStore.saveOrder(pendingOrder);
 
-      // Deduct cost locally
       state.balance.available -= cost;
       if (state.balance.available < 0) state.balance.available = 0;
 
@@ -180,25 +288,29 @@ class OrderExecutor extends BaseSkill {
       state.stats.avgEdge = state.stats.totalEdge / (state.stats.totalTrades + state.openPositions.length || 1);
 
       state.logTrade({
-        type: 'TRADE', action: 'BUY', side: signal.side,
-        ticker: signal.ticker, contracts: signal.contracts,
-        price: signal.priceCents, edge: signal.edge,
-        signalType: signal.type, reason: signal.reason,
+        type: 'TRADE',
+        action: 'BUY',
+        side: signal.side,
+        ticker: signal.ticker,
+        contracts: signal.contracts,
+        price: signal.priceCents,
+        edge: signal.edge,
+        signalType: signal.type,
+        reason: signal.reason,
+        dryRun: !this.canSubmitLive(),
       });
 
       state.emitStats();
 
-      // Schedule settlement check
-      const timeToSettle = signal.closeTime - Date.now() + 60000;
-      if (timeToSettle > 0) {
-        const positionManager = this.context.registry.get('position-manager');
-        setTimeout(() => positionManager.settlePositionById(pendingOrder.orderId), timeToSettle);
+      if (this.canSubmitLive()) {
+        await kalshiSkill.getClient().fetchBalance();
       }
 
-      // Refresh balance
-      await kalshiSkill.getClient().fetchBalance();
-
-      return { signal: signal.ticker, status: 'executed', orderId: order.order_id };
+      return {
+        signal: signal.ticker,
+        status: this.canSubmitLive() ? 'executed' : 'dry_run',
+        orderId: pendingOrder.orderId,
+      };
     } catch (err) {
       const detail = err.response
         ? `${err.response.status} - ${JSON.stringify(err.response.data)}`
@@ -214,7 +326,7 @@ class OrderExecutor extends BaseSkill {
 }
 
 function sleep(ms) {
-  return new Promise(r => setTimeout(r, ms));
+  return new Promise((r) => setTimeout(r, ms));
 }
 
 module.exports = OrderExecutor;

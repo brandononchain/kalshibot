@@ -91,10 +91,14 @@ class SignalGenerator extends BaseSkill {
 
       if (timeSinceOpen > this.tradingWindow || timeRemaining < 30000) continue;
 
-      const openPrice = state.marketOpenPrices[market.ticker];
+      const openPrice = state.marketOpenPrices[market.ticker] || market.floorStrike;
       const referenceMeta = state.marketOpenPriceMeta?.[market.ticker];
-      if (!openPrice || !referenceMeta || referenceMeta.source !== 'binance_at_market_open' || Math.abs(referenceMeta.timestamp - market.openTime) > 2500) continue;
-      if (!market.yesAsk || !market.noAsk) continue;
+      // Prefer official floor_strike; allow binance open only as fallback with tight timing
+      const refOk = referenceMeta?.source === 'floor_strike'
+        || (referenceMeta?.source === 'binance_at_market_open'
+          && Math.abs(referenceMeta.timestamp - market.openTime) <= 2500);
+      if (!openPrice || !refOk) continue;
+      if (!Number.isFinite(market.yesAsk) || !Number.isFinite(market.noAsk)) continue;
 
       const yesInRange = market.yesAsk >= this.minContractPrice && market.yesAsk <= this.maxContractPrice;
       const noInRange = market.noAsk >= this.minContractPrice && market.noAsk <= this.maxContractPrice;
@@ -151,12 +155,12 @@ class SignalGenerator extends BaseSkill {
       emitDirectional('yes', prob.probUp, market.yesAsk, market.yesAskCents, trendMultYes, currentTrend);
       emitDirectional('no', prob.probDown, market.noAsk, market.noAskCents, trendMultNo, currentTrend);
 
-      // Cross-venue signal uses Polymarket's executable sell quote (bid), not midpoint.
-      // It remains a probability proxy and is only eligible when both feeds are fresh.
+      // Cross-venue: Polymarket US (gateway.polymarket.us) as optional fair-value prior / spread monitor.
       if (poly && Number.isFinite(poly.upSell) && Date.now() - poly.fetchedAt <= 5000) {
         const ask = market.yesAsk;
         const fee = estimateTakerFeeDollars(ask, 1, feeRate, feeMultiplier);
         const netEv = expectedValuePerContract(poly.upSell, ask, fee);
+        const spreadVsKalshi = (poly.upMid ?? poly.upSell) - ((market.yesBid + market.yesAsk) / 2);
         if (netEv * 100 >= this.minEdge * 1.5 && ask >= this.minContractPrice && ask <= this.maxContractPrice) {
           const contracts = this.useKelly
             ? sizeContracts(poly.upSell, ask, state.balance.available, this.maxPositionSize, feeRate, feeMultiplier, this.kellyFraction)
@@ -167,8 +171,10 @@ class SignalGenerator extends BaseSkill {
             edge: netEv * 100, expectedValue: netEv,
             estimatedEntryFee: estimateTakerFeeDollars(ask, contracts, feeRate, feeMultiplier),
             contracts, modelProb: poly.upSell,
-            reason: `Poly executable bid ${(poly.upSell * 100).toFixed(1)}% vs Kalshi ask ${(ask * 100).toFixed(1)}%; fee-adjusted EV ${(netEv * 100).toFixed(2)}¢/contract`,
+            polySpread: spreadVsKalshi,
+            reason: `PolyUS bid ${(poly.upSell * 100).toFixed(1)}% vs Kalshi ask ${(ask * 100).toFixed(1)}%; fee-adj EV ${(netEv * 100).toFixed(2)}¢ | mid-spread ${(spreadVsKalshi * 100).toFixed(1)}¢`,
             closeTime: market.closeTime, executionMode: 'taker',
+            source: poly.source || 'polymarket_us',
           });
         }
       }
@@ -187,6 +193,7 @@ class SignalGenerator extends BaseSkill {
     for (const pos of openPositions) {
       const market = kalshiMarkets.find(m => m.ticker === pos.ticker);
       if (!market) continue;
+      if (pos.exitOrderId || pos.status === 'exit_pending') continue;
 
       const now = Date.now();
       const timeRemaining = pos.closeTime - now;
@@ -194,8 +201,9 @@ class SignalGenerator extends BaseSkill {
 
       const currentValue = pos.side === 'yes' ? market.yesBid : market.noBid;
       const entryPrice = pos.priceDecimal;
-
-      if (!currentValue || currentValue <= 0) continue;
+      const remaining = pos.remainingContracts
+        ?? ((pos.filledContracts || pos.contracts) - (pos.exitedContracts || 0));
+      if (!currentValue || currentValue <= 0 || remaining <= 0) continue;
 
       const profitPct = ((currentValue - entryPrice) / entryPrice) * 100;
       const maxGain = 1 - entryPrice;
@@ -206,7 +214,7 @@ class SignalGenerator extends BaseSkill {
           type: 'TAKE_PROFIT', orderId: pos.orderId, ticker: pos.ticker,
           side: pos.side, sellPriceCents: Math.round(currentValue * 100),
           sellPriceDecimal: currentValue,
-          contracts: pos.filledContracts || pos.contracts,
+          contracts: remaining,
           profitPct,
           reason: `Take profit: bought@${(entryPrice * 100).toFixed(0)}c sell@${(currentValue * 100).toFixed(0)}c (+${profitPct.toFixed(1)}%)`,
         });
