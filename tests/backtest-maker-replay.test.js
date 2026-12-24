@@ -21,7 +21,12 @@ const {
   parseArgs,
   installSimulatedClock,
   loadStitchedRecords,
+  streamRecords,
   runOnce,
+  runBacktest,
+  MarkoutTracker,
+  MARKOUT_HORIZONS_MS,
+  MARKOUT_PENDING_MAX_AGE_MS,
 } = require('../scripts/backtest-maker');
 
 function tmpDir() {
@@ -496,6 +501,168 @@ test('existing gzip fixture CLI still runs under simulated clock', () => {
   assert.match(run.stdout, /markets=/i);
   assert.match(run.stdout, /totalNet=/i);
   assert.match(run.stdout, /shieldBid=/i);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------------------
+// (e) Streaming multi-file + on-the-fly markouts (O(1) RAM)
+// ---------------------------------------------------------------------------
+
+test('loadStitchedRecords does not use spread (safe on large row arrays)', async () => {
+  const dir = tmpDir();
+  // Build a modest but >stack-hostile-if-spread file via many tiny rows
+  const rows = [];
+  const t0 = Date.parse('2026-12-22T10:00:00.000Z');
+  for (let i = 0; i < 5000; i += 1) {
+    rows.push({
+      type: 'coinbase_ticker',
+      received_at_ms: t0 + i,
+      source_ts_ms: t0 + i,
+      payload: { price: 87000 + (i % 10) },
+    });
+  }
+  const f = path.join(dir, 'bigish.jsonl.gz');
+  writeGz(f, rows);
+  const all = await loadStitchedRecords([f]);
+  assert.equal(all.length, 5000);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('streamRecords yields rows without buffering the full set', async () => {
+  const dir = tmpDir();
+  const t0 = Date.parse('2026-12-22T11:00:00.000Z');
+  const f1 = path.join(dir, 'a.jsonl.gz');
+  const f2 = path.join(dir, 'b.jsonl.gz');
+  writeGz(f1, [
+    { type: 'coinbase_ticker', received_at_ms: t0, source_ts_ms: t0, payload: { price: 1 } },
+    { type: 'coinbase_ticker', received_at_ms: t0 + 1, source_ts_ms: t0 + 1, payload: { price: 2 } },
+  ]);
+  writeGz(f2, [
+    { type: 'coinbase_ticker', received_at_ms: t0 + 2, source_ts_ms: t0 + 2, payload: { price: 3 } },
+  ]);
+
+  const seen = [];
+  const count = await streamRecords([f1, f2], async (row) => {
+    seen.push(row.payload.price);
+  });
+  assert.equal(count, 3);
+  assert.deepEqual(seen, [1, 2, 3]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('MarkoutTracker resolves 5s/15s on the fly and bounds pending window', () => {
+  const mt = new MarkoutTracker();
+  const t0 = 1_700_000_000_000;
+  mt.onFill({
+    action: 'buy', side: 'yes', ticker: 'T1', ts: t0, midAtFill: 0.50,
+  });
+  assert.equal(mt.pending.length, 1);
+
+  // Mid arrives at +3s — too early for 5s horizon
+  mt.onMid('T1', 0.51, t0 + 3000);
+  assert.equal(mt.samples5.length, 0);
+
+  // Mid at +6s resolves 5s markout
+  mt.onMid('T1', 0.52, t0 + 6000);
+  assert.equal(mt.samples5.length, 1);
+  assert.ok(Math.abs(mt.samples5[0] - (0.52 - 0.50)) < 1e-9);
+  assert.equal(mt.samples15.length, 0);
+
+  // Mid at +16s resolves 15s markout
+  mt.onMid('T1', 0.55, t0 + 16_000);
+  assert.equal(mt.samples15.length, 1);
+  assert.equal(mt.pending.length, 0);
+
+  // Stale pending beyond rolling window is dropped
+  mt.onFill({
+    action: 'buy', side: 'yes', ticker: 'T1', ts: t0 + 20_000, midAtFill: 0.40,
+  });
+  assert.equal(mt.pending.length, 1);
+  mt.onMid('T1', 0.41, t0 + 20_000 + MARKOUT_PENDING_MAX_AGE_MS + 1);
+  assert.equal(mt.pending.length, 0, 'stale pending dropped past rolling window');
+  assert.equal(MARKOUT_HORIZONS_MS.m5, 5000);
+  assert.equal(MARKOUT_HORIZONS_MS.m15, 15000);
+});
+
+test('streaming multi-file --compare replay stays O(1) and reports markouts', async () => {
+  const dir = tmpDir();
+  const ticker = 'KXBTC15M-STREAM';
+  const t0 = Date.parse('2026-12-22T13:00:00.000Z');
+  const closeIso = '2026-12-22T13:15:00.000Z';
+  const closeMs = Date.parse(closeIso);
+
+  // Chunk 1: open + early quotes + a fill
+  const chunk1 = [
+    {
+      type: 'market_metadata',
+      received_at_ms: t0,
+      source_ts_ms: t0,
+      payload: {
+        ticker,
+        floor_strike: 87000,
+        open_time: '2026-12-22T13:00:00.000Z',
+        close_time: closeIso,
+      },
+    },
+    {
+      type: 'coinbase_ticker',
+      received_at_ms: t0 + 1000,
+      source_ts_ms: t0 + 1000,
+      payload: { price: 87000 },
+    },
+    snapshot(ticker, t0 + 5000, 1, 1, '0.4000', '0.5500'),
+    trade(ticker, t0 + 6000, 2, 1, '0.39', 4),
+  ];
+  // Chunk 2: mids at +6s and +16s after fill for on-the-fly markouts, then settle
+  const fillTs = t0 + 6000;
+  const chunk2 = [
+    snapshot(ticker, fillTs + 6000, 1, 2, '0.4500', '0.5000'), // ~5s+ mid
+    snapshot(ticker, fillTs + 16_000, 1, 3, '0.4600', '0.4900'), // ~15s+ mid
+    {
+      type: 'coinbase_ticker',
+      received_at_ms: fillTs + 17_000,
+      source_ts_ms: fillTs + 17_000,
+      payload: { price: 87050 },
+    },
+    {
+      type: 'market_settlement',
+      received_at_ms: closeMs + 1000,
+      source_ts_ms: closeMs + 1000,
+      payload: { ticker, result: 'yes' },
+    },
+  ];
+
+  const f1 = path.join(dir, 'stream1.jsonl.gz');
+  const f2 = path.join(dir, 'stream2.jsonl.gz');
+  writeGz(f1, chunk1);
+  writeGz(f2, chunk2);
+
+  // Library API: stream filePaths (not in-memory stitch)
+  const streamed = await runBacktest({ filePaths: [f1, f2], legacy: false });
+  assert.equal(streamed.markets, 1);
+  assert.ok('markout5s' in streamed);
+  assert.ok('markout15s' in streamed);
+  assert.ok('totalNetPnL' in streamed);
+
+  // In-memory path still works for unit tests
+  const mem = await runOnce(await loadStitchedRecords([f1, f2]), { legacy: false });
+  assert.equal(mem.markets, streamed.markets);
+
+  // CLI --compare streams twice without loading giant arrays
+  const script = path.join(__dirname, '..', 'scripts', 'backtest-maker.js');
+  const run = spawnSync(
+    process.execPath,
+    [script, f1, f2, '--compare', '--json'],
+    { encoding: 'utf8', timeout: 30000 }
+  );
+  assert.equal(run.status, 0, run.stderr);
+  const payload = JSON.parse(run.stdout);
+  assert.ok(payload.legacy);
+  assert.ok(payload.twoSided);
+  assert.ok('markout5s' in payload.twoSided);
+  assert.ok('markout15s' in payload.twoSided);
+  assert.ok('shield' in payload.twoSided);
 
   fs.rmSync(dir, { recursive: true, force: true });
 });

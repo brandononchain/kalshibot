@@ -164,22 +164,144 @@ async function loadRecords(filePath) {
 }
 
 /**
- * Load many capture chunks and sort chronologically for a continuous session.
+ * Load many small capture chunks into memory (unit tests / tiny fixtures only).
+ * Avoids `all.push(...rows)` which blows the call stack on ~150k-line files.
  */
 async function loadStitchedRecords(filePaths) {
   const all = [];
   for (const filePath of filePaths) {
     const rows = await loadRecords(filePath);
-    all.push(...rows);
+    for (const row of rows) all.push(row);
   }
   all.sort((a, b) => {
     const ta = recordTs(a, 0);
     const tb = recordTs(b, 0);
     if (ta !== tb) return ta - tb;
-    // Stable tie-break: file order then insertion order
     return 0;
   });
   return all;
+}
+
+/**
+ * Stream capture files line-by-line in given order (O(1) RAM).
+ * Does not buffer parsed records — calls onRecord for each row.
+ * Files should already be in chronological order (rotated chunks).
+ */
+async function streamRecords(filePaths, onRecord) {
+  let count = 0;
+  for (const filePath of filePaths) {
+    const rl = readline.createInterface({
+      input: openCaptureReadStream(filePath),
+      crlfDelay: Infinity,
+    });
+    for await (const line of rl) {
+      if (!line.trim()) continue;
+      let row;
+      try {
+        row = JSON.parse(line);
+      } catch (_) {
+        continue;
+      }
+      row.__source_file = filePath;
+      count += 1;
+      await onRecord(row, count);
+    }
+  }
+  return count;
+}
+
+const MARKOUT_HORIZONS_MS = Object.freeze({ m5: 5000, m15: 15000 });
+const MARKOUT_PENDING_MAX_AGE_MS = 30_000;
+
+/**
+ * On-the-fly 5s/15s markout tracker — O(pending fills) RAM, not O(all mids).
+ * Pending fills older than ~30s without a mid sample are dropped.
+ */
+class MarkoutTracker {
+  constructor() {
+    /** @type {{ ts: number, ticker: string, entryMid: number, sign: number, resolved5: boolean, resolved15: boolean }[]} */
+    this.pending = [];
+    this.samples5 = [];
+    this.samples15 = [];
+    /** Last mid per ticker (and a global fallback) for resolve-at-horizon */
+    this.lastMidByTicker = new Map();
+    this.lastMid = null;
+  }
+
+  onFill(fill) {
+    if (!fill) return;
+    if (fill.action === 'settle') return;
+    if (String(fill.reason || '').includes('flatten')) return;
+    if (fill.action !== 'buy' && fill.action !== 'sell') return;
+    const entryMid = fill.midAtFill;
+    if (!Number.isFinite(entryMid) || !Number.isFinite(fill.ts)) return;
+    const sign = (fill.action === 'buy' && fill.side === 'yes') ? 1
+      : (fill.action === 'sell' || fill.side === 'no') ? -1
+        : 1;
+    this.pending.push({
+      ts: fill.ts,
+      ticker: fill.ticker,
+      entryMid,
+      sign,
+      resolved5: false,
+      resolved15: false,
+    });
+  }
+
+  onMid(ticker, mid, ts) {
+    if (!Number.isFinite(mid) || !Number.isFinite(ts)) return;
+    if (ticker) this.lastMidByTicker.set(ticker, { mid, ts });
+    this.lastMid = { mid, ts, ticker: ticker || null };
+    this._resolve(ts);
+  }
+
+  _midFor(ticker) {
+    if (ticker && this.lastMidByTicker.has(ticker)) {
+      return this.lastMidByTicker.get(ticker).mid;
+    }
+    return this.lastMid?.mid ?? null;
+  }
+
+  _resolve(nowTs) {
+    const still = [];
+    for (const p of this.pending) {
+      const age = nowTs - p.ts;
+      if (age > MARKOUT_PENDING_MAX_AGE_MS && p.resolved5 && p.resolved15) continue;
+      if (age > MARKOUT_PENDING_MAX_AGE_MS && !p.resolved15) {
+        // Drop unresolved past the rolling window
+        continue;
+      }
+      const mid = this._midFor(p.ticker);
+      if (Number.isFinite(mid)) {
+        if (!p.resolved5 && nowTs >= p.ts + MARKOUT_HORIZONS_MS.m5) {
+          this.samples5.push(p.sign * (mid - p.entryMid));
+          p.resolved5 = true;
+        }
+        if (!p.resolved15 && nowTs >= p.ts + MARKOUT_HORIZONS_MS.m15) {
+          this.samples15.push(p.sign * (mid - p.entryMid));
+          p.resolved15 = true;
+        }
+      }
+      if (!(p.resolved5 && p.resolved15) && age <= MARKOUT_PENDING_MAX_AGE_MS) {
+        still.push(p);
+      }
+    }
+    this.pending = still;
+  }
+
+  flush(nowTs) {
+    if (Number.isFinite(nowTs)) this._resolve(nowTs + MARKOUT_HORIZONS_MS.m15);
+  }
+
+  summary() {
+    return {
+      markout5s: median(this.samples5),
+      markout15s: median(this.samples15),
+      pending: this.pending.length,
+      samples5: this.samples5.length,
+      samples15: this.samples15.length,
+    };
+  }
 }
 
 function bookMid(book) {
@@ -195,8 +317,10 @@ function createHarness({ legacy = false, clock = null } = {}) {
   const books = new Map(); // ticker -> { yesBid, yesAsk }
   const markets = new Map(); // ticker -> metadata
   const polyMids = [];
-  const midSeries = []; // { ts, ticker, mid }
-  const equityCurve = []; // { ts, equity } for MTM drawdown
+  const markouts = new MarkoutTracker();
+  // Online max-drawdown — no equity curve array (O(1) RAM)
+  let equityPeak = -Infinity;
+  let maxDrawdown = 0;
   let spot = null;
   let spotTs = 0;
   let leadLagDelta = 0;
@@ -360,11 +484,13 @@ function createHarness({ legacy = false, clock = null } = {}) {
   mq._emitFill = (args) => {
     const fill = origEmit(args);
     if (fill) {
-      fillEvents.push({
+      const row = {
         ...fill,
         ts: fill.filledAt || nowFn(),
         midAtFill: fill.markMid ?? null,
-      });
+      };
+      fillEvents.push(row);
+      markouts.onFill(row);
     }
     return fill;
   };
@@ -391,17 +517,13 @@ function createHarness({ legacy = false, clock = null } = {}) {
       unrealized += (mid - inv.avgEntry) * inv.qty;
     }
     const equity = mq.paperCash + unrealized;
-    // paperCash already reflects entry debits; unrealized is MTM on open qty.
-    // Also include realized already in paperCash path — equity = cash + MTM inventory value:
-    // For long: cash spent avgEntry*qty, MTM value = mid*qty → equity contrib = cash + mid*qty
-    // Simpler: startingCash + realized + unrealized. Use paperCash delta from start + unrealized.
-    equityCurve.push({
-      ts,
-      paperCash: mq.paperCash,
-      unrealized,
-      equity: mq.paperCash + unrealized,
-      realized: mq._totalRealized(),
-    });
+    if (Number.isFinite(equity)) {
+      equityPeak = Math.max(equityPeak, equity);
+      maxDrawdown = Math.min(maxDrawdown, equity - equityPeak);
+    }
+    // Resolve pending markouts as time advances
+    markouts._resolve(ts);
+    return { ts, equity, unrealized, maxDrawdown };
   }
 
   /**
@@ -434,6 +556,7 @@ function createHarness({ legacy = false, clock = null } = {}) {
           ts,
           midAtFill: settlementPrice,
         });
+        // Settlements do not feed markout tracker
         return out;
       }
       return null;
@@ -488,10 +611,10 @@ function createHarness({ legacy = false, clock = null } = {}) {
     markets,
     polyMids,
     fillEvents,
-    midSeries,
-    equityCurve,
+    markouts,
     shieldStats,
     get inferredSettlements() { return inferredSettlements; },
+    get maxDrawdown() { return maxDrawdown; },
     recordShield,
     markEquity,
     maybeInferExpired,
@@ -513,56 +636,12 @@ function createHarness({ legacy = false, clock = null } = {}) {
     recordMid(ticker, book, ts) {
       const mid = bookMid(book);
       if (!Number.isFinite(mid)) return;
-      midSeries.push({ ts: ts || nowFn(), ticker, mid });
+      markouts.onMid(ticker, mid, ts || nowFn());
     },
     getSpot: () => spot,
     getSpotTs: () => spotTs,
     nowFn,
   };
-}
-
-function markoutsForFills(fillEvents, midSeries) {
-  const out = { m5: [], m15: [] };
-  for (const fill of fillEvents) {
-    if (fill.action === 'settle') continue;
-    if (String(fill.reason || '').includes('flatten')) continue;
-    if (fill.action !== 'buy' && fill.action !== 'sell') continue;
-    const entryMid = fill.midAtFill;
-    if (!Number.isFinite(entryMid)) continue;
-    const sign = (fill.action === 'buy' && fill.side === 'yes') ? 1
-      : (fill.action === 'sell' || fill.side === 'no') ? -1
-        : 1;
-    for (const [key, horizonMs] of [['m5', 5000], ['m15', 15000]]) {
-      const target = fill.ts + horizonMs;
-      let mid = null;
-      for (const sample of midSeries) {
-        if (sample.ticker && fill.ticker && sample.ticker !== fill.ticker) continue;
-        if (sample.ts >= target) {
-          mid = sample.mid;
-          break;
-        }
-        mid = sample.mid;
-      }
-      if (!Number.isFinite(mid)) continue;
-      out[key].push(sign * (mid - entryMid));
-    }
-  }
-  return {
-    markout5s: median(out.m5),
-    markout15s: median(out.m15),
-  };
-}
-
-function maxDrawdownFromEquity(equityCurve) {
-  let peak = -Infinity;
-  let maxDd = 0;
-  for (const pt of equityCurve) {
-    const eq = pt.equity;
-    if (!Number.isFinite(eq)) continue;
-    peak = Math.max(peak, eq);
-    maxDd = Math.min(maxDd, eq - peak);
-  }
-  return maxDd;
 }
 
 function openPositionsSnapshot(harness) {
@@ -661,14 +740,8 @@ function summarize(harness, label) {
   const realizedPnL = status.realizedPnL;
   const totalNetPnL = realizedPnL + unrealizedPnL - makerFees - takerFees;
   const openPositions = openPositionsSnapshot(harness);
-  const marks = markoutsForFills(
-    fillEvents,
-    harness.midSeries.length
-      ? harness.midSeries
-      : fillEvents.filter((f) => Number.isFinite(f.midAtFill)).map((f) => ({
-        ts: f.ts, ticker: f.ticker, mid: f.midAtFill,
-      }))
-  );
+  harness.markouts.flush(harness.nowFn());
+  const marks = harness.markouts.summary();
 
   return {
     label,
@@ -687,7 +760,7 @@ function summarize(harness, label) {
     totalNetPnL,
     paperCash: status.paperCash,
     openPositionsAtEnd: openPositions,
-    maxDrawdown: maxDrawdownFromEquity(harness.equityCurve),
+    maxDrawdown: harness.maxDrawdown,
     markout5s: marks.markout5s,
     markout15s: marks.markout15s,
     netInventory: status.netInventory,
@@ -772,123 +845,147 @@ function upsertMarket(harness, payload, ts) {
   return existing;
 }
 
-async function runOnce(records, { legacy = false } = {}) {
-  const firstTs = records.reduce((min, r) => {
-    const t = recordTs(r, null);
-    return t != null && (min == null || t < min) ? t : min;
-  }, null) ?? Date.now();
+async function processRecord(harness, replay, record, clock) {
+  const ts = recordTs(record, clock.get());
+  clock.advanceTo(ts);
+  const type = record.type;
+  const payload = record.payload || {};
 
-  const clock = installSimulatedClock(firstTs);
+  if (type === 'market_metadata' && payload.ticker) {
+    upsertMarket(harness, payload, ts);
+  }
+
+  if (type === 'market_settlement' && payload.ticker) {
+    const m = harness.markets.get(payload.ticker) || { ticker: payload.ticker };
+    m.result = String(payload.result || '').toLowerCase();
+    harness.markets.set(payload.ticker, m);
+    if (m.result === 'yes' || m.result === 'no') {
+      harness.mq.settlePaper({
+        ticker: payload.ticker,
+        settlementPrice: m.result === 'yes' ? 1 : 0,
+        result: m.result,
+      });
+    }
+  }
+
+  if (type === 'coinbase_ticker' || type === 'brti_proxy_print') {
+    const price = Number(payload.price);
+    harness.setSpot(price, ts);
+  }
+  if (type === 'binance_book_ticker') {
+    const bid = Number(payload.bid);
+    const ask = Number(payload.ask);
+    const mid = Number.isFinite(bid) && Number.isFinite(ask)
+      ? (bid + ask) / 2
+      : Number(payload.price);
+    if (!(harness.getSpot() > 0) && mid > 0) harness.setSpot(mid, ts);
+  }
+
+  if (type === 'polymarket_us_quotes') {
+    const mid = Number(payload.mid)
+      || ((Number(payload.yes_bid) + Number(payload.yes_ask)) / 2);
+    harness.setPolyMid(mid, ts);
+  }
+
+  harness.maybeInferExpired(ts);
+
+  const outputs = replay.consume(record);
+  for (const out of outputs) {
+    if (out.type !== 'replay_quote' || !out.quotes || !out.ticker) continue;
+    harness.books.set(out.ticker, {
+      yesBid: out.quotes.yesBid || null,
+      yesAsk: out.quotes.yesAsk || null,
+    });
+    harness.recordMid(out.ticker, out.quotes, ts);
+    if (!harness.markets.has(out.ticker)) {
+      upsertMarket(harness, {
+        ticker: out.ticker,
+        floor_strike: harness.getSpot() || 87000,
+        open_time: ts - 300_000,
+        close_time: ts + 600_000,
+      }, ts);
+    }
+    harness.mq.onBookUpdate({ ticker: out.ticker, quotes: out.quotes });
+    const quoted = await harness.mq.quoteMarket({ ticker: out.ticker });
+    harness.recordShield(quoted);
+    harness.markEquity(ts);
+  }
+
+  if (type === 'kalshi_ws' && payload?.type === 'trade') {
+    const msg = payload.msg || {};
+    const ticker = msg.market_ticker || msg.ticker;
+    const price = Number(
+      msg.yes_price_dollars
+      || msg.price
+      || (msg.yes_price != null ? msg.yes_price / 100 : NaN)
+    );
+    const count = Math.floor(Number(msg.count) || 0);
+    if (ticker && Number.isFinite(price) && count > 0) {
+      harness.mq.onTrade({ ticker, price, count, side: msg.taker_side || 'yes' });
+      const quoted = await harness.mq.quoteMarket({ ticker });
+      harness.recordShield(quoted);
+      harness.markEquity(ts);
+    }
+  }
+}
+
+function finalizeHarness(harness, clock) {
+  const endTs = clock.get();
+  harness.maybeInferExpired(endTs);
+  for (const [ticker, m] of harness.markets.entries()) {
+    if ((m.result === 'yes' || m.result === 'no') && harness.mq._inv(ticker).qty !== 0) {
+      harness.mq.settlePaper({
+        ticker,
+        settlementPrice: m.result === 'yes' ? 1 : 0,
+        result: m.result,
+      });
+    }
+  }
+  harness.markEquity(endTs);
+  harness.markouts.flush(endTs);
+}
+
+/**
+ * Run a backtest either from an in-memory records array (unit tests) or by
+ * streaming filePaths line-by-line (production multi-file — O(1) RAM).
+ *
+ * @param {{ records?: object[], filePaths?: string[], legacy?: boolean }} opts
+ */
+async function runBacktest({ records = null, filePaths = null, legacy = false } = {}) {
+  // Start at 0; first record with a timestamp sets the clock via advanceTo
+  const clock = installSimulatedClock(0);
   try {
     const harness = createHarness({ legacy, clock });
     const replay = new KalshiCaptureReplay();
+    let seen = 0;
 
-    for (const record of records) {
-      const ts = recordTs(record, clock.get());
-      clock.advanceTo(ts);
-      const type = record.type;
-      const payload = record.payload || {};
-
-      if (type === 'market_metadata' && payload.ticker) {
-        upsertMarket(harness, payload, ts);
+    if (Array.isArray(records)) {
+      for (const record of records) {
+        await processRecord(harness, replay, record, clock);
+        seen += 1;
       }
-
-      if (type === 'market_settlement' && payload.ticker) {
-        const m = harness.markets.get(payload.ticker) || { ticker: payload.ticker };
-        m.result = String(payload.result || '').toLowerCase();
-        harness.markets.set(payload.ticker, m);
-        if (m.result === 'yes' || m.result === 'no') {
-          harness.mq.settlePaper({
-            ticker: payload.ticker,
-            settlementPrice: m.result === 'yes' ? 1 : 0,
-            result: m.result,
-          });
-        }
-      }
-
-      if (type === 'coinbase_ticker' || type === 'brti_proxy_print') {
-        const price = Number(payload.price);
-        harness.setSpot(price, ts);
-      }
-      if (type === 'binance_book_ticker') {
-        const bid = Number(payload.bid);
-        const ask = Number(payload.ask);
-        const mid = Number.isFinite(bid) && Number.isFinite(ask)
-          ? (bid + ask) / 2
-          : Number(payload.price);
-        if (!(harness.getSpot() > 0) && mid > 0) harness.setSpot(mid, ts);
-      }
-
-      if (type === 'polymarket_us_quotes') {
-        const mid = Number(payload.mid)
-          || ((Number(payload.yes_bid) + Number(payload.yes_ask)) / 2);
-        harness.setPolyMid(mid, ts);
-      }
-
-      // Infer settlements for markets whose close_time has passed
-      harness.maybeInferExpired(ts);
-
-      const outputs = replay.consume(record);
-      for (const out of outputs) {
-        if (out.type !== 'replay_quote' || !out.quotes || !out.ticker) continue;
-        harness.books.set(out.ticker, {
-          yesBid: out.quotes.yesBid || null,
-          yesAsk: out.quotes.yesAsk || null,
-        });
-        harness.recordMid(out.ticker, out.quotes, ts);
-        if (!harness.markets.has(out.ticker)) {
-          upsertMarket(harness, {
-            ticker: out.ticker,
-            floor_strike: harness.getSpot() || 87000,
-            open_time: ts - 300_000,
-            close_time: ts + 600_000,
-          }, ts);
-        }
-        harness.mq.onBookUpdate({ ticker: out.ticker, quotes: out.quotes });
-        const quoted = await harness.mq.quoteMarket({ ticker: out.ticker });
-        harness.recordShield(quoted);
-        harness.markEquity(ts);
-      }
-
-      if (type === 'kalshi_ws' && payload?.type === 'trade') {
-        const msg = payload.msg || {};
-        const ticker = msg.market_ticker || msg.ticker;
-        const price = Number(
-          msg.yes_price_dollars
-          || msg.price
-          || (msg.yes_price != null ? msg.yes_price / 100 : NaN)
-        );
-        const count = Math.floor(Number(msg.count) || 0);
-        if (ticker && Number.isFinite(price) && count > 0) {
-          harness.mq.onTrade({ ticker, price, count, side: msg.taker_side || 'yes' });
-          const quoted = await harness.mq.quoteMarket({ ticker });
-          harness.recordShield(quoted);
-          harness.markEquity(ts);
-        }
-      }
+    } else if (filePaths && filePaths.length) {
+      seen = await streamRecords(filePaths, async (record) => {
+        await processRecord(harness, replay, record, clock);
+      });
+    } else {
+      throw new Error('runBacktest requires records[] or filePaths[]');
     }
 
-    const endTs = clock.get();
-    // Explicit settlements already applied; infer any remaining expired
-    harness.maybeInferExpired(endTs);
-
-    // Final settlement pass for anything still open with known result
-    for (const [ticker, m] of harness.markets.entries()) {
-      if ((m.result === 'yes' || m.result === 'no') && harness.mq._inv(ticker).qty !== 0) {
-        harness.mq.settlePaper({
-          ticker,
-          settlementPrice: m.result === 'yes' ? 1 : 0,
-          result: m.result,
-        });
-      }
+    if (!seen) {
+      return summarize(harness, legacy ? 'legacy' : 'two-sided');
     }
 
-    // Remaining open positions stay open and are marked-to-market in summarize()
-    harness.markEquity(endTs);
+    finalizeHarness(harness, clock);
     return summarize(harness, legacy ? 'legacy' : 'two-sided');
   } finally {
     clock.restore();
   }
+}
+
+/** @deprecated Prefer runBacktest({ records, legacy }) — kept for existing tests */
+async function runOnce(records, { legacy = false } = {}) {
+  return runBacktest({ records, legacy });
 }
 
 async function main() {
@@ -911,15 +1008,11 @@ async function main() {
     process.exit(0);
   }
 
-  const records = await loadStitchedRecords(args.inputs);
-  if (!records.length) {
-    console.error('No records loaded from', args.inputs.join(', '));
-    process.exit(1);
-  }
-
+  // Stream files — never load the full capture set into RAM.
+  // --compare streams the same file list twice (legacy then two-sided).
   if (args.compare) {
-    const a = await runOnce(records, { legacy: true });
-    const b = await runOnce(records, { legacy: false });
+    const a = await runBacktest({ filePaths: args.inputs, legacy: true });
+    const b = await runBacktest({ filePaths: args.inputs, legacy: false });
     if (args.json) {
       console.log(JSON.stringify({ legacy: a, twoSided: b }, null, 2));
     } else {
@@ -930,7 +1023,10 @@ async function main() {
     return;
   }
 
-  const summary = await runOnce(records, { legacy: args.legacy });
+  const summary = await runBacktest({
+    filePaths: args.inputs,
+    legacy: args.legacy,
+  });
   if (args.json) {
     console.log(JSON.stringify(summary, null, 2));
   } else {
@@ -947,8 +1043,11 @@ if (require.main === module) {
 
 module.exports = {
   runOnce,
+  runBacktest,
   loadRecords,
   loadStitchedRecords,
+  streamRecords,
+  MarkoutTracker,
   createHarness,
   summarize,
   parseTimestamp,
@@ -957,4 +1056,6 @@ module.exports = {
   recordTs,
   printSummary,
   printCompareTable,
+  MARKOUT_HORIZONS_MS,
+  MARKOUT_PENDING_MAX_AGE_MS,
 };
