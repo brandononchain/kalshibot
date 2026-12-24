@@ -93,10 +93,51 @@ class TradingStore {
         updated_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS paper_quotes (
+        id TEXT PRIMARY KEY,
+        mode TEXT NOT NULL DEFAULT 'DRY_RUN',
+        ticker TEXT NOT NULL,
+        bid REAL,
+        ask REAL,
+        bid_size REAL,
+        ask_size REAL,
+        bid_order_id TEXT,
+        ask_order_id TEXT,
+        p_fair REAL,
+        inventory REAL,
+        status TEXT,
+        quote_cycle INTEGER DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS paper_fills (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        mode TEXT NOT NULL DEFAULT 'DRY_RUN',
+        ticker TEXT NOT NULL,
+        side TEXT NOT NULL,
+        action TEXT,
+        price REAL,
+        size REAL,
+        pnl REAL DEFAULT 0,
+        quote_id TEXT,
+        reason TEXT,
+        filled_at INTEGER NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_bot_orders_status ON bot_orders(status);
       CREATE INDEX IF NOT EXISTS idx_bot_positions_ticker ON bot_positions(ticker);
       CREATE INDEX IF NOT EXISTS idx_settlements_ticker ON settlements(ticker);
+      CREATE INDEX IF NOT EXISTS idx_paper_quotes_ticker ON paper_quotes(ticker);
+      CREATE INDEX IF NOT EXISTS idx_paper_fills_ticker ON paper_fills(ticker);
     `);
+
+    // Soft-add mode column on bot_orders for older DBs
+    try {
+      const cols = this.db.prepare('PRAGMA table_info(bot_orders)').all();
+      if (!cols.some((c) => c.name === 'mode')) {
+        this.db.exec(`ALTER TABLE bot_orders ADD COLUMN mode TEXT DEFAULT 'LIVE'`);
+      }
+    } catch (_) { /* ignore */ }
   }
 
   _prepare() {
@@ -169,6 +210,40 @@ class TradingStore {
         updated_at=excluded.updated_at
     `);
     this._getDaily = this.db.prepare('SELECT * FROM risk_daily WHERE day_utc = ?');
+    this._upsertPaperQuote = this.db.prepare(`
+      INSERT INTO paper_quotes (
+        id, mode, ticker, bid, ask, bid_size, ask_size, bid_order_id, ask_order_id,
+        p_fair, inventory, status, quote_cycle, updated_at
+      ) VALUES (
+        @id, @mode, @ticker, @bid, @ask, @bid_size, @ask_size, @bid_order_id, @ask_order_id,
+        @p_fair, @inventory, @status, @quote_cycle, @updated_at
+      )
+      ON CONFLICT(id) DO UPDATE SET
+        bid=excluded.bid,
+        ask=excluded.ask,
+        bid_size=excluded.bid_size,
+        ask_size=excluded.ask_size,
+        bid_order_id=excluded.bid_order_id,
+        ask_order_id=excluded.ask_order_id,
+        p_fair=excluded.p_fair,
+        inventory=excluded.inventory,
+        status=excluded.status,
+        quote_cycle=excluded.quote_cycle,
+        updated_at=excluded.updated_at
+    `);
+    this._listPaperQuotes = this.db.prepare(`
+      SELECT * FROM paper_quotes WHERE status = 'resting' AND mode = ?
+    `);
+    this._deletePaperQuote = this.db.prepare('DELETE FROM paper_quotes WHERE id = ?');
+    this._insertPaperFill = this.db.prepare(`
+      INSERT INTO paper_fills
+        (mode, ticker, side, action, price, size, pnl, quote_id, reason, filled_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    this._paperFillStats = this.db.prepare(`
+      SELECT COUNT(*) AS fills, COALESCE(SUM(pnl), 0) AS pnl
+      FROM paper_fills WHERE mode = ?
+    `);
   }
 
   saveOrder(order) {
@@ -197,6 +272,13 @@ class TradingStore {
       taker_fill_cost_cents: order.takerFillCostCents || 0,
       taker_fees_cents: order.takerFeesCents || 0,
     });
+    // Persist mode when column exists (DRY_RUN paper orders)
+    if (order.mode) {
+      try {
+        this.db.prepare('UPDATE bot_orders SET mode = ? WHERE order_id = ?')
+          .run(order.mode, order.orderId || order.order_id);
+      } catch (_) { /* older schema */ }
+    }
   }
 
   savePosition(pos) {
@@ -269,6 +351,53 @@ class TradingStore {
       halt_reason: row.halt_reason || null,
       updated_at: Date.now(),
     });
+  }
+
+  savePaperQuote(quote) {
+    const now = Date.now();
+    this._upsertPaperQuote.run({
+      id: quote.id || `paper-${quote.ticker}`,
+      mode: quote.mode || 'DRY_RUN',
+      ticker: quote.ticker,
+      bid: quote.bid ?? null,
+      ask: quote.ask ?? null,
+      bid_size: quote.bidSize ?? quote.bid_size ?? null,
+      ask_size: quote.askSize ?? quote.ask_size ?? null,
+      bid_order_id: quote.bidOrderId || quote.bid_order_id || null,
+      ask_order_id: quote.askOrderId || quote.ask_order_id || null,
+      p_fair: quote.pFair ?? quote.p_fair ?? null,
+      inventory: quote.inventory ?? 0,
+      status: quote.status || 'resting',
+      quote_cycle: quote.quoteCycle ?? quote.quote_cycle ?? 0,
+      updated_at: now,
+    });
+  }
+
+  listPaperQuotes(mode = 'DRY_RUN') {
+    return this._listPaperQuotes.all(mode);
+  }
+
+  removePaperQuote(id) {
+    this._deletePaperQuote.run(id);
+  }
+
+  recordPaperFill(fill) {
+    this._insertPaperFill.run(
+      fill.mode || 'DRY_RUN',
+      fill.ticker,
+      fill.side,
+      fill.action || 'buy',
+      fill.price,
+      fill.size,
+      fill.pnl || 0,
+      fill.quoteId || fill.quote_id || null,
+      fill.reason || 'bbo_cross',
+      fill.filledAt || Date.now()
+    );
+  }
+
+  paperFillStats(mode = 'DRY_RUN') {
+    return this._paperFillStats.get(mode) || { fills: 0, pnl: 0 };
   }
 
   close() {

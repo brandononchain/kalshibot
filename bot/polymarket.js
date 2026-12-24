@@ -2,10 +2,26 @@
 
 /**
  * Polymarket US cross-venue feed via https://gateway.polymarket.us
- * Looks up BTC up/down markets; returns null when none are listed.
+ *
+ * Live BTC Up/Down runs on 5-minute UTC windows:
+ *   market slug: cpc-btc-updown-5m-YYYY-MM-DD-HHMMz
+ * Fetches `/v1/markets/{slug}/bbo` with HTTP keep-alive.
  */
 
+const http = require('http');
+const https = require('https');
 const axios = require('axios');
+const {
+  WINDOW_SEC,
+  activeMarketSlug,
+  activeWindowStartMs,
+  nextRolloverMs,
+  parseBboPayload,
+  marketSlugForWindow,
+} = require('../lib/polymarket-us');
+
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 8 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 8 });
 
 class PolymarketFeed {
   constructor(state, config) {
@@ -13,148 +29,113 @@ class PolymarketFeed {
     this.config = config;
     this.gateway = config.POLYMARKET_US_GATEWAY || 'https://gateway.polymarket.us';
     this.cache = {};
-    this.cacheTTL = 4000;
+    this.cacheTTL = 2000;
     this.pollInterval = null;
+    this.rolloverTimer = null;
     this.running = false;
     this.slotDuration = config.SLOT_DURATION || 900;
-    this._marketIndex = [];
-    this._indexRefreshedAt = 0;
+    this._currentSlug = null;
+    this._http = axios.create({
+      timeout: 4000,
+      httpAgent,
+      httpsAgent,
+      headers: { Connection: 'keep-alive' },
+    });
   }
 
   start() {
     this.running = true;
     this.state.updateConnection('polymarket', false);
-    this.pollInterval = setInterval(() => this.pollActiveMarkets(), 4000);
-    console.log(`[PolymarketFeed] Polymarket US gateway ${this.gateway} (4s poll)`);
+    this._scheduleRollover();
+    this.pollInterval = setInterval(() => this.pollActiveMarkets(), 2000);
+    console.log(`[PolymarketFeed] Polymarket US gateway ${this.gateway} (5m UTC slug + keep-alive)`);
+    this.pollActiveMarkets().catch(() => {});
   }
 
   stop() {
     this.running = false;
     if (this.pollInterval) clearInterval(this.pollInterval);
+    if (this.rolloverTimer) clearTimeout(this.rolloverTimer);
   }
 
-  getSlug(closeTimeMs) {
-    const slotStartSec = Math.floor((closeTimeMs - this.slotDuration * 1000) / 1000);
-    const rounded = Math.floor(slotStartSec / this.slotDuration) * this.slotDuration;
-    const prefix = this.slotDuration === 300 ? '5m' : '15m';
-    return `btc-updown-${prefix}-${rounded}`;
+  /**
+   * Prefer the live Polymarket US 5m window as a fair-value prior for KXBTC15M.
+   * closeTimeMs is accepted for API compatibility but the live prior is the
+   * active UTC 5-minute CPC market.
+   */
+  getSlug(_closeTimeMs, nowMs = Date.now()) {
+    return activeMarketSlug(nowMs);
   }
 
-  async _refreshIndex() {
-    if (Date.now() - this._indexRefreshedAt < 30000 && this._marketIndex.length) {
-      return this._marketIndex;
-    }
-    try {
-      const resp = await axios.get(`${this.gateway}/v1/markets`, {
-        params: { limit: 200, active: true },
-        timeout: 6000,
-      });
-      this._marketIndex = resp.data?.markets || [];
-      this._indexRefreshedAt = Date.now();
-    } catch (err) {
-      console.warn(`[PolymarketFeed] Index refresh failed: ${err.message}`);
-    }
-    return this._marketIndex;
+  _scheduleRollover() {
+    if (this.rolloverTimer) clearTimeout(this.rolloverTimer);
+    const now = Date.now();
+    const delay = Math.max(250, nextRolloverMs(now) - now + 50);
+    this.rolloverTimer = setTimeout(() => {
+      this._currentSlug = null;
+      this.pollActiveMarkets()
+        .catch(() => {})
+        .finally(() => this._scheduleRollover());
+    }, delay);
   }
 
-  _isBtcUpDown(market) {
-    const text = `${market.slug || ''} ${market.question || ''} ${market.description || ''}`.toLowerCase();
-    return (
-      text.includes('btc') || text.includes('bitcoin')
-    ) && (
-      text.includes('up') || text.includes('down') || text.includes('updown') || text.includes('15m') || text.includes('15-min')
-    );
+  async fetchBbo(slug) {
+    const url = `${this.gateway}/v1/markets/${encodeURIComponent(slug)}/bbo`;
+    const resp = await this._http.get(url);
+    return parseBboPayload(resp.data, slug);
   }
 
-  _quotesFromMarket(market) {
-    const sides = market.marketSides || [];
-    let up = null;
-    let down = null;
-    for (const side of sides) {
-      const label = `${side.description || ''} ${side.identifier || ''}`.toLowerCase();
-      const price = Number(side.price);
-      if (!Number.isFinite(price)) continue;
-      if (label.includes('up') || label.includes('yes') || side.long === true) {
-        if (up === null || label.includes('up')) up = price;
-      }
-      if (label.includes('down') || label.includes('no') || side.long === false) {
-        if (down === null || label.includes('down')) down = price;
-      }
-    }
-
-    // outcomePrices fallback ["up","down"]
-    if ((up === null || down === null) && market.outcomePrices) {
-      try {
-        const prices = typeof market.outcomePrices === 'string'
-          ? JSON.parse(market.outcomePrices)
-          : market.outcomePrices;
-        if (Array.isArray(prices) && prices.length >= 2) {
-          up = up ?? Number(prices[0]);
-          down = down ?? Number(prices[1]);
-        }
-      } catch (_) { /* ignore */ }
-    }
-
-    if (!Number.isFinite(up) || !Number.isFinite(down)) return null;
-    return {
-      upBuy: up,
-      upSell: up,
-      upMid: up,
-      downBuy: down,
-      downSell: down,
-      downMid: down,
-      combinedMid: up + down,
-    };
+  async fetchBook(slug) {
+    const url = `${this.gateway}/v1/markets/${encodeURIComponent(slug)}/book`;
+    const resp = await this._http.get(url);
+    return parseBboPayload(resp.data, slug);
   }
 
   async fetchPrice(closeTimeMs) {
-    const slug = this.getSlug(closeTimeMs);
+    const now = Date.now();
+    const slug = this.getSlug(closeTimeMs, now);
     const cached = this.cache[slug];
-    if (cached && Date.now() - cached.fetchedAt < this.cacheTTL) {
+    if (cached && now - cached.fetchedAt < this.cacheTTL) {
       return cached.data;
     }
 
     try {
-      // Direct slug lookup first
-      let market = null;
+      let quotes = null;
       try {
-        const bySlug = await axios.get(`${this.gateway}/v1/markets`, {
-          params: { slug, limit: 5 },
-          timeout: 5000,
-        });
-        const list = bySlug.data?.markets || [];
-        market = list.find((m) => m.slug === slug) || list.find((m) => this._isBtcUpDown(m)) || null;
-      } catch (_) { /* continue */ }
-
-      if (!market) {
-        const index = await this._refreshIndex();
-        market = index.find((m) => m.slug === slug)
-          || index.find((m) => this._isBtcUpDown(m) && !m.closed)
-          || null;
+        quotes = await this.fetchBbo(slug);
+      } catch (err) {
+        if (err.response?.status !== 404) {
+          // try book endpoint once
+          try { quotes = await this.fetchBook(slug); } catch (_) { /* ignore */ }
+        }
       }
 
-      if (!market) {
-        if (!this._lastMissLog || Date.now() - this._lastMissLog > 60000) {
-          console.log(`[PolymarketFeed] No BTC up/down market on Polymarket US for slug ${slug}`);
-          this._lastMissLog = Date.now();
+      // Adjacent window fallback near rollover
+      if (!quotes) {
+        const prevSlug = marketSlugForWindow(activeWindowStartMs(now) - WINDOW_SEC * 1000);
+        try { quotes = await this.fetchBbo(prevSlug); } catch (_) { /* ignore */ }
+      }
+
+      if (!quotes) {
+        if (!this._lastMissLog || now - this._lastMissLog > 60000) {
+          console.log(`[PolymarketFeed] No BBO for Polymarket US slug ${slug}`);
+          this._lastMissLog = now;
         }
         this.state.updateConnection('polymarket', false);
         return null;
       }
 
-      const quotes = this._quotesFromMarket(market);
-      if (!quotes) return null;
-
       const result = {
         ...quotes,
-        slug: market.slug || slug,
+        slug: quotes.slug || slug,
         source: 'polymarket_us',
         gateway: this.gateway,
-        marketId: market.id,
-        fetchedAt: Date.now(),
+        windowSec: WINDOW_SEC,
+        fetchedAt: now,
       };
 
-      this.cache[slug] = { data: result, fetchedAt: Date.now() };
+      this._currentSlug = result.slug;
+      this.cache[slug] = { data: result, fetchedAt: now };
       this.state.updateConnection('polymarket', true);
       if (this.state.polymarketCache) {
         this.state.polymarketCache[slug] = result;
@@ -169,8 +150,7 @@ class PolymarketFeed {
   getCachedPrice(closeTimeMs) {
     const slug = this.getSlug(closeTimeMs);
     const cached = this.cache[slug];
-    if (cached && Date.now() - cached.fetchedAt < this.cacheTTL * 2) return cached.data;
-    // Any fresh BTC up/down quote as prior
+    if (cached && Date.now() - cached.fetchedAt < this.cacheTTL * 3) return cached.data;
     for (const entry of Object.values(this.cache)) {
       if (entry?.data?.source === 'polymarket_us' && Date.now() - entry.fetchedAt < 8000) {
         return entry.data;
@@ -181,16 +161,8 @@ class PolymarketFeed {
 
   async pollActiveMarkets() {
     if (!this.running) return;
-    const markets = this.state.activeMarkets || [];
-    const closeTimes = [...new Set(markets.map((m) => m.closeTime).filter(Boolean))];
-    if (closeTimes.length === 0) {
-      // Keep index warm even without Kalshi markets
-      await this._refreshIndex();
-      return;
-    }
-    for (const closeTime of closeTimes.slice(0, 5)) {
-      await this.fetchPrice(closeTime);
-    }
+    // Always refresh the live 5m prior (aligns to KXBTC15M as cross-venue signal)
+    await this.fetchPrice(Date.now() + this.slotDuration * 1000);
   }
 }
 

@@ -1,5 +1,7 @@
 'use strict';
 
+const http = require('http');
+const https = require('https');
 const axios = require('axios');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -14,6 +16,9 @@ const {
 } = require('../lib/kalshi-v2');
 const { withBackoff } = require('../lib/http-backoff');
 
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16 });
+
 class KalshiClient {
   constructor(config, state) {
     this.config = config;
@@ -22,6 +27,11 @@ class KalshiClient {
     this.baseUrl = config.KALSHI_API_BASE || 'https://api.elections.kalshi.com';
     this.readBaseUrl = config.KALSHI_READ_API_BASE || this.baseUrl;
     this.maxRetries = config.KALSHI_HTTP_MAX_RETRIES ?? 5;
+    this._http = axios.create({
+      httpAgent,
+      httpsAgent,
+      headers: { Connection: 'keep-alive' },
+    });
   }
 
   loadPrivateKey() {
@@ -70,14 +80,15 @@ class KalshiClient {
     return withBackoff(async () => {
       const auth = this.generateAuth(method, apiPath);
       const url = `${urlBase}${apiPath}`;
+      const opts = { ...auth, timeout, httpAgent, httpsAgent };
       if (method === 'GET') {
-        return axios.get(url, { ...auth, timeout });
+        return this._http.get(url, opts);
       }
       if (method === 'POST') {
-        return axios.post(url, body, { ...auth, timeout });
+        return this._http.post(url, body, opts);
       }
       if (method === 'DELETE') {
-        return axios.delete(url, { ...auth, timeout, data: body });
+        return this._http.delete(url, { ...opts, data: body });
       }
       throw new Error(`Unsupported method: ${method}`);
     }, {

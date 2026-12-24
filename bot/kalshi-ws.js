@@ -3,11 +3,19 @@
 /**
  * Kalshi WebSocket v2 client for orderbook + fill streaming.
  * Reconnects with exponential backoff and exposes a REST fallback flag.
+ *
+ * Wire subscribe format (verified live):
+ *   { cmd: 'subscribe', params: { channels: ['orderbook_delta', ...], market_tickers: [...] } }
  */
 
 const EventEmitter = require('events');
 const WebSocket = require('ws');
-const { normalizeSnapshot, applyDelta, executableQuotes, hasSequenceGap } = require('../lib/kalshi-orderbook');
+const { normalizeSnapshot, applyDelta, bboQuotes, hasSequenceGap } = require('../lib/kalshi-orderbook');
+const {
+  buildSubscribeMessage,
+  buildUnsubscribeMessage,
+  buildUpdateSubscriptionMessage,
+} = require('../lib/kalshi-ws-messages');
 
 const DEFAULT_WS_URL = 'wss://api.elections.kalshi.com/trade-api/ws/v2';
 
@@ -29,6 +37,7 @@ class KalshiWebSocket extends EventEmitter {
     this._tickers = new Set();
     this._books = new Map();
     this._lastSeqBySid = new Map();
+    this._sidByChannel = new Map();
     this._channels = {
       orderbook: true,
       fill: true,
@@ -60,6 +69,10 @@ class KalshiWebSocket extends EventEmitter {
     const added = [...next].filter((t) => !this._tickers.has(t));
     const removed = [...this._tickers].filter((t) => !next.has(t));
     this._tickers = next;
+    // Drop books for rolled-off markets
+    for (const ticker of removed) {
+      this._books.delete(ticker);
+    }
     if (!this.connected || !this.ws) return;
     if (removed.length) this._unsubscribe(removed);
     if (added.length) this._subscribe(added);
@@ -72,7 +85,7 @@ class KalshiWebSocket extends EventEmitter {
   getQuotes(ticker) {
     const state = this._books.get(ticker);
     if (!state?.valid) return null;
-    return executableQuotes(state.book);
+    return bboQuotes(state.book);
   }
 
   isHealthy() {
@@ -107,6 +120,10 @@ class KalshiWebSocket extends EventEmitter {
       this.connected = true;
       this.restFallback = false;
       this.retryMs = 1000;
+      this._sidByChannel.clear();
+      this._lastSeqBySid.clear();
+      // Invalidate books across reconnect — wait for fresh snapshots
+      for (const state of this._books.values()) state.valid = false;
       console.log('[KalshiWS] Connected');
       this.emit('connected');
       if (this._tickers.size) this._subscribe([...this._tickers]);
@@ -157,45 +174,93 @@ class KalshiWebSocket extends EventEmitter {
     this.ws.send(JSON.stringify(payload));
   }
 
-  _subscribe(tickers) {
+  _enabledChannels() {
     const channels = [];
-    if (this._channels.orderbook) {
-      channels.push({
-        name: 'orderbook_delta',
-        market_tickers: tickers,
-      });
-    }
-    if (this._channels.fill) {
-      channels.push({ name: 'fill' });
-    }
-    if (this._channels.trade) {
-      channels.push({
-        name: 'trade',
-        market_tickers: tickers,
-      });
-    }
-    this._send({
+    if (this._channels.orderbook) channels.push('orderbook_delta');
+    if (this._channels.fill) channels.push('fill');
+    if (this._channels.trade) channels.push('trade');
+    return channels;
+  }
+
+  _subscribe(tickers) {
+    const channels = this._enabledChannels();
+    if (!channels.length) return;
+    const needsTickers = channels.some((c) => c === 'orderbook_delta' || c === 'trade');
+    const msg = buildSubscribeMessage({
       id: this._nextId(),
-      cmd: 'subscribe',
-      params: { channels },
+      channels,
+      marketTickers: needsTickers ? tickers : [],
     });
+    this._send(msg);
   }
 
   _unsubscribe(tickers) {
-    this._send({
+    const channels = [];
+    if (this._channels.orderbook) channels.push('orderbook_delta');
+    if (this._channels.trade) channels.push('trade');
+    if (!channels.length || !tickers.length) return;
+
+    // Prefer incremental delete when we have an orderbook sid
+    const bookSid = this._sidByChannel.get('orderbook_delta');
+    if (Number.isInteger(bookSid)) {
+      this._send(buildUpdateSubscriptionMessage({
+        id: this._nextId(),
+        sids: [bookSid],
+        marketTickers: tickers,
+        action: 'delete_markets',
+      }));
+      const tradeSid = this._sidByChannel.get('trade');
+      if (Number.isInteger(tradeSid) && this._channels.trade) {
+        this._send(buildUpdateSubscriptionMessage({
+          id: this._nextId(),
+          sids: [tradeSid],
+          marketTickers: tickers,
+          action: 'delete_markets',
+        }));
+      }
+      return;
+    }
+
+    this._send(buildUnsubscribeMessage({
       id: this._nextId(),
-      cmd: 'unsubscribe',
-      params: {
-        channels: [{
-          name: 'orderbook_delta',
-          market_tickers: tickers,
-        }],
-      },
-    });
+      channels,
+      marketTickers: tickers,
+    }));
+  }
+
+  _requestSnapshot(ticker, sid) {
+    if (!Number.isInteger(sid) || !ticker) return;
+    this._send(buildUpdateSubscriptionMessage({
+      id: this._nextId(),
+      sids: [sid],
+      marketTickers: [ticker],
+      action: 'get_snapshot',
+    }));
   }
 
   _handleMessage(msg) {
     const type = msg.type || msg.msg?.type;
+
+    if (msg.type === 'subscribed') {
+      const channel = msg.msg?.channel;
+      const sid = msg.msg?.sid;
+      if (channel && Number.isInteger(sid)) this._sidByChannel.set(channel, sid);
+      this.emit('control', msg);
+      this.emit('subscribed', msg);
+      return;
+    }
+
+    if (msg.type === 'error') {
+      console.error('[KalshiWS] Server error:', JSON.stringify(msg));
+      this.emit('control', msg);
+      return;
+    }
+
+    if (msg.type === 'ok') {
+      this.emit('control', msg);
+      return;
+    }
+
     if (type === 'orderbook_snapshot' || msg.msg?.yes || msg.msg?.yes_dollars || msg.msg?.yes_dollars_fp) {
       if (msg.type === 'orderbook_snapshot' || msg.msg?.market_ticker) {
         this._onSnapshot(msg);
@@ -216,13 +281,6 @@ class KalshiWebSocket extends EventEmitter {
     }
     if (type === 'trade') {
       this.emit('trade', msg.msg || msg);
-      return;
-    }
-    if (msg.type === 'subscribed' || msg.type === 'ok' || msg.type === 'error') {
-      if (msg.type === 'error') {
-        console.error('[KalshiWS] Server error:', JSON.stringify(msg));
-      }
-      this.emit('control', msg);
     }
   }
 
@@ -237,7 +295,8 @@ class KalshiWebSocket extends EventEmitter {
       if (Number.isInteger(sid) && Number.isInteger(seq)) {
         this._lastSeqBySid.set(sid, seq);
       }
-      this.emit('orderbook', { ticker, book, quotes: executableQuotes(book), source: 'snapshot' });
+      const quotes = bboQuotes(book);
+      this.emit('orderbook', { ticker, book, quotes, source: 'snapshot' });
     } catch (err) {
       console.error('[KalshiWS] Snapshot error:', err.message);
     }
@@ -250,6 +309,7 @@ class KalshiWebSocket extends EventEmitter {
       const state = this._books.get(ticker);
       if (!state?.valid) {
         this.emit('resync', { ticker, reason: 'missing_snapshot' });
+        this._requestSnapshot(ticker, message.sid ?? this._sidByChannel.get('orderbook_delta'));
         return;
       }
       const sid = message.sid ?? state.sid;
@@ -258,16 +318,19 @@ class KalshiWebSocket extends EventEmitter {
       if (hasSequenceGap(prev, seq)) {
         state.valid = false;
         this.emit('resync', { ticker, reason: 'sequence_gap', prev, seq });
+        this._requestSnapshot(ticker, sid);
         return;
       }
+      // Mutate in place — no deep clone on the hot path
       applyDelta(state.book, message);
       if (Number.isInteger(sid) && Number.isInteger(seq)) {
         this._lastSeqBySid.set(sid, seq);
       }
+      const quotes = bboQuotes(state.book);
       this.emit('orderbook', {
         ticker,
         book: state.book,
-        quotes: executableQuotes(state.book),
+        quotes,
         source: 'delta',
       });
     } catch (err) {
@@ -283,3 +346,5 @@ class KalshiWebSocket extends EventEmitter {
 }
 
 module.exports = KalshiWebSocket;
+module.exports.buildSubscribeMessage = buildSubscribeMessage;
+module.exports.buildUnsubscribeMessage = buildUnsubscribeMessage;

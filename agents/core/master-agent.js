@@ -41,6 +41,10 @@ class MasterAgent extends EventEmitter {
     this._balanceInterval = null;
     this._makerInterval = null;
     this._settlementInterval = null;
+    this._makerCoalesceTimer = null;
+    this._toxicCoalesceTimer = null;
+    this._eventHooksWired = false;
+    this._coalesceMs = Number(config.QUOTE_COALESCE_MS) || 50;
 
     this._registerSkills();
     this._configureRoutes();
@@ -180,94 +184,167 @@ class MasterAgent extends EventEmitter {
   }
 
   async start() {
+    if (this.running) return this.state;
     this.running = true;
     this.log('MasterAgent starting — initializing skills');
     this.log(`Trading mode: ${this.config.DRY_RUN !== false ? 'DRY_RUN' : 'LIVE'} (ACK=${this.config.LIVE_TRADING_ACK === true || this.config.LIVE_TRADING_ACK === 'true'})`);
 
-    const stateManager = this.registry.get('state-manager');
-    stateManager.botState.updateIntent({
-      status: 'initializing',
-      message: 'Initializing agent skills...',
-    });
+    try {
+      const stateManager = this.registry.get('state-manager');
+      stateManager.botState.updateIntent({
+        status: 'initializing',
+        message: 'Initializing agent skills...',
+      });
 
-    const context = {
-      config: this.config,
-      registry: this.registry,
-      orchestrator: this.orchestrator,
-      tradingStore: this.tradingStore,
-    };
+      const context = {
+        config: this.config,
+        registry: this.registry,
+        orchestrator: this.orchestrator,
+        tradingStore: this.tradingStore,
+      };
 
-    const initOrder = this.registry.getInitOrder();
-    this.log(`Init order: ${initOrder.join(' → ')}`);
+      const initOrder = this.registry.getInitOrder();
+      this.log(`Init order: ${initOrder.join(' → ')}`);
 
-    for (const skillName of initOrder) {
-      const skill = this.registry.get(skillName);
+      for (const skillName of initOrder) {
+        const skill = this.registry.get(skillName);
+        try {
+          await skill.initialize(context);
+          this.log(`  initialized ${skillName}`);
+        } catch (err) {
+          this.log(`  ${skillName} failed: ${err.message}`, 'ERROR');
+          throw err;
+        }
+      }
+
+      for (const skillName of initOrder) {
+        const skill = this.registry.get(skillName);
+        try {
+          await skill.start();
+        } catch (err) {
+          this.log(`  ${skillName} start failed: ${err.message}`, 'ERROR');
+        }
+      }
+
+      this.log('All skills started');
+      this._wireEventDrivenHooks();
+
+      stateManager.botState.updateIntent({
+        status: 'initializing',
+        message: 'Connecting to Kalshi...',
+      });
+
+      const startupResult = await this.orchestrator.dispatch({
+        action: 'startup',
+        workflow: 'startup',
+        params: {},
+      });
+
+      if (!startupResult.success) {
+        this.log(`Startup workflow failed: ${JSON.stringify(startupResult)}`, 'WARN');
+        this.log('Continuing anyway — periodic refresh will retry Kalshi connection', 'WARN');
+      } else {
+        const balance = stateManager.botState.balance;
+        if (!stateManager.botState.startingBalance) {
+          stateManager.botState.startingBalance = balance.total;
+        }
+        this.log(`Kalshi connected. Balance: $${balance.total.toFixed(2)}`);
+        this.log(`Tracking ${stateManager.botState.activeMarkets.length} markets (${this.config.SERIES_TICKER})`);
+      }
+
+      stateManager.botState.updateIntent({
+        status: 'waiting',
+        message: 'Waiting for Binance price feed...',
+      });
+
+      await this._waitForPrice();
+
+      // Event-driven maker/toxic path is primary; intervals are fallback only.
+      this._scanInterval = setInterval(() => this._runScan(), 2000);
+      this._takeProfitInterval = setInterval(() => this._runTakeProfit(), 3000);
+      this._discoveryInterval = setInterval(() => this._runDiscovery(), 15000);
+      this._balanceInterval = setInterval(() => this._runBalanceRefresh(), 15000);
+      this._makerInterval = setInterval(() => this._runMakerQuotes(), 5000);
+      this._settlementInterval = setInterval(() => this._runSettlementReconcile(), 30000);
+
+      stateManager.botState.updateIntent({
+        status: 'scanning',
+        message: 'Scanning for opportunities...',
+      });
+
+      this.log('Engine running. All systems active.');
+      return stateManager.botState;
+    } catch (err) {
+      this.log(`Start failed — rolling back: ${err.message}`, 'ERROR');
+      try { this.stop(); } catch (_) { /* ignore */ }
+      this.running = false;
+      throw err;
+    }
+  }
+
+  _wireEventDrivenHooks() {
+    if (this._eventHooksWired) return;
+    this._eventHooksWired = true;
+
+    const kalshi = this.registry.get('kalshi-market-data');
+    const coinbase = this.registry.get('coinbase-price-feed');
+    const maker = this.registry.get('maker-quoter');
+
+    if (kalshi?.getWs) {
+      const ws = kalshi.getWs();
+      if (ws) {
+        ws.on('orderbook', (evt) => {
+          if (!this.running) return;
+          if (maker?.onBookUpdate) maker.onBookUpdate(evt);
+          this._scheduleMakerEval('book');
+          this._scheduleToxicCheck();
+        });
+        ws.on('trade', (trade) => {
+          if (!this.running) return;
+          const ticker = trade?.market_ticker || trade?.ticker;
+          if (maker?.onTrade) maker.onTrade({ ticker, ...trade });
+          this._scheduleMakerEval('trade');
+        });
+      }
+    }
+
+    if (coinbase?.getFeed) {
+      const feed = coinbase.getFeed();
+      if (feed?.on) {
+        feed.on('tick', () => {
+          if (!this.running) return;
+          this._scheduleToxicCheck();
+          this._scheduleMakerEval('coinbase');
+        });
+      }
+    }
+  }
+
+  _scheduleMakerEval(_reason) {
+    if (!this.running || this.config.MAKER_QUOTING === false) return;
+    if (this._makerCoalesceTimer) return;
+    this._makerCoalesceTimer = setTimeout(() => {
+      this._makerCoalesceTimer = null;
+      this._runMakerQuotes();
+    }, this._coalesceMs);
+  }
+
+  _scheduleToxicCheck() {
+    if (!this.running || this.config.MAKER_QUOTING === false) return;
+    if (this._toxicCoalesceTimer) return;
+    this._toxicCoalesceTimer = setTimeout(async () => {
+      this._toxicCoalesceTimer = null;
       try {
-        await skill.initialize(context);
-        this.log(`  initialized ${skillName}`);
+        const maker = this.registry.get('maker-quoter');
+        const check = maker?.toxicCheck?.();
+        if (check?.shouldCancel) {
+          await this.orchestrator.dispatch({ action: 'cancel-quotes', params: {} });
+          this.log(`Toxic jump-cancel: ${JSON.stringify(check.jump || {})}`, 'WARN');
+        }
       } catch (err) {
-        this.log(`  ${skillName} failed: ${err.message}`, 'ERROR');
-        throw err;
+        this.log(`Toxic check error: ${err.message}`, 'WARN');
       }
-    }
-
-    for (const skillName of initOrder) {
-      const skill = this.registry.get(skillName);
-      try {
-        await skill.start();
-      } catch (err) {
-        this.log(`  ${skillName} start failed: ${err.message}`, 'ERROR');
-      }
-    }
-
-    this.log('All skills started');
-
-    stateManager.botState.updateIntent({
-      status: 'initializing',
-      message: 'Connecting to Kalshi...',
-    });
-
-    const startupResult = await this.orchestrator.dispatch({
-      action: 'startup',
-      workflow: 'startup',
-      params: {},
-    });
-
-    if (!startupResult.success) {
-      this.log(`Startup workflow failed: ${JSON.stringify(startupResult)}`, 'WARN');
-      this.log('Continuing anyway — periodic refresh will retry Kalshi connection', 'WARN');
-    } else {
-      const balance = stateManager.botState.balance;
-      if (!stateManager.botState.startingBalance) {
-        stateManager.botState.startingBalance = balance.total;
-      }
-      this.log(`Kalshi connected. Balance: $${balance.total.toFixed(2)}`);
-      this.log(`Tracking ${stateManager.botState.activeMarkets.length} markets (${this.config.SERIES_TICKER})`);
-    }
-
-    stateManager.botState.updateIntent({
-      status: 'waiting',
-      message: 'Waiting for Binance price feed...',
-    });
-
-    await this._waitForPrice();
-
-    // Prefer WS-driven cadence: 2s scan remains as REST fallback / signal loop;
-    // maker quotes refresh faster; discovery less frequent.
-    this._scanInterval = setInterval(() => this._runScan(), 2000);
-    this._takeProfitInterval = setInterval(() => this._runTakeProfit(), 3000);
-    this._discoveryInterval = setInterval(() => this._runDiscovery(), 15000);
-    this._balanceInterval = setInterval(() => this._runBalanceRefresh(), 15000);
-    this._makerInterval = setInterval(() => this._runMakerQuotes(), 1500);
-    this._settlementInterval = setInterval(() => this._runSettlementReconcile(), 30000);
-
-    stateManager.botState.updateIntent({
-      status: 'scanning',
-      message: 'Scanning for opportunities...',
-    });
-
-    this.log('Engine running. All systems active.');
-    return stateManager.botState;
+    }, this._coalesceMs);
   }
 
   async _waitForPrice() {
@@ -429,6 +506,10 @@ class MasterAgent extends EventEmitter {
     if (this._balanceInterval) clearInterval(this._balanceInterval);
     if (this._makerInterval) clearInterval(this._makerInterval);
     if (this._settlementInterval) clearInterval(this._settlementInterval);
+    if (this._makerCoalesceTimer) clearTimeout(this._makerCoalesceTimer);
+    if (this._toxicCoalesceTimer) clearTimeout(this._toxicCoalesceTimer);
+    this._makerCoalesceTimer = null;
+    this._toxicCoalesceTimer = null;
 
     try {
       const maker = this.registry.get('maker-quoter');

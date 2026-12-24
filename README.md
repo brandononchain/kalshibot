@@ -103,11 +103,11 @@ Without both, the executor stays in paper mode.
 ## Capture / replay / maker simulation
 
 ```bash
-# Data-only capture (V2 books, floor_strike, Binance, Coinbase, Polymarket US)
+# Data-only capture (V2 books, floor_strike, Coinbase, Binance.US, Polymarket US)
 npm run capture:markets
 
-# Reconstruct L2 quotes from a JSONL capture
-npm run capture:replay -- data/captures/kalshi-KXBTC15M-....jsonl
+# Reconstruct L2 quotes from a JSONL or .jsonl.gz capture
+npm run capture:replay -- data/captures/kalshi-KXBTC15M-....jsonl.gz
 
 # Offline taker paper sim (existing)
 npm run capture:simulate -- data/captures/...
@@ -116,7 +116,9 @@ npm run capture:simulate -- data/captures/...
 npm run capture:maker -- data/captures/...
 ```
 
-Capture never places or cancels orders.
+Capture defaults: gzip (`.jsonl.gz`), lean `derived_quote` (BBO + top-3, throttled), directory cap `CAPTURE_MAX_DIR_MB=2048`, and US spot feeds (Coinbase + Binance.US; set `CAPTURE_BINANCE_GLOBAL=true` only if you need global Binance). Capture never places or cancels orders.
+
+In `DRY_RUN`, maker paper quotes and virtual fills persist to SQLite (`mode='DRY_RUN'`) and are exposed on `GET /api/status`.
 
 ---
 
@@ -142,7 +144,13 @@ See `.env.example` for the full list. Important knobs:
 | `MAX_NET_INVENTORY` | `45` | Across open markets |
 | `DAILY_LOSS_LIMIT` | `24` | UTC day stop |
 | `AS_GAMMA` / `AS_DELTA` | `0.1` / `0.02` | Maker skew / half-spread |
-| `POLYMARKET_US_GATEWAY` | `https://gateway.polymarket.us` | Cross-venue prior |
+| `POLYMARKET_US_GATEWAY` | `https://gateway.polymarket.us` | Cross-venue prior (5m UTC CPC slug) |
+| `QUOTE_COALESCE_MS` | `50` | Event-driven maker/toxic micro-batch |
+| `CAPTURE_GZIP` | `true` | Write `.jsonl.gz` captures |
+| `CAPTURE_MAX_DIR_MB` | `2048` | Auto-prune oldest captures |
+| `CAPTURE_DERIVED_THROTTLE_MS` | `250` | Max derived_quote cadence |
+| `CAPTURE_BINANCE_GLOBAL` | `false` | Opt-in global Binance (often 451 in US) |
+| `REDSTONE_ENABLED` | `true` | Set `false` to skip dead oracle polls |
 | `DASHBOARD_TOKEN` | — | Required for control APIs |
 | `BIND_HOST` | `127.0.0.1` | Dashboard bind |
 

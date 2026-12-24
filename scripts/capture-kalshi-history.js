@@ -5,12 +5,25 @@
 require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
+const http = require('http');
+const https = require('https');
 const WebSocket = require('ws');
+const axios = require('axios');
 const KalshiClient = require('../bot/kalshi');
 const { normalizeSnapshot, applyDelta, executableQuotes, hasSequenceGap } = require('../lib/kalshi-orderbook');
 const { KalshiSubscriptionManager } = require('../lib/kalshi-subscriptions');
-const axios = require('axios');
-
+const {
+  openCaptureWriteStream,
+  pruneCaptureDir,
+  leanDerivedQuote,
+  bboKey,
+} = require('../lib/capture-io');
+const {
+  activeMarketSlug,
+  parseBboPayload,
+  nextRolloverMs,
+} = require('../lib/polymarket-us');
+const { buildSubscribeMessage, buildUpdateSubscriptionMessage } = require('../lib/kalshi-ws-messages');
 
 const seriesTicker = process.env.CAPTURE_SERIES_TICKER || process.env.SERIES_TICKER || 'KXBTC15M';
 const binanceSymbol = (process.env.CAPTURE_BINANCE_SYMBOL || 'btcusdt').toLowerCase();
@@ -20,6 +33,14 @@ const stopAfterMinutes = Number(process.env.CAPTURE_DURATION_MINUTES || 0);
 const requestedMaxBytes = Number(process.env.CAPTURE_MAX_BYTES || 128 * 1024 * 1024);
 const reserveBytes = Number(process.env.CAPTURE_DISK_RESERVE_BYTES || 64 * 1024 * 1024);
 const maxQueuedBytes = Number(process.env.CAPTURE_MAX_QUEUED_BYTES || 4 * 1024 * 1024);
+const captureGzip = process.env.CAPTURE_GZIP !== 'false';
+const maxDirMb = Number(process.env.CAPTURE_MAX_DIR_MB || 2048);
+const derivedThrottleMs = Math.max(0, Number(process.env.CAPTURE_DERIVED_THROTTLE_MS || 250));
+const derivedTopN = Math.max(1, Number(process.env.CAPTURE_DERIVED_TOP_N || 3));
+// US deployments: Coinbase + Binance.US by default; global Binance is opt-in
+const enableBinanceUs = process.env.CAPTURE_BINANCE_US !== 'false';
+const enableBinanceGlobal = process.env.CAPTURE_BINANCE_GLOBAL === 'true';
+const enableCoinbase = process.env.CAPTURE_COINBASE !== 'false';
 const startTime = Date.now();
 
 if (!process.env.KALSHI_API_KEY) {
@@ -39,9 +60,19 @@ try { client.loadPrivateKey(); } catch (error) {
 }
 
 fs.mkdirSync(outputDir, { recursive: true });
+pruneCaptureDir(outputDir, maxDirMb);
+
 const runId = new Date().toISOString().replace(/[:.]/g, '-');
-const outputPath = path.join(outputDir, `kalshi-${seriesTicker}-${runId}.jsonl`);
-const output = fs.createWriteStream(outputPath, { flags: 'wx' });
+const outputPath = path.join(
+  outputDir,
+  captureGzip
+    ? `kalshi-${seriesTicker}-${runId}.jsonl.gz`
+    : `kalshi-${seriesTicker}-${runId}.jsonl`
+);
+const outputHandle = openCaptureWriteStream(outputPath, { gzip: captureGzip });
+const output = outputHandle.stream;
+const outputFile = outputHandle.fileStream || output;
+
 const requestedBudget = Number.isFinite(requestedMaxBytes) && requestedMaxBytes > 0
   ? requestedMaxBytes : 128 * 1024 * 1024;
 const diskReserve = Number.isFinite(reserveBytes) && reserveBytes >= 0
@@ -67,10 +98,13 @@ const writeQueue = [];
 let stopCapture = null;
 let discoveryTimer = null;
 let durationTimer = null;
+let retentionTimer = null;
 let kalshiWs;
 let binanceWs;
+let binanceUsWs;
 let kalshiRetryMs = 1000;
 let binanceRetryMs = 1000;
+let binanceUsRetryMs = 1000;
 let nextCommandId = 1;
 let bookSid = null;
 let tradeSid = null;
@@ -84,12 +118,18 @@ let binancePrices = [];
 let coinbaseWs;
 let coinbaseRetryMs = 1000;
 let polyTimer = null;
+let polyRolloverTimer = null;
 const polyGateway = process.env.POLYMARKET_US_GATEWAY || 'https://gateway.polymarket.us';
-
+const polyHttp = axios.create({
+  timeout: 5000,
+  httpAgent: new http.Agent({ keepAlive: true }),
+  httpsAgent: new https.Agent({ keepAlive: true }),
+});
+const lastDerivedEmit = new Map(); // ticker -> { key, at }
 
 function pauseFeeds() {
   if (polyTimer) clearInterval(polyTimer);
-  for (const ws of [kalshiWs, binanceWs, coinbaseWs]) {
+  for (const ws of [kalshiWs, binanceWs, binanceUsWs, coinbaseWs]) {
     if (ws && typeof ws.pause === 'function') ws.pause();
   }
 }
@@ -97,7 +137,7 @@ function pauseFeeds() {
 function resumeFeeds() {
   if (stopping) return;
   if (polyTimer) clearInterval(polyTimer);
-  for (const ws of [kalshiWs, binanceWs, coinbaseWs]) {
+  for (const ws of [kalshiWs, binanceWs, binanceUsWs, coinbaseWs]) {
     if (ws && typeof ws.resume === 'function') ws.resume();
   }
 }
@@ -105,7 +145,20 @@ function resumeFeeds() {
 function finishOutputIfReady() {
   if (!finishRequested || outputEnded || outputFailed || outputBlocked || writeQueue.length) return;
   outputEnded = true;
-  output.end(() => console.log(`Capture saved: ${outputPath}`));
+  const done = () => {
+    console.log(`Capture saved: ${outputPath}`);
+    pruneCaptureDir(outputDir, maxDirMb);
+  };
+  if (typeof output.end === 'function') {
+    output.end(() => {
+      if (outputFile && outputFile !== output && typeof outputFile.end === 'function') {
+        // gzip already pipes; file stream ends when gzip ends
+      }
+      done();
+    });
+  } else {
+    done();
+  }
 }
 
 function flushOutputQueue() {
@@ -124,11 +177,18 @@ function flushOutputQueue() {
 }
 
 output.on('drain', flushOutputQueue);
-output.on('error', error => {
+outputFile.on('error', error => {
   outputFailed = true;
   console.error(`Capture output failed (${error.code || 'write error'}): ${error.message}`);
   if (stopCapture) stopCapture('output_error');
 });
+if (output !== outputFile) {
+  output.on('error', error => {
+    outputFailed = true;
+    console.error(`Capture gzip failed: ${error.message}`);
+    if (stopCapture) stopCapture('output_error');
+  });
+}
 
 function writeLine(line) {
   if (outputFailed || outputEnded) return false;
@@ -162,6 +222,24 @@ function writeEvent(type, payload, sourceTs = null, receivedAt = Date.now()) {
 }
 
 function marketTickerFrom(raw) { return raw.market_ticker || raw.ticker || null; }
+
+function maybeWriteDerivedQuote(ticker, message, receivedAt) {
+  if (!bookStates.has(ticker)) return;
+  const full = executableQuotes(bookStates.get(ticker));
+  if (!full) return;
+  const key = bboKey(full);
+  const prev = lastDerivedEmit.get(ticker);
+  const now = receivedAt || Date.now();
+  const bboChanged = !prev || prev.key !== key;
+  const throttled = prev && (now - prev.at) < derivedThrottleMs;
+  if (!bboChanged && throttled) return;
+  lastDerivedEmit.set(ticker, { key, at: now });
+  writeEvent('derived_quote', {
+    ticker,
+    quotes: leanDerivedQuote(full, { topN: derivedTopN, aggregateTop: 5 }),
+    book_seq: message?.seq ?? null,
+  }, message?.msg?.ts_ms || null, receivedAt);
+}
 
 function logMarket(raw, receivedAt) {
   const ticker = marketTickerFrom(raw);
@@ -202,16 +280,17 @@ function wsUrl() {
 function sendSubscribe(ws, channels, tickers) {
   if (!ws || ws.readyState !== WebSocket.OPEN || tickers.length === 0) return;
   const id = nextCommandId++;
-  ws.send(JSON.stringify({ id, cmd: 'subscribe', params: { channels, market_tickers: tickers } }));
+  ws.send(JSON.stringify(buildSubscribeMessage({ id, channels, marketTickers: tickers })));
 }
 
 function updateSubscription(ws, sid, tickers, action) {
   if (!ws || ws.readyState !== WebSocket.OPEN || !Number.isInteger(sid) || tickers.length === 0) return;
-  ws.send(JSON.stringify({
+  ws.send(JSON.stringify(buildUpdateSubscriptionMessage({
     id: nextCommandId++,
-    cmd: 'update_subscription',
-    params: { sids: [sid], market_tickers: tickers, action },
-  }));
+    sids: [sid],
+    marketTickers: tickers,
+    action,
+  })));
 }
 
 const subscriptions = new KalshiSubscriptionManager({
@@ -243,13 +322,14 @@ function connectKalshi() {
     if (message.type === 'orderbook_snapshot' && ticker) {
       bookStates.set(ticker, normalizeSnapshot(message));
       if (Number.isInteger(message.sid) && Number.isInteger(message.seq)) lastSequences.set(message.sid, message.seq);
+      maybeWriteDerivedQuote(ticker, message, receivedAt);
     } else if (message.type === 'orderbook_delta' && ticker) {
       const previous = lastSequences.get(message.sid);
       if (hasSequenceGap(previous, message.seq)) {
         writeEvent('sequence_gap', { ticker, sid: message.sid, previous_seq: previous, current_seq: message.seq });
         bookStates.delete(ticker);
         if (kalshiWs.readyState === WebSocket.OPEN) {
-          kalshiWs.send(JSON.stringify({ id: nextCommandId++, cmd: 'update_subscription', params: { sids: [message.sid], market_tickers: [ticker], action: 'get_snapshot' } }));
+          updateSubscription(kalshiWs, message.sid, [ticker], 'get_snapshot');
         }
       } else if (bookStates.has(ticker)) {
         try { applyDelta(bookStates.get(ticker), message); } catch (error) {
@@ -258,7 +338,7 @@ function connectKalshi() {
         }
       }
       if (Number.isInteger(message.seq)) lastSequences.set(message.sid, message.seq);
-      if (bookStates.has(ticker)) writeEvent('derived_quote', { ticker, quotes: executableQuotes(bookStates.get(ticker)), book_seq: message.seq }, message.msg?.ts_ms || null, receivedAt);
+      maybeWriteDerivedQuote(ticker, message, receivedAt);
     }
     const sourceTs = Number(message.msg?.ts_ms) || (message.msg?.created_time ? Date.parse(message.msg.created_time) : null);
     writeEvent('kalshi_ws', message, Number.isFinite(sourceTs) ? sourceTs : null, receivedAt);
@@ -278,9 +358,8 @@ function connectKalshi() {
   });
 }
 
-
 function connectCoinbase() {
-  if (stopping) return;
+  if (stopping || !enableCoinbase) return;
   const url = 'wss://ws-feed.exchange.coinbase.com';
   coinbaseWs = new WebSocket(url);
   coinbaseWs.on('open', () => {
@@ -317,31 +396,54 @@ function connectCoinbase() {
   });
 }
 
-async function pollPolymarketUs() {
-  if (stopping) return;
-  try {
-    const resp = await axios.get(`${polyGateway}/v1/markets`, { params: { limit: 50, active: true }, timeout: 5000 });
-    const markets = resp.data?.markets || [];
-    const btc = markets.filter(m => {
-      const t = `${m.slug || ''} ${m.question || ''}`.toLowerCase();
-      return (t.includes('btc') || t.includes('bitcoin')) && (t.includes('up') || t.includes('down') || t.includes('15'));
-    });
-    writeEvent('polymarket_us_quotes', {
-      gateway: polyGateway,
-      count: btc.length,
-      markets: btc.slice(0, 10).map(m => ({
-        id: m.id, slug: m.slug, question: m.question,
-        outcomePrices: m.outcomePrices,
-        marketSides: (m.marketSides || []).map(s => ({ description: s.description, price: s.price, long: s.long })),
-      })),
-    });
-  } catch (error) {
-    writeEvent('capture_error', { stage: 'polymarket_us', error: error.message });
-  }
+function _onBinanceTicker(service, message, receivedAt) {
+  const bid = Number(message.b);
+  const ask = Number(message.a);
+  if (!(bid > 0 && ask >= bid)) return;
+  const sourceTs = Number(message.E || message.T || receivedAt);
+  const quote = {
+    symbol: message.s || binanceSymbol.toUpperCase(),
+    bid,
+    ask,
+    bid_size: Number(message.B),
+    ask_size: Number(message.A),
+    venue: service,
+  };
+  binancePrices.push({ sourceTsMs: sourceTs, bid, ask });
+  const oldest = receivedAt - 120000;
+  binancePrices = binancePrices.filter(item => item.sourceTsMs >= oldest).slice(-5000);
+  writeEvent('binance_book_ticker', quote, sourceTs, receivedAt);
 }
 
-function connectBinance() {
-  if (stopping) return;
+function connectBinanceUs() {
+  if (stopping || !enableBinanceUs) return;
+  const url = `wss://stream.binance.us:9443/ws/${binanceSymbol}@bookTicker`;
+  binanceUsWs = new WebSocket(url);
+  binanceUsWs.on('open', () => {
+    binanceUsRetryMs = 1000;
+    writeEvent('connection', { service: 'binance_us', status: 'connected', symbol: binanceSymbol });
+  });
+  binanceUsWs.on('message', raw => {
+    const receivedAt = Date.now();
+    try {
+      _onBinanceTicker('binance_us', JSON.parse(raw.toString()), receivedAt);
+    } catch (error) {
+      writeEvent('parse_error', { service: 'binance_us', error: error.message }, null, receivedAt);
+    }
+  });
+  binanceUsWs.on('error', error => writeEvent('connection_error', { service: 'binance_us', error: error.message }));
+  binanceUsWs.on('close', (code, reason) => {
+    writeEvent('connection', { service: 'binance_us', status: 'disconnected', code, reason: reason.toString() });
+    if (!stopping) {
+      const delay = binanceUsRetryMs;
+      binanceUsRetryMs = Math.min(binanceUsRetryMs * 2, 30000);
+      setTimeout(connectBinanceUs, delay);
+    }
+  });
+}
+
+function connectBinanceGlobal() {
+  if (stopping || !enableBinanceGlobal) return;
   const url = `wss://stream.binance.com:9443/ws/${binanceSymbol}@bookTicker`;
   binanceWs = new WebSocket(url);
   binanceWs.on('open', () => {
@@ -351,15 +453,7 @@ function connectBinance() {
   binanceWs.on('message', raw => {
     const receivedAt = Date.now();
     try {
-      const message = JSON.parse(raw.toString());
-      const bid = Number(message.b), ask = Number(message.a);
-      if (!(bid > 0 && ask >= bid)) return;
-      const sourceTs = Number(message.E || message.T || receivedAt);
-      const quote = { symbol: message.s || binanceSymbol.toUpperCase(), bid, ask, bid_size: Number(message.B), ask_size: Number(message.A) };
-      binancePrices.push({ sourceTsMs: sourceTs, bid, ask });
-      const oldest = receivedAt - 120000;
-      binancePrices = binancePrices.filter(item => item.sourceTsMs >= oldest).slice(-5000);
-      writeEvent('binance_book_ticker', quote, sourceTs, receivedAt);
+      _onBinanceTicker('binance', JSON.parse(raw.toString()), receivedAt);
     } catch (error) {
       writeEvent('parse_error', { service: 'binance', error: error.message }, null, receivedAt);
     }
@@ -370,9 +464,38 @@ function connectBinance() {
     if (!stopping) {
       const delay = binanceRetryMs;
       binanceRetryMs = Math.min(binanceRetryMs * 2, 30000);
-      setTimeout(connectBinance, delay);
+      setTimeout(connectBinanceGlobal, delay);
     }
   });
+}
+
+async function pollPolymarketUs() {
+  if (stopping) return;
+  const slug = activeMarketSlug();
+  try {
+    const resp = await polyHttp.get(`${polyGateway}/v1/markets/${encodeURIComponent(slug)}/bbo`);
+    const quotes = parseBboPayload(resp.data, slug);
+    writeEvent('polymarket_us_quotes', {
+      gateway: polyGateway,
+      slug,
+      count: quotes ? 1 : 0,
+      quotes,
+    });
+  } catch (error) {
+    writeEvent('capture_error', {
+      stage: 'polymarket_us',
+      slug,
+      error: error.response?.status ? `${error.response.status}` : error.message,
+    });
+  }
+}
+
+function schedulePolyRollover() {
+  if (polyRolloverTimer) clearTimeout(polyRolloverTimer);
+  const delay = Math.max(250, nextRolloverMs() - Date.now() + 50);
+  polyRolloverTimer = setTimeout(() => {
+    pollPolymarketUs().finally(() => schedulePolyRollover());
+  }, delay);
 }
 
 async function refreshMarkets() {
@@ -385,14 +508,13 @@ async function refreshMarkets() {
     for (const [ticker, market] of next) {
       if (!discovered.has(ticker)) logMarket(market, now);
     }
-    const after = new Set(next.keys());
     for (const [ticker, market] of discovered) {
       if (!next.has(ticker)) pendingSettlement.set(ticker, market);
     }
     discovered = next;
     subscriptions.setMarkets([...next.keys()]);
     await refreshSettlements();
-    writeEvent('market_universe', { tickers: [...after], count: after.size }, null, now);
+    writeEvent('market_universe', { tickers: [...next.keys()], count: next.size }, null, now);
   } catch (error) {
     writeEvent('capture_error', { stage: 'market_discovery', error: error.response?.data || error.message });
   } finally {
@@ -416,7 +538,6 @@ async function refreshSettlements() {
         const prior = pendingSettlement.get(ticker) || {};
         const closeAt = Number(prior.closeTime) || Date.parse(prior.close_time || '');
         if (Number.isFinite(closeAt) && now - closeAt > 7 * 86400000) {
-          // Keep the capture bounded when the exchange no longer returns an outcome.
           pendingSettlement.delete(ticker);
           settlementRetryAt.delete(ticker);
         }
@@ -432,10 +553,12 @@ function stopCaptureNow(reason = 'requested') {
   stopping = true;
   if (discoveryTimer) clearInterval(discoveryTimer);
   if (durationTimer) clearTimeout(durationTimer);
+  if (retentionTimer) clearInterval(retentionTimer);
   if (reason !== 'requested') console.error(`Stopping capture safely: ${reason}`);
   writeEvent('capture_stopped', { elapsed_ms: Date.now() - startTime, reason });
   if (polyTimer) clearInterval(polyTimer);
-  for (const ws of [kalshiWs, binanceWs, coinbaseWs]) {
+  if (polyRolloverTimer) clearTimeout(polyRolloverTimer);
+  for (const ws of [kalshiWs, binanceWs, binanceUsWs, coinbaseWs]) {
     if (ws && ws.readyState < WebSocket.CLOSING) ws.close();
   }
   finishRequested = true;
@@ -449,17 +572,35 @@ async function main() {
     stopCapture('disk_reserve_reached');
     return;
   }
-  console.log(`Capturing ${seriesTicker} V2 books + floor_strike + Binance/Coinbase/BRTI-proxy + Polymarket US to ${outputPath} (max ${diskBudget} bytes)`);
+  console.log(
+    `Capturing ${seriesTicker} V2 books + floor_strike + Coinbase/Binance.US` +
+    `${enableBinanceGlobal ? '/Binance' : ''} + Polymarket US → ${outputPath}` +
+    ` (max ${diskBudget} bytes, gzip=${captureGzip}, dirCap=${maxDirMb}MB, derivedThrottle=${derivedThrottleMs}ms)`
+  );
   console.log('Data-only: this process has no order-placement or cancellation calls. Press Ctrl+C to stop.');
   process.on('SIGINT', () => stopCapture('requested'));
   process.on('SIGTERM', () => stopCapture('requested'));
-  writeEvent('capture_started', { series_ticker: seriesTicker, binance_symbol: binanceSymbol, interval_ms: intervalMs });
+  writeEvent('capture_started', {
+    series_ticker: seriesTicker,
+    binance_symbol: binanceSymbol,
+    interval_ms: intervalMs,
+    gzip: captureGzip,
+    derived_throttle_ms: derivedThrottleMs,
+    spot_feeds: {
+      coinbase: enableCoinbase,
+      binance_us: enableBinanceUs,
+      binance_global: enableBinanceGlobal,
+    },
+  });
   if (stopping) return;
   connectKalshi();
-  connectBinance();
-  connectCoinbase();
+  if (enableBinanceUs) connectBinanceUs();
+  if (enableBinanceGlobal) connectBinanceGlobal();
+  if (enableCoinbase) connectCoinbase();
   await pollPolymarketUs();
   polyTimer = setInterval(pollPolymarketUs, Math.max(intervalMs, 4000));
+  schedulePolyRollover();
+  retentionTimer = setInterval(() => pruneCaptureDir(outputDir, maxDirMb, { keepPath: outputPath }), 60000);
   await refreshMarkets();
   if (stopping) return;
   discoveryTimer = setInterval(refreshMarkets, intervalMs);
