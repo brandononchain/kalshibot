@@ -81,17 +81,23 @@ test('expiring Polymarket 0.02 does not yank 15m fair away from Kalshi mid', () 
   const anchored = shrinkFairToKalshiMid(raw, 0.50, {
     spot: 87002,
     floorStrike: 87000,
-    maxDev: 0.30,
+    maxDev: 0.06,
+    bookMidWeight: 0.65,
   });
   // Lead-lag micro-adj only (±3¢), still near 0.50
   const withLeadLag = Math.max(0.001, Math.min(0.999, anchored + Math.max(-0.03, Math.min(0.03, -0.48))));
   // After lead-lag of a wild -0.48 poly move, adj is capped at -0.03
   assert.ok(Math.abs(withLeadLag - anchored) <= 0.031);
-  assert.ok(Math.abs(anchored - 0.50) < 0.05, `anchored=${anchored}`);
+  assert.ok(Math.abs(anchored - 0.50) < 0.08, `anchored=${anchored}`);
 
   const model = new ProbabilityModel();
   model.context = {
-    config: { SIGMA_FLOOR: 1e-4 },
+    config: {
+      SIGMA_FLOOR: 1e-4,
+      BOOK_MID_WEIGHT: 0.65,
+      MAX_FAIR_MID_DEV: 0.06,
+      POLY_LEAD_WEIGHT: 0.5,
+    },
     registry: {
       get: () => ({
         getFeed: () => ({
@@ -102,6 +108,9 @@ test('expiring Polymarket 0.02 does not yank 15m fair away from Kalshi mid', () 
     },
   };
   model.volFloor = 1e-4;
+  model.bookMidWeight = 0.65;
+  model.maxFairMidDev = 0.06;
+  model.polyLeadWeight = 0.5;
   const fair = model.calculateImpliedProbability(
     87002, 87000, 450_000, 900_000,
     { getRecentVolatility: () => sigma, priceHistory: [] },
@@ -109,7 +118,7 @@ test('expiring Polymarket 0.02 does not yank 15m fair away from Kalshi mid', () 
     { kalshiMid: 0.50, polymarketLeadLag: 0.02 - 0.50 } // huge poly delta, must bound
   );
   assert.ok(Math.abs(fair.polyLeadLagAdj) <= 0.03);
-  assert.ok(Math.abs(fair.probUp - 0.50) < 0.08, `fair=${fair.probUp} near Kalshi mid`);
+  assert.ok(Math.abs(fair.probUp - 0.50) < 0.10, `fair=${fair.probUp} near Kalshi mid`);
   assert.ok(fair.probUp > 0.35, 'must not collapse toward poly 0.02');
 });
 

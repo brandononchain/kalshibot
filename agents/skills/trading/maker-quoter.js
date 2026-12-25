@@ -12,7 +12,7 @@ const BaseSkill = require('../../core/base-skill');
 const { quotePrices, clampPostOnlyQuotes } = require('../../../lib/avellaneda-stoikov');
 const { ToxicFlowGuard } = require('../../../lib/toxic-flow');
 const { buildCreateOrderV2 } = require('../../../lib/kalshi-v2');
-const { effectiveTau } = require('../../../lib/brti-settlement');
+const { effectiveTau, shrinkFairToKalshiMid } = require('../../../lib/brti-settlement');
 const { estimateTakerFeeDollars } = require('../../../lib/kalshi-economics');
 
 const TICK = 0.01;
@@ -31,6 +31,11 @@ const DEFAULT_EXIT_PROTECT_SECS = 20;
 const DEFAULT_EXIT_PROTECT_MIN_EDGE = 0.01;
 const DEFAULT_STOP_LOSS_CENTS = 0.08;
 const DEFAULT_VOL_SCALE_REF_BPS = 8;
+const DEFAULT_BOOK_MID_WEIGHT = 0.65;
+const DEFAULT_MAX_FAIR_MID_DEV = 0.06;
+const DEFAULT_POLY_LEAD_WEIGHT = 0.5;
+const DEFAULT_MAX_POLY_LEAD_LAG = 0.03;
+const DEFAULT_SLOT_DURATION_MS = 900_000;
 
 function roundTick(px, tick = TICK) {
   return Math.round(Number(px) / tick) * tick;
@@ -84,6 +89,10 @@ class MakerQuoter extends BaseSkill {
     this.exitProtectMinEdge = DEFAULT_EXIT_PROTECT_MIN_EDGE;
     this.stopLossCents = DEFAULT_STOP_LOSS_CENTS;
     this.volScaleRefBps = DEFAULT_VOL_SCALE_REF_BPS;
+    this.bookMidWeight = DEFAULT_BOOK_MID_WEIGHT;
+    this.maxFairMidDev = DEFAULT_MAX_FAIR_MID_DEV;
+    this.polyLeadWeight = DEFAULT_POLY_LEAD_WEIGHT;
+    this.maxPolyLeadLag = DEFAULT_MAX_POLY_LEAD_LAG;
     /** PR #20 long-only bid-only-when-flat mode for A/B replay */
     this.legacyLongOnly = false;
     /** @type {number} Markets settled via expiry reconciler this process */
@@ -190,10 +199,50 @@ class MakerQuoter extends BaseSkill {
       1,
       Number(context.config.VOL_SCALE_REF_BPS) || DEFAULT_VOL_SCALE_REF_BPS
     );
+    const bookMidW = Number(context.config.BOOK_MID_WEIGHT);
+    this.bookMidWeight = Number.isFinite(bookMidW) ? bookMidW : DEFAULT_BOOK_MID_WEIGHT;
+    const maxFairDev = Number(context.config.MAX_FAIR_MID_DEV);
+    this.maxFairMidDev = Number.isFinite(maxFairDev) ? maxFairDev : DEFAULT_MAX_FAIR_MID_DEV;
+    const polyLeadW = Number(context.config.POLY_LEAD_WEIGHT);
+    this.polyLeadWeight = Number.isFinite(polyLeadW) ? polyLeadW : DEFAULT_POLY_LEAD_WEIGHT;
     this.legacyLongOnly = context.config.LEGACY_LONG_ONLY === true
       || context.config.LEGACY_LONG_ONLY === 'true';
     const startCash = Number(context.config.PAPER_STARTING_CASH);
     this.paperCash = Number.isFinite(startCash) ? startCash : 300;
+  }
+
+  /**
+   * Market-consensus fair: blend calibrated BS pFair with Kalshi book mid,
+   * clamp |fair − mid| ≤ MAX_FAIR_MID_DEV (unless deep through strike), then
+   * apply POLY_LEAD_WEIGHT × Polymarket lead-lag Δmid capped at ±3¢.
+   */
+  _anchorFairValue({
+    rawProb,
+    kalshiMid = null,
+    polymarketLeadLag = null,
+    spot = null,
+    floorStrike = null,
+  } = {}) {
+    const raw = Number.isFinite(rawProb) ? rawProb : 0.5;
+    const midAnchored = shrinkFairToKalshiMid(raw, kalshiMid, {
+      spot,
+      floorStrike,
+      maxDev: this.maxFairMidDev ?? DEFAULT_MAX_FAIR_MID_DEV,
+      bookMidWeight: this.bookMidWeight ?? DEFAULT_BOOK_MID_WEIGHT,
+    });
+    let polyLeadLagAdj = 0;
+    if (Number.isFinite(polymarketLeadLag)) {
+      const w = this.polyLeadWeight ?? DEFAULT_POLY_LEAD_WEIGHT;
+      const cap = this.maxPolyLeadLag ?? DEFAULT_MAX_POLY_LEAD_LAG;
+      polyLeadLagAdj = Math.max(-cap, Math.min(cap, w * polymarketLeadLag));
+    }
+    const probUp = Math.max(0.001, Math.min(0.999, midAnchored + polyLeadLagAdj));
+    return {
+      probUp,
+      rawProbUp: raw,
+      kalshiShrink: Number.isFinite(kalshiMid) ? midAnchored - raw : 0,
+      polyLeadLagAdj,
+    };
   }
 
   async handleTask(task) {
@@ -1157,9 +1206,11 @@ class MakerQuoter extends BaseSkill {
   }
 
   /**
-   * DRY_RUN pre-close flatten:
-   *  - qty > 0: taker sell YES at yesBestBid minus fee
-   *  - qty < 0: taker buy YES at yesBestAsk (sell NO at 1 - yesBestAsk) minus fee
+   * DRY_RUN pre-close flatten — immediate taker cross against BBO:
+   *  - qty > 0: sell YES at bestBid
+   *  - qty < 0: buy YES at bestAsk (≡ sell NO at 1 - bestAsk)
+   * Goes through `_recordVirtualFill` / `_emitFill` so replay fillEvents,
+   * flattenPnl, and cash conservation all see the fill.
    */
   async _flattenPaperInventory(ticker, {
     bestBid,
@@ -1169,97 +1220,90 @@ class MakerQuoter extends BaseSkill {
     const inv = this._inv(ticker);
     if (inv.qty === 0) {
       await this.cancelQuotes(ticker);
-      return { flattened: true, qty: 0, reason: 'already_flat' };
+      return { flattened: true, qty: 0, reason: 'already_flat', pnl: 0 };
     }
     const feeRate = this.context?.config?.KALSHI_TAKER_FEE_RATE ?? 0.07;
 
     if (inv.qty > 0) {
       const px = Number(bestBid);
       if (!Number.isFinite(px) || px < 0.01) {
-        return { flattened: false, qty: inv.qty, reason: 'no_bid' };
+        return { flattened: false, qty: inv.qty, reason: 'no_bid', pnl: 0 };
       }
       const qty = inv.qty;
       const fee = estimateTakerFeeDollars(px, qty, feeRate, 1);
       const feeSafe = Number.isFinite(fee) ? fee : 0;
-      const realizedDelta = (px - inv.avgEntry) * qty - feeSafe;
-      inv.realizedPnL += realizedDelta;
-      this.metrics.realizedPnL += realizedDelta;
-      this.paperCash += qty * px - feeSafe;
-      inv.cash += qty * px - feeSafe;
-      inv.qty = 0;
-      inv.avgEntry = 0;
-      inv.openedAt = null;
-      this.metrics.virtualFills += 1;
-      this.metrics.lastChangeAt = Date.now();
-      await this.cancelQuotes(ticker);
-      if (this.tradingStore) {
-        this.tradingStore.recordPaperFill({
-          mode: 'DRY_RUN',
-          ticker,
-          side: 'yes',
-          action: 'sell',
-          price: px,
-          size: qty,
-          pnl: realizedDelta,
-          reason,
-          filledAt: Date.now(),
-        });
+      const fill = this._recordVirtualFill({
+        ticker,
+        side: 'yes',
+        action: 'sell',
+        price: px,
+        size: qty,
+        reason,
+        markMid: px,
+      });
+      if (!fill) {
+        return { flattened: false, qty: inv.qty, reason: 'fill_rejected', pnl: 0 };
       }
+      if (feeSafe > 0) {
+        this.paperCash -= feeSafe;
+        inv.cash -= feeSafe;
+        inv.realizedPnL -= feeSafe;
+        this.metrics.realizedPnL -= feeSafe;
+        fill.pnl = (Number(fill.pnl) || 0) - feeSafe;
+      }
+      fill.fee = feeSafe;
+      await this.cancelQuotes(ticker);
       this._maybeSummaryLog('pre_close_flatten');
       return {
         flattened: true,
         qty,
         price: px,
         fee: feeSafe,
-        pnl: realizedDelta,
+        pnl: fill.pnl,
         reason,
+        fill,
       };
     }
 
-    // Short YES / long NO: cover by buying YES at bestAsk ≡ sell NO at (1 - ask).
-    // Cash credits (1 - yesPx) per contract (do NOT debit yesPx — that double-counts
-    // the NO collateral already paid at entry and leaks ~$1/contract).
+    // Short YES / long NO: cover at bestAsk via buy-YES (cash credits 1 - yesPx)
     const px = Number(bestAsk);
     if (!Number.isFinite(px) || px > 0.99 || px < 0.01) {
-      return { flattened: false, qty: inv.qty, reason: 'no_ask' };
+      return { flattened: false, qty: inv.qty, reason: 'no_ask', pnl: 0 };
     }
     const absQ = Math.abs(inv.qty);
     const fee = estimateTakerFeeDollars(px, absQ, feeRate, 1);
     const feeSafe = Number.isFinite(fee) ? fee : 0;
-    const realizedDelta = (inv.avgEntry - px) * absQ - feeSafe;
-    inv.realizedPnL += realizedDelta;
-    this.metrics.realizedPnL += realizedDelta;
-    const credit = absQ * (1 - px) - feeSafe;
-    this.paperCash += credit;
-    inv.cash += credit;
-    const qty = inv.qty;
-    inv.qty = 0;
-    inv.avgEntry = 0;
-    inv.openedAt = null;
-    this.metrics.virtualFills += 1;
-    this.metrics.lastChangeAt = Date.now();
-    await this.cancelQuotes(ticker);
-    if (this.tradingStore) {
-      this.tradingStore.recordPaperFill({
-        mode: 'DRY_RUN',
-        ticker,
-        side: 'yes',
-        action: 'buy',
-        price: px,
-        size: absQ,
-        pnl: realizedDelta,
-        reason,
-        filledAt: Date.now(),
-      });
+    const signedQty = inv.qty;
+    const fill = this._recordVirtualFill({
+      ticker,
+      side: 'yes',
+      action: 'buy',
+      price: px,
+      size: absQ,
+      reason,
+      markMid: px,
+    });
+    if (!fill) {
+      return { flattened: false, qty: inv.qty, reason: 'fill_rejected', pnl: 0 };
     }
+    if (feeSafe > 0) {
+      this.paperCash -= feeSafe;
+      inv.cash -= feeSafe;
+      inv.realizedPnL -= feeSafe;
+      this.metrics.realizedPnL -= feeSafe;
+      fill.pnl = (Number(fill.pnl) || 0) - feeSafe;
+    }
+    fill.fee = feeSafe;
+    await this.cancelQuotes(ticker);
     this._maybeSummaryLog('pre_close_flatten');
     return {
       flattened: true,
-      qty,
+      qty: signedQty,
       price: px,
       fee: feeSafe,
-      pnl: realizedDelta,
+      pnl: fill.pnl,
       reason,
+      fill,
     };
   }
 
@@ -1469,16 +1513,41 @@ class MakerQuoter extends BaseSkill {
       ? kalshi.getBrtiWindow().count(market.closeTime, 60)
       : 0;
 
+    // Slot duration: never pass NaN into fairProbUp (returns pinned 0.5)
+    let totalDurationMs = Number(market.closeTime) - Number(market.openTime);
+    if (!Number.isFinite(totalDurationMs) || totalDurationMs <= 0) {
+      totalDurationMs = Number(this.context?.config?.SLOT_DURATION) * 1000
+        || DEFAULT_SLOT_DURATION_MS;
+    }
+
     const probModel = this.context.registry.get('probability-model');
-    const fair = probModel.calculateImpliedProbability(
+    const fairRaw = probModel.calculateImpliedProbability(
       spot,
       floorStrike,
       timeRemainingMs,
-      market.closeTime - market.openTime,
+      totalDurationMs,
       this.context.registry.get('binance-price-feed').getFeed(),
       observed,
-      { kalshiMid, polymarketLeadLag }
+      // Pass null anchors so MakerQuoter owns consensus blend (avoids double-shrink)
+      { kalshiMid: null, polymarketLeadLag: null }
     );
+    const rawProbUp = Number.isFinite(fairRaw?.rawProbUp)
+      ? fairRaw.rawProbUp
+      : (Number.isFinite(fairRaw?.probUp) ? fairRaw.probUp : 0.5);
+    const anchored = this._anchorFairValue({
+      rawProb: rawProbUp,
+      kalshiMid,
+      polymarketLeadLag,
+      spot,
+      floorStrike,
+    });
+    const fair = {
+      ...fairRaw,
+      probUp: anchored.probUp,
+      rawProbUp,
+      kalshiShrink: anchored.kalshiShrink,
+      polyLeadLagAdj: anchored.polyLeadLagAdj,
+    };
 
     const tau = effectiveTau(timeRemainingMs / 1000, { observedPrints: observed }) / 900;
     const sigmaP = Math.max(0.02, Math.min(0.5, fair.remainingSigma * 10 || 0.05));

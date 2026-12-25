@@ -62,6 +62,11 @@ const config = {
   VOL_SCALE_REF_BPS: parseFloat(process.env.VOL_SCALE_REF_BPS) || 8,
   LEGACY_LONG_ONLY: process.env.LEGACY_LONG_ONLY === 'true',
 
+  // Consensus fair-value anchor (calibrated BS ↔ Kalshi mid ↔ Poly lead-lag)
+  BOOK_MID_WEIGHT: parseFloat(process.env.BOOK_MID_WEIGHT) || 0.65,
+  MAX_FAIR_MID_DEV: parseFloat(process.env.MAX_FAIR_MID_DEV) || 0.06,
+  POLY_LEAD_WEIGHT: parseFloat(process.env.POLY_LEAD_WEIGHT) || 0.5,
+
   // Legacy POLY_ARB_* taker — off by default (use Poly WS for lead-lag only)
   ENABLE_POLY_ARB_TAKER: process.env.ENABLE_POLY_ARB_TAKER === 'true',
 

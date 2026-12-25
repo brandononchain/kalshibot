@@ -428,13 +428,17 @@ test('exit protect floors ask at avgEntry+0.01 within 20s unless stop-loss', asy
 test('exit protect yields to hard stop-loss when pFair moves 8¢ against entry', async () => {
   const dbPath = tmpDb();
   const store = new TradingStore(dbPath);
-  const mq = makeQuoter(store);
+  // Adverse Kalshi book mid (~0.40) so consensus-anchored fair is also ≥8¢ below entry
+  const mq = makeQuoter(store, {
+    book: { yesBid: { price: 0.38, quantity: 40 }, yesAsk: { price: 0.42, quantity: 40 } },
+  });
 
   mq.context.registry.get = ((orig) => (name) => {
     if (name === 'probability-model') {
       return {
         calculateImpliedProbability: () => ({
           probUp: 0.40, // 13¢ adverse vs 0.53 entry
+          rawProbUp: 0.40,
           remainingSigma: 0.01,
         }),
       };

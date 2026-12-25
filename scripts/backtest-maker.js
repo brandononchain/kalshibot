@@ -26,6 +26,73 @@ const { openCaptureReadStream } = require('../lib/capture-io');
 const { KalshiCaptureReplay } = require('../lib/kalshi-capture-replay');
 const MakerQuoter = require('../agents/skills/trading/maker-quoter');
 const { estimateTakerFeeDollars } = require('../lib/kalshi-economics');
+const {
+  fairProbUp,
+  calibrateSigma,
+  effectiveTau,
+} = require('../lib/brti-settlement');
+
+/** ~50% annualized BTC vol → horizon-scaled σ for windowSec */
+function annualizedToHorizonSigma(annVol = 0.50, windowSec = 900) {
+  return annVol * Math.sqrt(Math.max(1, windowSec) / 31_536_000);
+}
+
+/**
+ * Replay-side probability model: real floor_strike BS fair (not logistic stub).
+ * Sigma from spot-history returns (horizon-scaled) with 50% ann. fallback.
+ */
+function createReplayProbabilityModel(getSpotHistory) {
+  return {
+    calculateImpliedProbability(
+      spot,
+      floorStrike,
+      timeRemainingMs,
+      totalDurationMs,
+      _binanceFeed,
+      observedBrtiPrints = 0,
+      _anchors = {}
+    ) {
+      if (!(spot > 0 && floorStrike > 0)) {
+        return { probUp: 0.5, rawProbUp: 0.5, remainingSigma: 0.01, sigma: 0.01 };
+      }
+      const T = Math.max(1, (Number(totalDurationMs) > 0 ? Number(totalDurationMs) : 900_000) / 1000);
+      const tRem = Math.max(0, (Number(timeRemainingMs) || 0) / 1000);
+      const history = typeof getSpotHistory === 'function' ? getSpotHistory() : [];
+      const cutoff = (history.length ? history[history.length - 1].ts : Date.now()) - T * 1000;
+      const window = history.filter((h) => h.ts >= cutoff);
+      const rets = [];
+      for (let i = 1; i < window.length; i += 1) {
+        const a = window[i - 1].price;
+        const b = window[i].price;
+        if (a > 0 && b > 0) rets.push(Math.log(b / a));
+      }
+      let sigma = rets.length >= 10
+        ? calibrateSigma(rets, 1e-4, T)
+        : annualizedToHorizonSigma(0.50, T);
+      if (!Number.isFinite(sigma) || sigma <= 0) {
+        sigma = annualizedToHorizonSigma(0.50, T);
+      }
+      const rawProbUp = fairProbUp({
+        spot,
+        floorStrike,
+        sigma,
+        timeRemainingSec: tRem,
+        observedBrtiPrints: observedBrtiPrints || 0,
+        totalDurationSec: T,
+      });
+      const tauEff = effectiveTau(tRem, { observedPrints: observedBrtiPrints || 0 });
+      const remainingSigma = sigma * Math.sqrt(Math.max(1e-12, tauEff / T));
+      return {
+        probUp: rawProbUp,
+        rawProbUp,
+        remainingSigma,
+        sigma,
+        tauEff,
+        move: (spot - floorStrike) / floorStrike,
+      };
+    },
+  };
+}
 
 function percentile(sorted, p) {
   if (!sorted.length) return null;
@@ -317,12 +384,14 @@ function createHarness({ legacy = false, clock = null } = {}) {
   const books = new Map(); // ticker -> { yesBid, yesAsk }
   const markets = new Map(); // ticker -> metadata
   const polyMids = [];
+  const spotHistory = []; // { ts, price } for horizon sigma
   const markouts = new MarkoutTracker();
   // Online max-drawdown — no equity curve array (O(1) RAM)
   let equityPeak = -Infinity;
   let maxDrawdown = 0;
   let spot = null;
   let spotTs = 0;
+  let firstSpot = null;
   let leadLagDelta = 0;
   let inferredSettlements = 0;
   const shieldStats = {
@@ -351,6 +420,9 @@ function createHarness({ legacy = false, clock = null } = {}) {
   mq.noNewInventorySecs = 180;
   mq.flattenSecs = 60;
   mq.flattenAllowTaker = true;
+  mq.bookMidWeight = 0.65;
+  mq.maxFairMidDev = 0.06;
+  mq.polyLeadWeight = 0.5;
   mq.summaryLogMs = 1e12; // silence summary spam in replay
   // Prevent the first _maybeSummaryLog (lastSummaryAt=0) from printing to stdout
   // and corrupting --json output.
@@ -379,6 +451,11 @@ function createHarness({ legacy = false, clock = null } = {}) {
       KALSHI_TAKER_FEE_RATE: 0.07,
       LEGACY_LONG_ONLY: legacy,
       PAPER_STARTING_CASH: 300,
+      BOOK_MID_WEIGHT: 0.65,
+      MAX_FAIR_MID_DEV: 0.06,
+      POLY_LEAD_WEIGHT: 0.5,
+      SLOT_DURATION: 900,
+      SIGMA_FLOOR: 1e-4,
     },
     registry: {
       get: (name) => {
@@ -440,22 +517,18 @@ function createHarness({ legacy = false, clock = null } = {}) {
           };
         }
         if (name === 'probability-model') {
-          return {
-            calculateImpliedProbability: (s, floor) => {
-              const edge = (Number(s) - Number(floor)) / Math.max(Number(floor), 1);
-              const p = 1 / (1 + Math.exp(-edge * 80));
-              return {
-                probUp: Math.max(0.02, Math.min(0.98, p)),
-                remainingSigma: 0.01,
-              };
-            },
-          };
+          return createReplayProbabilityModel(() => spotHistory);
         }
         if (name === 'binance-price-feed') {
           return {
             getFeed: () => ({
-              getRecentVolatility: () => 0.0003,
-              priceHistory: [],
+              // Horizon-scaled σ (~50% ann.) matching ProbabilityModel contract
+              getRecentVolatility: (windowSec = 900) => annualizedToHorizonSigma(0.50, windowSec),
+              priceHistory: spotHistory.map((h) => ({
+                price: h.price,
+                timestamp: h.ts,
+                ts: h.ts,
+              })),
             }),
           };
         }
@@ -641,8 +714,14 @@ function createHarness({ legacy = false, clock = null } = {}) {
       if (!(price > 0)) return;
       spot = price;
       spotTs = ts || nowFn();
+      if (firstSpot == null) firstSpot = price;
+      spotHistory.push({ ts: spotTs, price });
+      // Bound history (~2h of 1Hz ticks) for O(1)-ish RAM
+      const cutoff = spotTs - 7_200_000;
+      while (spotHistory.length > 2 && spotHistory[0].ts < cutoff) spotHistory.shift();
       mq.onCoinbaseTick({ price, ts: spotTs });
     },
+    getFirstSpot: () => firstSpot,
     setPolyMid(mid, ts) {
       if (!Number.isFinite(mid)) return;
       const t = ts || nowFn();
@@ -704,7 +783,11 @@ function summarize(harness, label) {
   let takerFees = 0;
 
   for (const f of flattens) {
-    const fee = estimateTakerFeeDollars(f.price, Math.abs(f.size), 0.07, 1);
+    // Prefer fee stamped on the fill; else estimate (informational only —
+    // flatten fees are already netted into realizedPnL / fill.pnl).
+    const fee = Number.isFinite(f.fee)
+      ? f.fee
+      : estimateTakerFeeDollars(f.price, Math.abs(f.size), 0.07, 1);
     if (Number.isFinite(fee)) takerFees += fee;
   }
 
@@ -756,11 +839,14 @@ function summarize(harness, label) {
   harness.markEquity();
 
   const realizedPnL = status.realizedPnL;
-  const totalNetPnL = realizedPnL + unrealizedPnL - makerFees - takerFees;
+  // Taker flatten fees are already deducted inside realizedPnL / fill.pnl —
+  // do not subtract estimatedTakerFees again (would double-count).
+  const totalNetPnL = realizedPnL + unrealizedPnL - makerFees;
   const openPositions = openPositionsSnapshot(harness);
   harness.markouts.flush(harness.nowFn());
   const marks = harness.markouts.summary();
 
+  const flattenPnl = flattens.reduce((s, f) => s + (Number(f.pnl) || 0), 0);
   const conservation = harness.mq.checkCashConservation();
   return {
     label,
@@ -768,6 +854,8 @@ function summarize(harness, label) {
     fills: trades.length,
     settlements: settlements.length,
     inferredSettlements: harness.inferredSettlements || inferred.length,
+    flattenCount: flattens.length,
+    flattenPnl,
     wins: wins.length,
     losses: losses.length,
     flats: flats.length,
@@ -807,6 +895,8 @@ function printSummary(s) {
     + ` maxDD=$${fmt(s.maxDrawdown)}`
     + ` openPos=${s.openPositionsAtEnd?.count ?? 0}`
     + ` inferredSettles=${s.inferredSettlements ?? 0}`
+    + ` flattens=${s.flattenCount ?? 0}`
+    + ` flattenPnl=$${fmt(s.flattenPnl)}`
     + ` markout5s=${fmt(s.markout5s)}`
     + ` markout15s=${fmt(s.markout15s)}`
     + ` shieldBid=${s.shield?.suppressBid ?? 0}`
@@ -843,6 +933,22 @@ function printCompareTable(a, b) {
   }
 }
 
+function extractFloorStrike(payload) {
+  const candidates = [
+    payload?.floor_strike,
+    payload?.floorStrike,
+    payload?.settlement_reference?.price,
+    payload?.settlementReference?.price,
+    payload?.strike_price,
+    payload?.strikePrice,
+  ];
+  for (const c of candidates) {
+    const n = Number(c);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return null;
+}
+
 function upsertMarket(harness, payload, ts) {
   const ticker = payload.ticker;
   if (!ticker) return null;
@@ -855,12 +961,15 @@ function upsertMarket(harness, payload, ts) {
     payload.close_time ?? payload.closeTime,
     existing.closeTime ?? (ts + 900_000)
   );
-  const floorStrike = Number(payload.floor_strike ?? payload.floorStrike);
   existing.openTime = openTime;
   existing.closeTime = closeTime;
-  if (Number.isFinite(floorStrike)) existing.floorStrike = floorStrike;
-  else if (!Number.isFinite(existing.floorStrike)) {
-    existing.floorStrike = harness.getSpot() || null;
+  const floorStrike = extractFloorStrike(payload);
+  if (Number.isFinite(floorStrike)) {
+    existing.floorStrike = floorStrike;
+  } else if (!Number.isFinite(existing.floorStrike)) {
+    // Prefer first observed spot (near open), NEVER mid-window spot (pins pFair≈0.5)
+    const openRef = harness.getFirstSpot?.() ?? null;
+    if (Number.isFinite(openRef) && openRef > 0) existing.floorStrike = openRef;
   }
   harness.markets.set(ticker, existing);
   harness.mq._touchCloseTime(ticker, closeTime);
@@ -909,8 +1018,6 @@ async function processRecord(harness, replay, record, clock) {
     harness.setPolyMid(mid, ts);
   }
 
-  // Force taker flatten in the last FLATTEN_SECS even when books are quiet
-  await harness.maybeFlattenExpiring(ts);
   harness.maybeInferExpired(ts);
 
   const outputs = replay.consume(record);
@@ -922,9 +1029,10 @@ async function processRecord(harness, replay, record, clock) {
     });
     harness.recordMid(out.ticker, out.quotes, ts);
     if (!harness.markets.has(out.ticker)) {
+      const strike = harness.getFirstSpot?.() || extractFloorStrike(payload) || null;
       upsertMarket(harness, {
         ticker: out.ticker,
-        floor_strike: harness.getSpot() || 87000,
+        floor_strike: strike,
         open_time: ts - 300_000,
         close_time: ts + 600_000,
       }, ts);
@@ -934,6 +1042,9 @@ async function processRecord(harness, replay, record, clock) {
     harness.recordShield(quoted);
     harness.markEquity(ts);
   }
+
+  // Flatten AFTER books update so BBO is available for taker cross
+  await harness.maybeFlattenExpiring(ts);
 
   if (type === 'kalshi_ws' && payload?.type === 'trade') {
     const msg = payload.msg || {};
@@ -1081,6 +1192,9 @@ module.exports = {
   recordTs,
   printSummary,
   printCompareTable,
+  extractFloorStrike,
+  createReplayProbabilityModel,
+  annualizedToHorizonSigma,
   MARKOUT_HORIZONS_MS,
   MARKOUT_PENDING_MAX_AGE_MS,
 };

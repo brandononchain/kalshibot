@@ -18,7 +18,11 @@ const {
 } = require('../../../lib/brti-settlement');
 
 const MAX_POLY_LEADLAG_ADJ = 0.03;
-const KALSHI_MID_MAX_DEV = 0.30;
+const DEFAULT_BOOK_MID_WEIGHT = 0.65;
+const DEFAULT_MAX_FAIR_MID_DEV = 0.06;
+const DEFAULT_POLY_LEAD_WEIGHT = 0.5;
+/** @deprecated use DEFAULT_MAX_FAIR_MID_DEV — kept for older imports */
+const KALSHI_MID_MAX_DEV = DEFAULT_MAX_FAIR_MID_DEV;
 
 class ProbabilityModel extends BaseSkill {
   constructor() {
@@ -30,11 +34,21 @@ class ProbabilityModel extends BaseSkill {
       dependencies: ['binance-price-feed', 'state-manager', 'kalshi-market-data'],
     });
     this.volFloor = 1e-4; // per-second log-return floor
+    this.bookMidWeight = DEFAULT_BOOK_MID_WEIGHT;
+    this.maxFairMidDev = DEFAULT_MAX_FAIR_MID_DEV;
+    this.polyLeadWeight = DEFAULT_POLY_LEAD_WEIGHT;
+    this.maxPolyLeadLagAdj = MAX_POLY_LEADLAG_ADJ;
   }
 
   async initialize(context) {
     await super.initialize(context);
     this.volFloor = context.config.SIGMA_FLOOR || 1e-4;
+    const midW = Number(context.config.BOOK_MID_WEIGHT);
+    this.bookMidWeight = Number.isFinite(midW) ? midW : DEFAULT_BOOK_MID_WEIGHT;
+    const maxDev = Number(context.config.MAX_FAIR_MID_DEV);
+    this.maxFairMidDev = Number.isFinite(maxDev) ? maxDev : DEFAULT_MAX_FAIR_MID_DEV;
+    const polyW = Number(context.config.POLY_LEAD_WEIGHT);
+    this.polyLeadWeight = Number.isFinite(polyW) ? polyW : DEFAULT_POLY_LEAD_WEIGHT;
   }
 
   async handleTask(task) {
@@ -134,22 +148,23 @@ class ProbabilityModel extends BaseSkill {
   }
 
   _applyAnchors(rawProb, { spot, floorStrike, kalshiMid, polymarketLeadLag }) {
-    let polyLeadLagAdj = 0;
-    if (Number.isFinite(polymarketLeadLag)) {
-      polyLeadLagAdj = Math.max(
-        -MAX_POLY_LEADLAG_ADJ,
-        Math.min(MAX_POLY_LEADLAG_ADJ, polymarketLeadLag)
-      );
-    }
-    const withLeadLag = Math.max(0.001, Math.min(0.999, rawProb + polyLeadLagAdj));
-    const probUp = shrinkFairToKalshiMid(withLeadLag, kalshiMid, {
+    // Blend calibrated fair with Kalshi book mid, then apply bounded poly lead-lag.
+    const midAnchored = shrinkFairToKalshiMid(rawProb, kalshiMid, {
       spot,
       floorStrike,
-      maxDev: KALSHI_MID_MAX_DEV,
+      maxDev: this.maxFairMidDev ?? DEFAULT_MAX_FAIR_MID_DEV,
+      bookMidWeight: this.bookMidWeight ?? DEFAULT_BOOK_MID_WEIGHT,
     });
+    let polyLeadLagAdj = 0;
+    if (Number.isFinite(polymarketLeadLag)) {
+      const w = this.polyLeadWeight ?? DEFAULT_POLY_LEAD_WEIGHT;
+      const cap = this.maxPolyLeadLagAdj ?? MAX_POLY_LEADLAG_ADJ;
+      polyLeadLagAdj = Math.max(-cap, Math.min(cap, w * polymarketLeadLag));
+    }
+    const probUp = Math.max(0.001, Math.min(0.999, midAnchored + polyLeadLagAdj));
     return {
       probUp,
-      kalshiShrink: Number.isFinite(kalshiMid) ? probUp - withLeadLag : 0,
+      kalshiShrink: Number.isFinite(kalshiMid) ? midAnchored - rawProb : 0,
       polyLeadLagAdj,
     };
   }
@@ -226,3 +241,6 @@ class ProbabilityModel extends BaseSkill {
 module.exports = ProbabilityModel;
 module.exports.MAX_POLY_LEADLAG_ADJ = MAX_POLY_LEADLAG_ADJ;
 module.exports.KALSHI_MID_MAX_DEV = KALSHI_MID_MAX_DEV;
+module.exports.DEFAULT_BOOK_MID_WEIGHT = DEFAULT_BOOK_MID_WEIGHT;
+module.exports.DEFAULT_MAX_FAIR_MID_DEV = DEFAULT_MAX_FAIR_MID_DEV;
+module.exports.DEFAULT_POLY_LEAD_WEIGHT = DEFAULT_POLY_LEAD_WEIGHT;
