@@ -221,12 +221,16 @@ function parseArgs(argv) {
   let entryCutoffSec = null;
   let stopLossCents = null;
   let staleBookGapMs = null;
+  let polyShieldThreshold = null;
+  let twoSidedFlatQuoting = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') return { help: true };
     if (arg === '--legacy') legacy = true;
     else if (arg === '--compare') compare = true;
     else if (arg === '--json') json = true;
+    else if (arg === '--two-sided') twoSidedFlatQuoting = true;
+    else if (arg === '--yes-only') twoSidedFlatQuoting = false;
     else if (arg === '--file-list') {
       const value = argv[++i];
       if (!value || value.startsWith('--')) throw new Error('--file-list requires a path');
@@ -247,6 +251,10 @@ function parseArgs(argv) {
       const value = Number(argv[++i]);
       if (!Number.isFinite(value)) throw new Error('--stale-book-gap-ms requires a number');
       staleBookGapMs = value;
+    } else if (arg === '--poly-shield-threshold') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--poly-shield-threshold requires a number');
+      polyShieldThreshold = value;
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown option: ${arg}`);
     } else {
@@ -272,6 +280,8 @@ function parseArgs(argv) {
     entryCutoffSec,
     stopLossCents,
     staleBookGapMs,
+    polyShieldThreshold,
+    twoSidedFlatQuoting,
   };
 }
 
@@ -456,6 +466,8 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
   let spotTs = 0;
   let firstSpot = null;
   let leadLagDelta = 0;
+  let lastPolySlug = null;
+  let polySlugResets = 0;
   let inferredSettlements = 0;
   let staleGapCancels = 0;
   let polyLeadLagNonZeroCalls = 0;
@@ -471,8 +483,14 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
   const entryCutoffSecs = Number.isFinite(options.entryCutoffSec) ? options.entryCutoffSec : 180;
   const inventoryStopLossCents = Number.isFinite(options.stopLossCents)
     ? options.stopLossCents
-    : 12;
+    : 0;
   const staleBookGapMs = Number.isFinite(options.staleBookGapMs) ? options.staleBookGapMs : 2000;
+  const toxicPolyDelta = Number.isFinite(options.polyShieldThreshold)
+    ? Math.max(0, options.polyShieldThreshold)
+    : 0.08;
+  const twoSidedFlatQuoting = options.twoSidedFlatQuoting === false
+    ? false
+    : true;
 
   const nowFn = () => (clock ? clock.get() : Date.now());
 
@@ -480,11 +498,12 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
   mq.dryRun = true;
   mq.paperCash = 300;
   mq.legacyLongOnly = Boolean(legacy);
+  mq.twoSidedFlatQuoting = twoSidedFlatQuoting;
   mq.baseHalfSpread = legacy ? 0.02 : 0.025;
   mq.delta = mq.baseHalfSpread;
   mq.maxHalfSpread = 0.06;
   mq.toxicMomentumBps = 6;
-  mq.toxicPolyDelta = 0.03;
+  mq.toxicPolyDelta = toxicPolyDelta;
   mq.exitProtectSecs = legacy ? 0 : 20;
   mq.exitProtectMinEdge = 0.01;
   mq.stopLossCents = 0.08;
@@ -496,7 +515,7 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
   mq.flattenAllowTaker = true;
   mq.bookMidWeight = 0.65;
   mq.maxFairMidDev = 0.06;
-  mq.polyLeadWeight = 0.5;
+  mq.polyLeadWeight = 0;
   mq.summaryLogMs = 1e12; // silence summary spam in replay
   // Prevent the first _maybeSummaryLog (lastSummaryAt=0) from printing to stdout
   // and corrupting --json output.
@@ -531,10 +550,11 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
       PAPER_SUMMARY_LOG_MS: 1e12,
       KALSHI_TAKER_FEE_RATE: 0.07,
       LEGACY_LONG_ONLY: legacy,
+      TWO_SIDED_FLAT_QUOTING: twoSidedFlatQuoting,
       PAPER_STARTING_CASH: 300,
       BOOK_MID_WEIGHT: 0.65,
       MAX_FAIR_MID_DEV: 0.06,
-      POLY_LEAD_WEIGHT: 0.5,
+      POLY_LEAD_WEIGHT: 0,
       SLOT_DURATION: 900,
       SIGMA_FLOOR: 1e-4,
     },
@@ -799,6 +819,8 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
     get maxDrawdown() { return maxDrawdown; },
     get staleGapCancels() { return staleGapCancels; },
     get polyLeadLagNonZeroCalls() { return polyLeadLagNonZeroCalls; },
+    get polySlugResets() { return polySlugResets; },
+    get lastPolySlug() { return lastPolySlug; },
     bumpStaleGapCancel() { staleGapCancels += 1; },
     recordShield,
     markEquity,
@@ -817,11 +839,23 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
       mq.onCoinbaseTick({ price, ts: spotTs });
     },
     getFirstSpot: () => firstSpot,
-    setPolyMid(mid, ts) {
+    setPolyMid(mid, ts, slug = null) {
       if (!Number.isFinite(mid)) return;
       const t = ts || nowFn();
-      polyMids.push({ ts: t, mid });
+      const s = slug || null;
+      // 5m CPC slug rollover: clear history so Δmid never jumps ~50¢ across windows
+      if (s && lastPolySlug && s !== lastPolySlug) {
+        polyMids.length = 0;
+        leadLagDelta = 0;
+        polySlugResets += 1;
+      }
+      if (s) lastPolySlug = s;
+      polyMids.push({ ts: t, mid, slug: s });
       while (polyMids.length > 2 && polyMids[0].ts < t - 10_000) polyMids.shift();
+      if (polyMids.length < 2) {
+        leadLagDelta = 0;
+        return;
+      }
       const earlier = polyMids.find((p) => p.ts <= t - 3000) || polyMids[0];
       leadLagDelta = mid - earlier.mid;
     },
@@ -946,12 +980,14 @@ function summarize(harness, label) {
 
   const flattenPnl = flattens.reduce((s, f) => s + (Number(f.pnl) || 0), 0);
   const stopLossPnl = stopLosses.reduce((s, f) => s + (Number(f.pnl) || 0), 0);
+  const settlementPnl = settlements.reduce((s, f) => s + (Number(f.pnl) || 0), 0);
   const conservation = harness.mq.checkCashConservation();
   return {
     label,
     markets: markets.size,
     fills: trades.length,
     settlements: settlements.length,
+    settlementPnl,
     inferredSettlements: harness.inferredSettlements || inferred.length,
     flattenCount: flattens.length,
     flattenPnl,
@@ -959,6 +995,11 @@ function summarize(harness, label) {
     stopLossPnl,
     staleGapCancels: harness.staleGapCancels || 0,
     polyLeadLagNonZeroCalls: harness.polyLeadLagNonZeroCalls || 0,
+    polySlugResets: harness.polySlugResets || 0,
+    toxicPolyDelta: mq.toxicPolyDelta,
+    twoSidedFlatQuoting: mq.twoSidedFlatQuoting !== false,
+    polyLeadWeight: mq.polyLeadWeight,
+    inventoryStopLossCents: mq.inventoryStopLossCents,
     wins: wins.length,
     losses: losses.length,
     flats: flats.length,
@@ -1117,7 +1158,8 @@ async function processRecord(harness, replay, record, clock) {
 
   if (type === 'polymarket_us_quotes') {
     const mid = extractPolyMid(payload);
-    if (Number.isFinite(mid)) harness.setPolyMid(mid, ts);
+    const slug = payload.slug || payload.quotes?.slug || null;
+    if (Number.isFinite(mid)) harness.setPolyMid(mid, ts, slug);
   }
 
   harness.maybeInferExpired(ts);
@@ -1282,8 +1324,11 @@ async function main() {
       + '[--file-list paths.txt] [--legacy] [--compare] [--json]\n'
       + '  --flatten-sec N          PRE_CLOSE_FLATTEN_SEC (default 90)\n'
       + '  --entry-cutoff-sec N     NEW_ENTRY_CUTOFF_SEC (default 180)\n'
-      + '  --stop-loss-cents N      INVENTORY_STOP_LOSS_CENTS (default 12; 0 disables)\n'
-      + '  --stale-book-gap-ms N    Cancel resting quotes after book gap (default 2000)'
+      + '  --stop-loss-cents N      INVENTORY_STOP_LOSS_CENTS (default 0; 0 disables)\n'
+      + '  --stale-book-gap-ms N    Cancel resting quotes after book gap (default 2000)\n'
+      + '  --poly-shield-threshold N  TOXIC_POLY_DELTA (default 0.08; 0 disables poly leg)\n'
+      + '  --two-sided             TWO_SIDED_FLAT_QUOTING=true (default)\n'
+      + '  --yes-only              TWO_SIDED_FLAT_QUOTING=false (flat YES-only; shield stays on)'
     );
     process.exit(0);
   }
@@ -1293,6 +1338,8 @@ async function main() {
     entryCutoffSec: args.entryCutoffSec,
     stopLossCents: args.stopLossCents,
     staleBookGapMs: args.staleBookGapMs,
+    polyShieldThreshold: args.polyShieldThreshold,
+    twoSidedFlatQuoting: args.twoSidedFlatQuoting,
   };
 
   // Stream files — never load the full capture set into RAM.

@@ -68,6 +68,8 @@ class PolymarketFeed {
     });
     /** @type {{ ts: number, mid: number, slug: string|null }[]} */
     this._midHistory = [];
+    this._lastMidSlug = null;
+    this._polySlugResets = 0;
     this._startupRestSkipped = false;
     this._http = axios.create({
       timeout: 4000,
@@ -273,7 +275,14 @@ class PolymarketFeed {
 
   _recordMid(mid, slug, now = Date.now()) {
     if (!Number.isFinite(mid)) return;
-    this._midHistory.push({ ts: now, mid, slug: slug || null });
+    const s = slug || null;
+    // 5m CPC slug rollover: clear history so Δmid never jumps ~50¢ across windows
+    if (s && this._lastMidSlug && s !== this._lastMidSlug) {
+      this._midHistory.length = 0;
+      this._polySlugResets = (this._polySlugResets || 0) + 1;
+    }
+    if (s) this._lastMidSlug = s;
+    this._midHistory.push({ ts: now, mid, slug: s });
     const cutoff = now - 15000;
     while (this._midHistory.length > MID_HISTORY_MAX || (this._midHistory[0] && this._midHistory[0].ts < cutoff)) {
       this._midHistory.shift();
@@ -283,19 +292,25 @@ class PolymarketFeed {
   /**
    * Recent Δmid over lookbackMs (default 3s) for lead-lag / toxic-flow micro-adj.
    * Bounded by callers; never averaged raw into 15m fair value.
+   * Returns 0 immediately after a 5m slug rollover (history cleared).
    */
   getLeadLagDelta(lookbackMs = 3000, now = Date.now()) {
     if (!this._midHistory.length) return null;
     const latest = this._midHistory[this._midHistory.length - 1];
     if (!latest || !Number.isFinite(latest.mid)) return null;
+    // Only compare within the same slug
+    const sameSlug = this._midHistory.filter(
+      (h) => !latest.slug || !h.slug || h.slug === latest.slug
+    );
+    if (sameSlug.length < 2) return 0;
     const target = now - Math.max(250, lookbackMs);
     let older = null;
-    for (let i = this._midHistory.length - 1; i >= 0; i--) {
-      if (this._midHistory[i].ts <= target) {
-        older = this._midHistory[i];
+    for (let i = sameSlug.length - 1; i >= 0; i--) {
+      if (sameSlug[i].ts <= target) {
+        older = sameSlug[i];
         break;
       }
-      older = this._midHistory[i];
+      older = sameSlug[i];
     }
     if (!older || older === latest) return 0;
     return latest.mid - older.mid;
@@ -443,6 +458,7 @@ class PolymarketFeed {
       updatedAt: live?.updatedAt || live?.fetchedAt || null,
       rateLimitHits: this._rateLimitHits,
       leadLagDelta: this.getLeadLagDelta(3000, now),
+      polySlugResets: this._polySlugResets || 0,
       alignedWindow: aligned,
       strikeMatched,
       polyStrike,

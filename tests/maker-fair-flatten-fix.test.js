@@ -130,7 +130,9 @@ function makeQuoter(store, {
   mq.paperCash = 300;
   mq.bookMidWeight = Number(config.BOOK_MID_WEIGHT) || 0.65;
   mq.maxFairMidDev = Number(config.MAX_FAIR_MID_DEV) || 0.06;
-  mq.polyLeadWeight = Number(config.POLY_LEAD_WEIGHT) || 0.5;
+  mq.polyLeadWeight = Number.isFinite(Number(config.POLY_LEAD_WEIGHT))
+    ? Number(config.POLY_LEAD_WEIGHT)
+    : 0;
   mq.flattenAllowTaker = true;
   mq.flattenSecs = 60;
   mq.noNewInventorySecs = 180;

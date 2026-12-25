@@ -57,7 +57,10 @@ const config = {
     process.env.PRE_CLOSE_FLATTEN_SEC || process.env.FLATTEN_SECS, 10
   ) || 90,
   FLATTEN_ALLOW_TAKER: process.env.FLATTEN_ALLOW_TAKER !== 'false',
-  INVENTORY_STOP_LOSS_CENTS: parseFloat(process.env.INVENTORY_STOP_LOSS_CENTS) || 12,
+  INVENTORY_STOP_LOSS_CENTS: (() => {
+    const v = parseFloat(process.env.INVENTORY_STOP_LOSS_CENTS);
+    return Number.isFinite(v) ? v : 0;
+  })(),
   STOP_LOSS_COOLDOWN_MS: parseInt(process.env.STOP_LOSS_COOLDOWN_MS, 10) || 30000,
   STALE_BOOK_GAP_MS: parseInt(process.env.STALE_BOOK_GAP_MS, 10) || 2000,
 
@@ -67,18 +70,25 @@ const config = {
     || 0.025,
   MAX_HALF_SPREAD: parseFloat(process.env.MAX_HALF_SPREAD) || 0.06,
   TOXIC_MOMENTUM_BPS: parseFloat(process.env.TOXIC_MOMENTUM_BPS) || 6,
-  TOXIC_POLY_DELTA: parseFloat(process.env.TOXIC_POLY_DELTA) || 0.03,
+  TOXIC_POLY_DELTA: (() => {
+    const v = parseFloat(process.env.TOXIC_POLY_DELTA);
+    return Number.isFinite(v) ? v : 0.08;
+  })(),
   TOXIC_MOMENTUM_MS: parseInt(process.env.TOXIC_MOMENTUM_MS, 10) || 4000,
   EXIT_PROTECT_SECS: parseInt(process.env.EXIT_PROTECT_SECS, 10) || 20,
   EXIT_PROTECT_MIN_EDGE: parseFloat(process.env.EXIT_PROTECT_MIN_EDGE) || 0.01,
   STOP_LOSS_CENTS: parseFloat(process.env.STOP_LOSS_CENTS) || 0.08,
   VOL_SCALE_REF_BPS: parseFloat(process.env.VOL_SCALE_REF_BPS) || 8,
   LEGACY_LONG_ONLY: process.env.LEGACY_LONG_ONLY === 'true',
+  TWO_SIDED_FLAT_QUOTING: process.env.TWO_SIDED_FLAT_QUOTING !== 'false',
 
   // Consensus fair-value anchor (calibrated BS ↔ Kalshi mid ↔ Poly lead-lag)
   BOOK_MID_WEIGHT: parseFloat(process.env.BOOK_MID_WEIGHT) || 0.65,
   MAX_FAIR_MID_DEV: parseFloat(process.env.MAX_FAIR_MID_DEV) || 0.06,
-  POLY_LEAD_WEIGHT: parseFloat(process.env.POLY_LEAD_WEIGHT) || 0.5,
+  POLY_LEAD_WEIGHT: (() => {
+    const v = parseFloat(process.env.POLY_LEAD_WEIGHT);
+    return Number.isFinite(v) ? v : 0;
+  })(),
 
   // Legacy POLY_ARB_* taker — off by default (use Poly WS for lead-lag only)
   ENABLE_POLY_ARB_TAKER: process.env.ENABLE_POLY_ARB_TAKER === 'true',

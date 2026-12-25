@@ -27,7 +27,7 @@ const DEFAULT_FLATTEN_SECS = 90;
 const DEFAULT_BASE_HALF_SPREAD = 0.025;
 const DEFAULT_MAX_HALF_SPREAD = 0.06;
 const DEFAULT_TOXIC_MOMENTUM_BPS = 6;
-const DEFAULT_TOXIC_POLY_DELTA = 0.03;
+const DEFAULT_TOXIC_POLY_DELTA = 0.08;
 const DEFAULT_TOXIC_MOMENTUM_MS = 4000;
 const DEFAULT_EXIT_PROTECT_SECS = 20;
 const DEFAULT_EXIT_PROTECT_MIN_EDGE = 0.01;
@@ -37,12 +37,12 @@ const DEFAULT_STOP_LOSS_CENTS = 0.08;
  * Active inventory stop-loss in cents (12 → $0.12/contract). 0 disables.
  * Distinct from STOP_LOSS_CENTS (exit-protect fair-move threshold).
  */
-const DEFAULT_INVENTORY_STOP_LOSS_CENTS = 12;
+const DEFAULT_INVENTORY_STOP_LOSS_CENTS = 0;
 const DEFAULT_STOP_LOSS_COOLDOWN_MS = 30000;
 const DEFAULT_VOL_SCALE_REF_BPS = 8;
 const DEFAULT_BOOK_MID_WEIGHT = 0.65;
 const DEFAULT_MAX_FAIR_MID_DEV = 0.06;
-const DEFAULT_POLY_LEAD_WEIGHT = 0.5;
+const DEFAULT_POLY_LEAD_WEIGHT = 0;
 const DEFAULT_MAX_POLY_LEAD_LAG = 0.03;
 const DEFAULT_SLOT_DURATION_MS = 900_000;
 const MIN_TAPERED_PRICE = 0.001;
@@ -130,6 +130,12 @@ class MakerQuoter extends BaseSkill {
     this.maxPolyLeadLag = DEFAULT_MAX_POLY_LEAD_LAG;
     /** PR #20 long-only bid-only-when-flat mode for A/B replay */
     this.legacyLongOnly = false;
+    /**
+     * When true (default), flat inventory posts YES bid + NO bid (short YES).
+     * Decoupled from legacyLongOnly so the toxic shield can stay active with
+     * YES-only flat quoting via TWO_SIDED_FLAT_QUOTING=false.
+     */
+    this.twoSidedFlatQuoting = true;
     /** @type {number} Markets settled via expiry reconciler this process */
     this.settledMarkets = 0;
     /** @type {number} Global toxic-cancel cooldown until (ms epoch) */
@@ -224,10 +230,10 @@ class MakerQuoter extends BaseSkill {
       0,
       Number(context.config.TOXIC_MOMENTUM_BPS) || DEFAULT_TOXIC_MOMENTUM_BPS
     );
-    this.toxicPolyDelta = Math.max(
-      0,
-      Number(context.config.TOXIC_POLY_DELTA) || DEFAULT_TOXIC_POLY_DELTA
-    );
+    const polyDeltaCfg = Number(context.config.TOXIC_POLY_DELTA);
+    this.toxicPolyDelta = Number.isFinite(polyDeltaCfg)
+      ? Math.max(0, polyDeltaCfg)
+      : DEFAULT_TOXIC_POLY_DELTA;
     this.exitProtectSecs = Math.max(
       0,
       Number(context.config.EXIT_PROTECT_SECS) || DEFAULT_EXIT_PROTECT_SECS
@@ -260,8 +266,25 @@ class MakerQuoter extends BaseSkill {
     this.polyLeadWeight = Number.isFinite(polyLeadW) ? polyLeadW : DEFAULT_POLY_LEAD_WEIGHT;
     this.legacyLongOnly = context.config.LEGACY_LONG_ONLY === true
       || context.config.LEGACY_LONG_ONLY === 'true';
+    const twoSidedCfg = context.config.TWO_SIDED_FLAT_QUOTING;
+    if (twoSidedCfg === false || twoSidedCfg === 'false') {
+      this.twoSidedFlatQuoting = false;
+    } else if (twoSidedCfg === true || twoSidedCfg === 'true') {
+      this.twoSidedFlatQuoting = true;
+    } else {
+      this.twoSidedFlatQuoting = true;
+    }
     const startCash = Number(context.config.PAPER_STARTING_CASH);
     this.paperCash = Number.isFinite(startCash) ? startCash : 300;
+  }
+
+  /**
+   * Flat-inventory long-only gate (no NO bid / short YES when flat).
+   * Uses legacyLongOnly OR TWO_SIDED_FLAT_QUOTING=false — does NOT disable
+   * the directional toxic-flow shield (that remains tied to legacyLongOnly).
+   */
+  _longOnlyFlat() {
+    return this.legacyLongOnly === true || this.twoSidedFlatQuoting === false;
   }
 
   /**
@@ -412,7 +435,7 @@ class MakerQuoter extends BaseSkill {
    */
   _sellRoom(ticker, yesPrice = null) {
     const inv = this._inv(ticker);
-    if (this.legacyLongOnly) {
+    if (this._longOnlyFlat()) {
       return Math.max(0, inv.qty);
     }
     if (inv.qty > 0) {
@@ -796,7 +819,7 @@ class MakerQuoter extends BaseSkill {
       const available = Math.max(0, bidSize - ahead * 0.1);
       const fillPx = this._clampFillPrice(q.ask);
       const invQty = this._inv(ticker).qty;
-      const asNoBuy = !this.legacyLongOnly && invQty <= 0;
+      const asNoBuy = !this._longOnlyFlat() && invQty <= 0;
       const room = asNoBuy
         ? this._sellRoom(ticker, fillPx)
         : Math.max(0, invQty);
@@ -874,7 +897,7 @@ class MakerQuoter extends BaseSkill {
     if (this._sideFillEligible(q, 'ask', eventGen) && q.askRemaining > 0 && px >= q.ask) {
       const fillPx = this._clampFillPrice(q.ask);
       const invQty = this._inv(ticker).qty;
-      const asNoBuy = !this.legacyLongOnly && invQty <= 0;
+      const asNoBuy = !this._longOnlyFlat() && invQty <= 0;
       const room = asNoBuy
         ? this._sellRoom(ticker, fillPx)
         : Math.max(0, invQty);
@@ -996,7 +1019,7 @@ class MakerQuoter extends BaseSkill {
 
     // ---- Buy NO (short YES) ----
     if (action === 'buy' && sideNorm === 'no') {
-      if (this.legacyLongOnly) return null;
+      if (this._longOnlyFlat()) return null;
       const yesPx = this._clampFillPrice(1 - px) ?? roundTick(1 - px, TICK);
       const noPx = this._clampFillPrice(px) ?? roundTick(px, TICK);
       if (!(yesPx > 0) || !(noPx > 0)) return null;
@@ -1908,7 +1931,7 @@ class MakerQuoter extends BaseSkill {
     const askSize = liveAsk != null
       ? Math.min(
         this._maxContractsForPrice(liveAsk),
-        Math.max(this.legacyLongOnly ? 0 : 1, this._sellRoom(ticker, liveAsk))
+        Math.max(this._longOnlyFlat() ? 0 : 1, this._sellRoom(ticker, liveAsk))
       )
       : 0;
     // Two-sided when flat: paper ask size uses short-YES / NO-buy room
@@ -1944,7 +1967,7 @@ class MakerQuoter extends BaseSkill {
     }) : null;
     // LIVE ask when flat/short: post NO bid at (1 - ask) — economically short YES.
     // When long: sell YES at ask. Paper path tracks YES-ask price and fills as NO when flat.
-    const askIsNoBid = !this.legacyLongOnly && inventory <= 0 && liveAsk != null;
+    const askIsNoBid = !this._longOnlyFlat() && inventory <= 0 && liveAsk != null;
     const askIntent = liveAsk != null ? buildCreateOrderV2({
       ticker,
       outcomeSide: askIsNoBid ? 'no' : 'yes',
@@ -2100,7 +2123,7 @@ class MakerQuoter extends BaseSkill {
       quote.askRestGeneration = restGen;
       quote.askCooldownUntil = 0;
       quote.askOrderId = size > 0 ? `dry-maker-ask-${Date.now()}` : null;
-      quote.askIsNoBid = !this.legacyLongOnly && this._inv(quote.ticker).qty <= 0;
+      quote.askIsNoBid = !this._longOnlyFlat() && this._inv(quote.ticker).qty <= 0;
     }
   }
 
@@ -2140,6 +2163,8 @@ module.exports.priceBounds = priceBounds;
 module.exports.roundMarketTick = roundMarketTick;
 module.exports.clampPostOnlyQuotes = clampPostOnlyQuotes;
 module.exports.DEFAULT_INVENTORY_STOP_LOSS_CENTS = DEFAULT_INVENTORY_STOP_LOSS_CENTS;
+module.exports.DEFAULT_TOXIC_POLY_DELTA = DEFAULT_TOXIC_POLY_DELTA;
+module.exports.DEFAULT_POLY_LEAD_WEIGHT = DEFAULT_POLY_LEAD_WEIGHT;
 module.exports.DEFAULT_FLATTEN_SECS = DEFAULT_FLATTEN_SECS;
 module.exports.MIN_TAPERED_PRICE = MIN_TAPERED_PRICE;
 module.exports.MAX_TAPERED_PRICE = MAX_TAPERED_PRICE;

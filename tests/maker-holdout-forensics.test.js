@@ -459,12 +459,12 @@ test('parseArgs accepts --flatten-sec --entry-cutoff-sec --stop-loss-cents', () 
       tmp,
       '--flatten-sec', '90',
       '--entry-cutoff-sec', '180',
-      '--stop-loss-cents', '12',
+      '--stop-loss-cents', '0',
       '--json',
     ]);
     assert.equal(args.flattenSec, 90);
     assert.equal(args.entryCutoffSec, 180);
-    assert.equal(args.stopLossCents, 12);
+    assert.equal(args.stopLossCents, 0);
     assert.equal(args.json, true);
   } finally {
     try { fs.unlinkSync(tmp); } catch (_) { /* ignore */ }

@@ -49,7 +49,7 @@ function makeQuoter(store, {
       BASE_HALF_SPREAD: 0.025,
       MAX_HALF_SPREAD: 0.06,
       TOXIC_MOMENTUM_BPS: 6,
-      TOXIC_POLY_DELTA: 0.03,
+      TOXIC_POLY_DELTA: 0.08,
       EXIT_PROTECT_SECS: 20,
       EXIT_PROTECT_MIN_EDGE: 0.01,
       STOP_LOSS_CENTS: 0.08,
@@ -124,7 +124,11 @@ function makeQuoter(store, {
   mq.delta = mq.baseHalfSpread;
   mq.maxHalfSpread = Number(config.MAX_HALF_SPREAD) || 0.06;
   mq.toxicMomentumBps = Number(config.TOXIC_MOMENTUM_BPS) || 6;
-  mq.toxicPolyDelta = Number(config.TOXIC_POLY_DELTA) || 0.03;
+  mq.toxicPolyDelta = Number.isFinite(Number(config.TOXIC_POLY_DELTA))
+    ? Number(config.TOXIC_POLY_DELTA)
+    : 0.08;
+  mq.twoSidedFlatQuoting = config.TWO_SIDED_FLAT_QUOTING !== false
+    && config.TWO_SIDED_FLAT_QUOTING !== 'false';
   mq.exitProtectSecs = Number(config.EXIT_PROTECT_SECS) || 20;
   mq.exitProtectMinEdge = Number(config.EXIT_PROTECT_MIN_EDGE) || 0.01;
   mq.stopLossCents = Number(config.STOP_LOSS_CENTS) || 0.08;
@@ -331,20 +335,41 @@ test('ToxicFlowGuard.spotReturnBps and directionalShield', () => {
 
   const upPoly = guard.directionalShield({
     toxicMomentumBps: 100, // ignore spot
-    toxicPolyDelta: 0.03,
-    leadLagDelta: 0.05,
+    toxicPolyDelta: 0.08,
+    leadLagDelta: 0.10,
     lookbackMs: 4000,
     nowTs: t0 + 3000,
   });
   assert.equal(upPoly.direction, 'up');
   assert.equal(upPoly.suppressAsk, true);
   assert.equal(upPoly.suppressBid, false);
+
+  // TOXIC_POLY_DELTA=0 disables only the Polymarket leg; spot momentum still fires
+  const polyOff = guard.directionalShield({
+    toxicMomentumBps: 100,
+    toxicPolyDelta: 0,
+    leadLagDelta: 0.50,
+    lookbackMs: 4000,
+    nowTs: t0 + 3000,
+  });
+  assert.equal(polyOff.direction, null);
+  assert.equal(polyOff.suppressAsk, false);
+
+  const spotOnly = guard.directionalShield({
+    toxicMomentumBps: 6,
+    toxicPolyDelta: 0,
+    leadLagDelta: 0.50,
+    lookbackMs: 4000,
+    nowTs: t0 + 3000,
+  });
+  assert.equal(spotOnly.direction, 'down');
+  assert.equal(spotOnly.suppressBid, true);
 });
 
 test('quoteMarket suppresses YES bid on downward toxic flow', async () => {
   const dbPath = tmpDb();
   const store = new TradingStore(dbPath);
-  const mq = makeQuoter(store, { leadLagDelta: -0.05 });
+  const mq = makeQuoter(store, { leadLagDelta: -0.10 });
 
   // Seed mild spot history so shield uses poly delta primarily
   const t = Date.now();
@@ -366,7 +391,7 @@ test('quoteMarket suppresses YES bid on downward toxic flow', async () => {
 test('quoteMarket suppresses YES ask / NO bid on upward toxic flow', async () => {
   const dbPath = tmpDb();
   const store = new TradingStore(dbPath);
-  const mq = makeQuoter(store, { leadLagDelta: 0.05 });
+  const mq = makeQuoter(store, { leadLagDelta: 0.10 });
 
   const t = Date.now();
   mq.toxic.updateSpot(t - 3000, 87000);

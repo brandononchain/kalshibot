@@ -20,7 +20,7 @@ const {
 const MAX_POLY_LEADLAG_ADJ = 0.03;
 const DEFAULT_BOOK_MID_WEIGHT = 0.65;
 const DEFAULT_MAX_FAIR_MID_DEV = 0.06;
-const DEFAULT_POLY_LEAD_WEIGHT = 0.5;
+const DEFAULT_POLY_LEAD_WEIGHT = 0;
 /** @deprecated use DEFAULT_MAX_FAIR_MID_DEV — kept for older imports */
 const KALSHI_MID_MAX_DEV = DEFAULT_MAX_FAIR_MID_DEV;
 
