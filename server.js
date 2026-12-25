@@ -44,9 +44,22 @@ const config = {
   PAPER_STARTING_CASH: parseFloat(process.env.PAPER_STARTING_CASH) || 300,
 
   // Pre-close inventory risk (15m KXBTC15M defaults)
-  NO_NEW_INVENTORY_SECS: parseInt(process.env.NO_NEW_INVENTORY_SECS, 10) || 180,
-  FLATTEN_SECS: parseInt(process.env.FLATTEN_SECS, 10) || 60,
+  NO_NEW_INVENTORY_SECS: parseInt(
+    process.env.NEW_ENTRY_CUTOFF_SEC || process.env.NO_NEW_INVENTORY_SECS, 10
+  ) || 180,
+  NEW_ENTRY_CUTOFF_SEC: parseInt(
+    process.env.NEW_ENTRY_CUTOFF_SEC || process.env.NO_NEW_INVENTORY_SECS, 10
+  ) || 180,
+  FLATTEN_SECS: parseInt(
+    process.env.PRE_CLOSE_FLATTEN_SEC || process.env.FLATTEN_SECS, 10
+  ) || 90,
+  PRE_CLOSE_FLATTEN_SEC: parseInt(
+    process.env.PRE_CLOSE_FLATTEN_SEC || process.env.FLATTEN_SECS, 10
+  ) || 90,
   FLATTEN_ALLOW_TAKER: process.env.FLATTEN_ALLOW_TAKER !== 'false',
+  INVENTORY_STOP_LOSS_CENTS: parseFloat(process.env.INVENTORY_STOP_LOSS_CENTS) || 12,
+  STOP_LOSS_COOLDOWN_MS: parseInt(process.env.STOP_LOSS_COOLDOWN_MS, 10) || 30000,
+  STALE_BOOK_GAP_MS: parseInt(process.env.STALE_BOOK_GAP_MS, 10) || 2000,
 
   // Two-sided maker + toxic shield + exit protect
   BASE_HALF_SPREAD: parseFloat(process.env.BASE_HALF_SPREAD)

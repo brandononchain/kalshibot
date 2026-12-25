@@ -20,8 +20,10 @@ const DEFAULT_SUMMARY_LOG_MS = 30000;
 const DEFAULT_FILL_COOLDOWN_MS = 2500;
 const DEFAULT_FILL_LOG_MS = 5000;
 const DEFAULT_TOXIC_CANCEL_COOLDOWN_MS = 2000;
+/** Alias: NEW_ENTRY_CUTOFF_SEC — no new opening entries inside this window */
 const DEFAULT_NO_NEW_INVENTORY_SECS = 180;
-const DEFAULT_FLATTEN_SECS = 60;
+/** Alias: PRE_CLOSE_FLATTEN_SEC — taker flatten inside this window */
+const DEFAULT_FLATTEN_SECS = 90;
 const DEFAULT_BASE_HALF_SPREAD = 0.025;
 const DEFAULT_MAX_HALF_SPREAD = 0.06;
 const DEFAULT_TOXIC_MOMENTUM_BPS = 6;
@@ -29,16 +31,47 @@ const DEFAULT_TOXIC_POLY_DELTA = 0.03;
 const DEFAULT_TOXIC_MOMENTUM_MS = 4000;
 const DEFAULT_EXIT_PROTECT_SECS = 20;
 const DEFAULT_EXIT_PROTECT_MIN_EDGE = 0.01;
+/** Exit-protect stop (dollars): allow dump when fair moves this far against entry */
 const DEFAULT_STOP_LOSS_CENTS = 0.08;
+/**
+ * Active inventory stop-loss in cents (12 → $0.12/contract). 0 disables.
+ * Distinct from STOP_LOSS_CENTS (exit-protect fair-move threshold).
+ */
+const DEFAULT_INVENTORY_STOP_LOSS_CENTS = 12;
+const DEFAULT_STOP_LOSS_COOLDOWN_MS = 30000;
 const DEFAULT_VOL_SCALE_REF_BPS = 8;
 const DEFAULT_BOOK_MID_WEIGHT = 0.65;
 const DEFAULT_MAX_FAIR_MID_DEV = 0.06;
 const DEFAULT_POLY_LEAD_WEIGHT = 0.5;
 const DEFAULT_MAX_POLY_LEAD_LAG = 0.03;
 const DEFAULT_SLOT_DURATION_MS = 900_000;
+const MIN_TAPERED_PRICE = 0.001;
+const MAX_TAPERED_PRICE = 0.999;
 
 function roundTick(px, tick = TICK) {
   return Math.round(Number(px) / tick) * tick;
+}
+
+/** tapered_deci_cent: 0.001 wings, 0.01 in [0.10, 0.90] */
+function tickForPrice(price, structure = 'tapered_deci_cent') {
+  if (structure === 'tapered_deci_cent') {
+    const p = Number(price);
+    if (Number.isFinite(p) && (p < 0.10 || p > 0.90)) return 0.001;
+    return 0.01;
+  }
+  return 0.01;
+}
+
+function priceBounds(structure = 'tapered_deci_cent') {
+  if (structure === 'tapered_deci_cent') {
+    return { minPrice: MIN_TAPERED_PRICE, maxPrice: MAX_TAPERED_PRICE };
+  }
+  return { minPrice: 0.01, maxPrice: 0.99 };
+}
+
+function roundMarketTick(price, structure = 'tapered_deci_cent') {
+  const tick = tickForPrice(price, structure);
+  return roundTick(price, tick);
 }
 
 function ticksEqual(a, b, tick = TICK) {
@@ -69,7 +102,7 @@ class MakerQuoter extends BaseSkill {
     });
     this.activeQuotes = new Map(); // ticker -> quote state
     // qty is signed YES inventory in [-maxPosition, +maxPosition];
-    // avgEntry is always YES-equivalent probability in [0.01, 0.99].
+    // avgEntry is always YES-equivalent probability in [0.001, 0.999].
     this.inventory = new Map(); // ticker -> { qty, avgEntry, realizedPnL, cash, closeTime, openedAt }
     this.enabled = true;
     this.tradingStore = null;
@@ -88,6 +121,8 @@ class MakerQuoter extends BaseSkill {
     this.exitProtectSecs = DEFAULT_EXIT_PROTECT_SECS;
     this.exitProtectMinEdge = DEFAULT_EXIT_PROTECT_MIN_EDGE;
     this.stopLossCents = DEFAULT_STOP_LOSS_CENTS;
+    this.inventoryStopLossCents = DEFAULT_INVENTORY_STOP_LOSS_CENTS;
+    this.stopLossCooldownMs = DEFAULT_STOP_LOSS_COOLDOWN_MS;
     this.volScaleRefBps = DEFAULT_VOL_SCALE_REF_BPS;
     this.bookMidWeight = DEFAULT_BOOK_MID_WEIGHT;
     this.maxFairMidDev = DEFAULT_MAX_FAIR_MID_DEV;
@@ -101,6 +136,8 @@ class MakerQuoter extends BaseSkill {
     this._toxicCooldownUntil = 0;
     /** @type {Map<string, number>} Per-ticker toxic-cancel cooldown */
     this._toxicCooldownByTicker = new Map();
+    /** @type {Map<string, number>} Per-ticker inventory stop-loss re-entry cooldown until */
+    this._stopLossCooldownByTicker = new Map();
 
     this.metrics = {
       quoteCycles: 0,
@@ -165,13 +202,21 @@ class MakerQuoter extends BaseSkill {
       0,
       Number(context.config.TOXIC_CANCEL_COOLDOWN_MS) || DEFAULT_TOXIC_CANCEL_COOLDOWN_MS
     );
+    // NEW_ENTRY_CUTOFF_SEC preferred; fall back to NO_NEW_INVENTORY_SECS
+    const entryCutoff = Number(
+      context.config.NEW_ENTRY_CUTOFF_SEC ?? context.config.NO_NEW_INVENTORY_SECS
+    );
     this.noNewInventorySecs = Math.max(
       0,
-      Number(context.config.NO_NEW_INVENTORY_SECS) || DEFAULT_NO_NEW_INVENTORY_SECS
+      Number.isFinite(entryCutoff) ? entryCutoff : DEFAULT_NO_NEW_INVENTORY_SECS
+    );
+    // PRE_CLOSE_FLATTEN_SEC preferred; fall back to FLATTEN_SECS
+    const flattenSec = Number(
+      context.config.PRE_CLOSE_FLATTEN_SEC ?? context.config.FLATTEN_SECS
     );
     this.flattenSecs = Math.max(
       0,
-      Number(context.config.FLATTEN_SECS) || DEFAULT_FLATTEN_SECS
+      Number.isFinite(flattenSec) ? flattenSec : DEFAULT_FLATTEN_SECS
     );
     this.flattenAllowTaker = context.config.FLATTEN_ALLOW_TAKER !== false
       && context.config.FLATTEN_ALLOW_TAKER !== 'false';
@@ -194,6 +239,14 @@ class MakerQuoter extends BaseSkill {
     this.stopLossCents = Math.max(
       0,
       Number(context.config.STOP_LOSS_CENTS) || DEFAULT_STOP_LOSS_CENTS
+    );
+    const invStop = Number(context.config.INVENTORY_STOP_LOSS_CENTS);
+    this.inventoryStopLossCents = Number.isFinite(invStop)
+      ? Math.max(0, invStop)
+      : DEFAULT_INVENTORY_STOP_LOSS_CENTS;
+    this.stopLossCooldownMs = Math.max(
+      0,
+      Number(context.config.STOP_LOSS_COOLDOWN_MS) || DEFAULT_STOP_LOSS_COOLDOWN_MS
     );
     this.volScaleRefBps = Math.max(
       1,
@@ -631,10 +684,55 @@ class MakerQuoter extends BaseSkill {
     return eventGen > restedAt;
   }
 
-  _clampFillPrice(price) {
+  _clampFillPrice(price, structure = 'tapered_deci_cent') {
     const px = Number(price);
     if (!Number.isFinite(px)) return null;
-    return Math.max(0.01, Math.min(0.99, roundTick(px, TICK)));
+    const { minPrice, maxPrice } = priceBounds(structure);
+    const tick = tickForPrice(px, structure);
+    return Math.max(minPrice, Math.min(maxPrice, roundTick(px, tick)));
+  }
+
+  /**
+   * Clear resting paper quotes without waiting for exchange cancels.
+   * Used when a fresh snapshot / sequence gap / stale book gap arrives so
+   * onBookUpdate cannot match against the pre-gap book.
+   */
+  invalidateRestingQuotes(ticker, reason = 'stale_book_gap') {
+    if (!ticker) return false;
+    const had = this.activeQuotes.has(ticker);
+    if (had) this.activeQuotes.delete(ticker);
+    return had;
+  }
+
+  /**
+   * Active inventory stop-loss: cross the spread when unrealized adverse move
+   * reaches INVENTORY_STOP_LOSS_CENTS/100. Returns flatten result or null.
+   */
+  async _maybeInventoryStopLoss(ticker, { bestBid, bestAsk, inventory, avgEntry, now } = {}) {
+    const cents = this.inventoryStopLossCents;
+    if (!(cents > 0) || inventory === 0) return null;
+    if (!(this.dryRun && this.flattenAllowTaker)) return null;
+    const stop = cents / 100;
+    let hit = false;
+    if (inventory > 0 && Number.isFinite(bestBid) && Number.isFinite(avgEntry)) {
+      hit = (avgEntry - bestBid) >= stop - 1e-12;
+    } else if (inventory < 0 && Number.isFinite(bestAsk) && Number.isFinite(avgEntry)) {
+      hit = (bestAsk - avgEntry) >= stop - 1e-12;
+    }
+    if (!hit) return null;
+    const flat = await this._flattenPaperInventory(ticker, {
+      bestBid,
+      bestAsk,
+      reason: 'inventory_stop_loss',
+    });
+    const until = (now || Date.now()) + (this.stopLossCooldownMs || 0);
+    this._stopLossCooldownByTicker.set(ticker, until);
+    return {
+      quoted: false,
+      reason: 'inventory_stop_loss',
+      ...flat,
+      cooldownUntil: until,
+    };
   }
 
   /**
@@ -1226,7 +1324,7 @@ class MakerQuoter extends BaseSkill {
 
     if (inv.qty > 0) {
       const px = Number(bestBid);
-      if (!Number.isFinite(px) || px < 0.01) {
+      if (!Number.isFinite(px) || px < MIN_TAPERED_PRICE) {
         return { flattened: false, qty: inv.qty, reason: 'no_bid', pnl: 0 };
       }
       const qty = inv.qty;
@@ -1267,7 +1365,7 @@ class MakerQuoter extends BaseSkill {
 
     // Short YES / long NO: cover at bestAsk via buy-YES (cash credits 1 - yesPx)
     const px = Number(bestAsk);
-    if (!Number.isFinite(px) || px > 0.99 || px < 0.01) {
+    if (!Number.isFinite(px) || px > MAX_TAPERED_PRICE || px < MIN_TAPERED_PRICE) {
       return { flattened: false, qty: inv.qty, reason: 'no_ask', pnl: 0 };
     }
     const absQ = Math.abs(inv.qty);
@@ -1458,13 +1556,30 @@ class MakerQuoter extends BaseSkill {
       ? (closeTime - now) / 1000
       : Infinity;
 
+    // Active inventory stop-loss: cross the spread before the book pins.
+    // Only outside the hard flatten window (inside it, pre_close_flatten owns exits).
+    if (inventory !== 0 && secondsUntilClose > flattenSecs) {
+      const stopResult = await this._maybeInventoryStopLoss(ticker, {
+        bestBid,
+        bestAsk,
+        inventory,
+        avgEntry: invRow.avgEntry,
+        now,
+      });
+      if (stopResult) return stopResult;
+    }
+
     // Flatten window: actively exit remaining signed inventory (long AND short).
     // Runs even if the market row is missing from activeMarkets, as long as we
     // have a closeTime + BBO — prevents expiry traps after quiet books.
     if (secondsUntilClose <= flattenSecs) {
       if (inventory !== 0) {
         if (this.dryRun && this.flattenAllowTaker) {
-          const flat = await this._flattenPaperInventory(ticker, { bestBid, bestAsk });
+          const flat = await this._flattenPaperInventory(ticker, {
+            bestBid,
+            bestAsk,
+            reason: 'pre_close_flatten',
+          });
           return {
             quoted: false,
             reason: 'pre_close_flatten',
@@ -1483,7 +1598,16 @@ class MakerQuoter extends BaseSkill {
 
     const timeRemainingMs = market.closeTime - now;
 
-    // No-new-inventory window: block inventory-increasing quotes on both sides
+    // Stop-loss re-entry cooldown: no new opening quotes on this ticker
+    if (inventory === 0) {
+      const coolUntil = this._stopLossCooldownByTicker.get(ticker) || 0;
+      if (now < coolUntil) {
+        await this.cancelQuotes(ticker);
+        return { quoted: false, reason: 'stop_loss_cooldown' };
+      }
+    }
+
+    // NEW_ENTRY_CUTOFF_SEC / no-new-inventory: block inventory-increasing quotes
     // qty===0 → stop; qty>0 → ask-only (sell YES); qty<0 → bid-only (buy YES)
     if (secondsUntilClose <= noNewSecs && inventory === 0) {
       await this.cancelQuotes(ticker);
@@ -1551,7 +1675,9 @@ class MakerQuoter extends BaseSkill {
 
     const tau = effectiveTau(timeRemainingMs / 1000, { observedPrints: observed }) / 900;
     const sigmaP = Math.max(0.02, Math.min(0.5, fair.remainingSigma * 10 || 0.05));
-    const tick = market.priceLevelStructure === 'tapered_deci_cent' ? 0.01 : 0.01;
+    const structure = market.priceLevelStructure || 'tapered_deci_cent';
+    const bounds = priceBounds(structure);
+    const tick = tickForPrice(fair.probUp, structure);
     const halfSpread = this._scaledHalfSpread(now);
 
     const preCloseSkew = askOnly || bidOnly;
@@ -1566,6 +1692,8 @@ class MakerQuoter extends BaseSkill {
       tau: Math.max(tau, preCloseSkew ? 0.05 : 0.01),
       delta: halfSpread,
       tick,
+      minPrice: bounds.minPrice,
+      maxPrice: bounds.maxPrice,
     });
 
     if (askOnly) {
@@ -1637,6 +1765,8 @@ class MakerQuoter extends BaseSkill {
       bestBid,
       bestAsk,
       tick,
+      minPrice: bounds.minPrice,
+      maxPrice: bounds.maxPrice,
     });
     if (clamped.bid == null && clamped.ask == null) {
       await this.cancelQuotes(ticker);
@@ -2005,4 +2135,11 @@ class MakerQuoter extends BaseSkill {
 module.exports = MakerQuoter;
 module.exports.ticksEqual = ticksEqual;
 module.exports.roundTick = roundTick;
+module.exports.tickForPrice = tickForPrice;
+module.exports.priceBounds = priceBounds;
+module.exports.roundMarketTick = roundMarketTick;
 module.exports.clampPostOnlyQuotes = clampPostOnlyQuotes;
+module.exports.DEFAULT_INVENTORY_STOP_LOSS_CENTS = DEFAULT_INVENTORY_STOP_LOSS_CENTS;
+module.exports.DEFAULT_FLATTEN_SECS = DEFAULT_FLATTEN_SECS;
+module.exports.MIN_TAPERED_PRICE = MIN_TAPERED_PRICE;
+module.exports.MAX_TAPERED_PRICE = MAX_TAPERED_PRICE;

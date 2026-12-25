@@ -40,8 +40,11 @@ function annualizedToHorizonSigma(annVol = 0.50, windowSec = 900) {
 /**
  * Replay-side probability model: real floor_strike BS fair (not logistic stub).
  * Sigma from spot-history returns (horizon-scaled) with 50% ann. fallback.
+ * Sigma is memoized by (history.length, firstTs, lastTs, lastPrice, T) for
+ * bit-identical outputs without O(N) recalibration every tick.
  */
 function createReplayProbabilityModel(getSpotHistory) {
+  let sigmaMemo = null; // { key, sigma }
   return {
     calculateImpliedProbability(
       spot,
@@ -58,19 +61,34 @@ function createReplayProbabilityModel(getSpotHistory) {
       const T = Math.max(1, (Number(totalDurationMs) > 0 ? Number(totalDurationMs) : 900_000) / 1000);
       const tRem = Math.max(0, (Number(timeRemainingMs) || 0) / 1000);
       const history = typeof getSpotHistory === 'function' ? getSpotHistory() : [];
-      const cutoff = (history.length ? history[history.length - 1].ts : Date.now()) - T * 1000;
-      const window = history.filter((h) => h.ts >= cutoff);
-      const rets = [];
-      for (let i = 1; i < window.length; i += 1) {
-        const a = window[i - 1].price;
-        const b = window[i].price;
-        if (a > 0 && b > 0) rets.push(Math.log(b / a));
-      }
-      let sigma = rets.length >= 10
-        ? calibrateSigma(rets, 1e-4, T)
-        : annualizedToHorizonSigma(0.50, T);
-      if (!Number.isFinite(sigma) || sigma <= 0) {
-        sigma = annualizedToHorizonSigma(0.50, T);
+      const first = history[0];
+      const last = history.length ? history[history.length - 1] : null;
+      const memoKey = [
+        history.length,
+        first?.ts ?? 0,
+        last?.ts ?? 0,
+        last?.price ?? 0,
+        T,
+      ].join('|');
+      let sigma;
+      if (sigmaMemo && sigmaMemo.key === memoKey) {
+        sigma = sigmaMemo.sigma;
+      } else {
+        const cutoff = (last?.ts ?? Date.now()) - T * 1000;
+        const window = history.filter((h) => h.ts >= cutoff);
+        const rets = [];
+        for (let i = 1; i < window.length; i += 1) {
+          const a = window[i - 1].price;
+          const b = window[i].price;
+          if (a > 0 && b > 0) rets.push(Math.log(b / a));
+        }
+        sigma = rets.length >= 10
+          ? calibrateSigma(rets, 1e-4, T)
+          : annualizedToHorizonSigma(0.50, T);
+        if (!Number.isFinite(sigma) || sigma <= 0) {
+          sigma = annualizedToHorizonSigma(0.50, T);
+        }
+        sigmaMemo = { key: memoKey, sigma };
       }
       const rawProbUp = fairProbUp({
         spot,
@@ -92,6 +110,20 @@ function createReplayProbabilityModel(getSpotHistory) {
       };
     },
   };
+}
+
+/** Extract Polymarket YES mid from capture payload shapes. */
+function extractPolyMid(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const quotes = payload.quotes || {};
+  const direct = Number(
+    quotes.upMid ?? payload.mid ?? payload.upMid ?? quotes.mid
+  );
+  if (Number.isFinite(direct)) return direct;
+  const bid = Number(quotes.upBid ?? payload.upBid ?? payload.yes_bid ?? quotes.yes_bid);
+  const ask = Number(quotes.upAsk ?? payload.upAsk ?? payload.yes_ask ?? quotes.yes_ask);
+  if (Number.isFinite(bid) && Number.isFinite(ask)) return (bid + ask) / 2;
+  return null;
 }
 
 function percentile(sorted, p) {
@@ -185,6 +217,10 @@ function parseArgs(argv) {
   let compare = false;
   let json = false;
   let fileList = null;
+  let flattenSec = null;
+  let entryCutoffSec = null;
+  let stopLossCents = null;
+  let staleBookGapMs = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') return { help: true };
@@ -195,6 +231,22 @@ function parseArgs(argv) {
       const value = argv[++i];
       if (!value || value.startsWith('--')) throw new Error('--file-list requires a path');
       fileList = path.resolve(value);
+    } else if (arg === '--flatten-sec') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--flatten-sec requires a number');
+      flattenSec = value;
+    } else if (arg === '--entry-cutoff-sec') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--entry-cutoff-sec requires a number');
+      entryCutoffSec = value;
+    } else if (arg === '--stop-loss-cents') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--stop-loss-cents requires a number');
+      stopLossCents = value;
+    } else if (arg === '--stale-book-gap-ms') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--stale-book-gap-ms requires a number');
+      staleBookGapMs = value;
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown option: ${arg}`);
     } else {
@@ -210,7 +262,17 @@ function parseArgs(argv) {
     }
   }
   if (!inputs.length) throw new Error('Provide at least one capture JSONL/.jsonl.gz file');
-  return { help: false, inputs, legacy, compare, json };
+  return {
+    help: false,
+    inputs,
+    legacy,
+    compare,
+    json,
+    flattenSec,
+    entryCutoffSec,
+    stopLossCents,
+    staleBookGapMs,
+  };
 }
 
 async function loadRecords(filePath) {
@@ -380,11 +442,12 @@ function bookMid(book) {
   return null;
 }
 
-function createHarness({ legacy = false, clock = null } = {}) {
+function createHarness({ legacy = false, clock = null, options = {} } = {}) {
   const books = new Map(); // ticker -> { yesBid, yesAsk }
   const markets = new Map(); // ticker -> metadata
   const polyMids = [];
   const spotHistory = []; // { ts, price } for horizon sigma
+  const lastBookTs = new Map(); // ticker -> last book update ts
   const markouts = new MarkoutTracker();
   // Online max-drawdown — no equity curve array (O(1) RAM)
   let equityPeak = -Infinity;
@@ -394,6 +457,8 @@ function createHarness({ legacy = false, clock = null } = {}) {
   let firstSpot = null;
   let leadLagDelta = 0;
   let inferredSettlements = 0;
+  let staleGapCancels = 0;
+  let polyLeadLagNonZeroCalls = 0;
   const shieldStats = {
     quoteCycles: 0,
     suppressBid: 0,
@@ -401,6 +466,13 @@ function createHarness({ legacy = false, clock = null } = {}) {
     suppressBoth: 0,
     suppressEither: 0,
   };
+
+  const flattenSecs = Number.isFinite(options.flattenSec) ? options.flattenSec : 90;
+  const entryCutoffSecs = Number.isFinite(options.entryCutoffSec) ? options.entryCutoffSec : 180;
+  const inventoryStopLossCents = Number.isFinite(options.stopLossCents)
+    ? options.stopLossCents
+    : 12;
+  const staleBookGapMs = Number.isFinite(options.staleBookGapMs) ? options.staleBookGapMs : 2000;
 
   const nowFn = () => (clock ? clock.get() : Date.now());
 
@@ -416,9 +488,11 @@ function createHarness({ legacy = false, clock = null } = {}) {
   mq.exitProtectSecs = legacy ? 0 : 20;
   mq.exitProtectMinEdge = 0.01;
   mq.stopLossCents = 0.08;
+  mq.inventoryStopLossCents = inventoryStopLossCents;
+  mq.stopLossCooldownMs = 30_000;
   mq.fillsCooldownMs = legacy ? 2000 : 2500;
-  mq.noNewInventorySecs = 180;
-  mq.flattenSecs = 60;
+  mq.noNewInventorySecs = entryCutoffSecs;
+  mq.flattenSecs = flattenSecs;
   mq.flattenAllowTaker = true;
   mq.bookMidWeight = 0.65;
   mq.maxFairMidDev = 0.06;
@@ -430,13 +504,17 @@ function createHarness({ legacy = false, clock = null } = {}) {
   mq.metrics.lastChangeAt = 0;
 
   const fillEvents = [];
+  // Singleton probability model per harness (avoids recreating + sigma cache reset)
+  const replayProbModel = createReplayProbabilityModel(() => spotHistory);
 
   mq.context = {
     config: {
       MAX_POSITION_SIZE: 15,
       MAX_NET_INVENTORY: 45,
-      NO_NEW_INVENTORY_SECS: 180,
-      FLATTEN_SECS: 60,
+      NO_NEW_INVENTORY_SECS: entryCutoffSecs,
+      NEW_ENTRY_CUTOFF_SEC: entryCutoffSecs,
+      FLATTEN_SECS: flattenSecs,
+      PRE_CLOSE_FLATTEN_SEC: flattenSecs,
       FLATTEN_ALLOW_TAKER: true,
       BASE_HALF_SPREAD: mq.baseHalfSpread,
       AS_DELTA: mq.baseHalfSpread,
@@ -446,6 +524,9 @@ function createHarness({ legacy = false, clock = null } = {}) {
       EXIT_PROTECT_SECS: mq.exitProtectSecs,
       EXIT_PROTECT_MIN_EDGE: 0.01,
       STOP_LOSS_CENTS: 0.08,
+      INVENTORY_STOP_LOSS_CENTS: inventoryStopLossCents,
+      STOP_LOSS_COOLDOWN_MS: 30_000,
+      STALE_BOOK_GAP_MS: staleBookGapMs,
       POST_FILL_COOLDOWN_MS: mq.fillsCooldownMs,
       PAPER_SUMMARY_LOG_MS: 1e12,
       KALSHI_TAKER_FEE_RATE: 0.07,
@@ -517,29 +598,38 @@ function createHarness({ legacy = false, clock = null } = {}) {
           };
         }
         if (name === 'probability-model') {
-          return createReplayProbabilityModel(() => spotHistory);
+          return replayProbModel;
         }
         if (name === 'binance-price-feed') {
           return {
             getFeed: () => ({
               // Horizon-scaled σ (~50% ann.) matching ProbabilityModel contract
               getRecentVolatility: (windowSec = 900) => annualizedToHorizonSigma(0.50, windowSec),
-              priceHistory: spotHistory.map((h) => ({
-                price: h.price,
-                timestamp: h.ts,
-                ts: h.ts,
-              })),
+              // Lazy getter — avoid O(N) map() on every getFeed() call
+              get priceHistory() {
+                return spotHistory.map((h) => ({
+                  price: h.price,
+                  timestamp: h.ts,
+                  ts: h.ts,
+                }));
+              },
             }),
           };
         }
         if (name === 'polymarket-price-feed') {
           return {
-            getArbStatus: () => ({
-              leadLagDelta,
-              alignedWindow: false,
-              arbSpread: null,
-            }),
-            getStatus: () => ({ leadLagDelta, alignedWindow: false, arbSpread: null }),
+            getArbStatus: () => {
+              if (Math.abs(leadLagDelta) > 1e-12) polyLeadLagNonZeroCalls += 1;
+              return {
+                leadLagDelta,
+                alignedWindow: false,
+                arbSpread: null,
+              };
+            },
+            getStatus: () => {
+              if (Math.abs(leadLagDelta) > 1e-12) polyLeadLagNonZeroCalls += 1;
+              return { leadLagDelta, alignedWindow: false, arbSpread: null };
+            },
           };
         }
         if (name === 'risk-manager') {
@@ -703,8 +793,13 @@ function createHarness({ legacy = false, clock = null } = {}) {
     fillEvents,
     markouts,
     shieldStats,
+    lastBookTs,
+    staleBookGapMs,
     get inferredSettlements() { return inferredSettlements; },
     get maxDrawdown() { return maxDrawdown; },
+    get staleGapCancels() { return staleGapCancels; },
+    get polyLeadLagNonZeroCalls() { return polyLeadLagNonZeroCalls; },
+    bumpStaleGapCancel() { staleGapCancels += 1; },
     recordShield,
     markEquity,
     maybeFlattenExpiring,
@@ -773,6 +868,9 @@ function summarize(harness, label) {
   const trades = fillEvents.filter((f) => f.action === 'buy' || f.action === 'sell');
   const settlements = fillEvents.filter((f) => f.action === 'settle');
   const flattens = fillEvents.filter((f) => String(f.reason || '').includes('flatten'));
+  const stopLosses = fillEvents.filter(
+    (f) => String(f.reason || '') === 'inventory_stop_loss'
+  );
   const inferred = fillEvents.filter((f) => String(f.reason || '').startsWith('inferred_expiry'));
 
   const holds = [];
@@ -847,6 +945,7 @@ function summarize(harness, label) {
   const marks = harness.markouts.summary();
 
   const flattenPnl = flattens.reduce((s, f) => s + (Number(f.pnl) || 0), 0);
+  const stopLossPnl = stopLosses.reduce((s, f) => s + (Number(f.pnl) || 0), 0);
   const conservation = harness.mq.checkCashConservation();
   return {
     label,
@@ -856,6 +955,10 @@ function summarize(harness, label) {
     inferredSettlements: harness.inferredSettlements || inferred.length,
     flattenCount: flattens.length,
     flattenPnl,
+    stopLossCount: stopLosses.length,
+    stopLossPnl,
+    staleGapCancels: harness.staleGapCancels || 0,
+    polyLeadLagNonZeroCalls: harness.polyLeadLagNonZeroCalls || 0,
     wins: wins.length,
     losses: losses.length,
     flats: flats.length,
@@ -1013,16 +1116,50 @@ async function processRecord(harness, replay, record, clock) {
   }
 
   if (type === 'polymarket_us_quotes') {
-    const mid = Number(payload.mid)
-      || ((Number(payload.yes_bid) + Number(payload.yes_ask)) / 2);
-    harness.setPolyMid(mid, ts);
+    const mid = extractPolyMid(payload);
+    if (Number.isFinite(mid)) harness.setPolyMid(mid, ts);
   }
 
   harness.maybeInferExpired(ts);
 
+  const fromSnapshot = type === 'orderbook_snapshot'
+    || (type === 'kalshi_ws' && payload?.type === 'orderbook_snapshot');
+  const fromGapEvent = type === 'sequence_gap';
+
   const outputs = replay.consume(record);
+
+  // Cancel resting quotes on sequence/book invalidation diagnostics
+  for (const out of outputs) {
+    if (out.type !== 'replay_diagnostic') continue;
+    const tickers = [];
+    if (out.ticker) tickers.push(out.ticker);
+    if (Array.isArray(out.invalidated_tickers)) {
+      for (const t of out.invalidated_tickers) {
+        if (t && !tickers.includes(t)) tickers.push(t);
+      }
+    }
+    for (const t of tickers) {
+      if (harness.mq.invalidateRestingQuotes(t, out.kind || 'sequence_gap')) {
+        harness.bumpStaleGapCancel();
+      }
+    }
+  }
+
   for (const out of outputs) {
     if (out.type !== 'replay_quote' || !out.quotes || !out.ticker) continue;
+    const prevTs = harness.lastBookTs.get(out.ticker);
+    const gapMs = prevTs != null ? (ts - prevTs) : 0;
+    const gapStale = prevTs != null && gapMs > harness.staleBookGapMs;
+    // Invalidate resting paper quotes BEFORE fill matching on snapshot / gap
+    if (fromSnapshot || fromGapEvent || gapStale) {
+      if (harness.mq.invalidateRestingQuotes(
+        out.ticker,
+        fromSnapshot ? 'orderbook_snapshot' : (fromGapEvent ? 'sequence_gap' : 'stale_book_gap')
+      )) {
+        harness.bumpStaleGapCancel();
+      }
+    }
+    harness.lastBookTs.set(out.ticker, ts);
     harness.books.set(out.ticker, {
       yesBid: out.quotes.yesBid || null,
       yesAsk: out.quotes.yesAsk || null,
@@ -1085,13 +1222,15 @@ async function finalizeHarness(harness, clock) {
  * Run a backtest either from an in-memory records array (unit tests) or by
  * streaming filePaths line-by-line (production multi-file — O(1) RAM).
  *
- * @param {{ records?: object[], filePaths?: string[], legacy?: boolean }} opts
+ * @param {{ records?: object[], filePaths?: string[], legacy?: boolean, options?: object }} opts
  */
-async function runBacktest({ records = null, filePaths = null, legacy = false } = {}) {
+async function runBacktest({
+  records = null, filePaths = null, legacy = false, options = {},
+} = {}) {
   // Start at 0; first record with a timestamp sets the clock via advanceTo
   const clock = installSimulatedClock(0);
   try {
-    const harness = createHarness({ legacy, clock });
+    const harness = createHarness({ legacy, clock, options });
     const replay = new KalshiCaptureReplay();
     let seen = 0;
 
@@ -1120,8 +1259,8 @@ async function runBacktest({ records = null, filePaths = null, legacy = false } 
 }
 
 /** @deprecated Prefer runBacktest({ records, legacy }) — kept for existing tests */
-async function runOnce(records, { legacy = false } = {}) {
-  return runBacktest({ records, legacy });
+async function runOnce(records, { legacy = false, options = {} } = {}) {
+  return runBacktest({ records, legacy, options });
 }
 
 async function main() {
@@ -1132,23 +1271,39 @@ async function main() {
     console.error(err.message);
     console.error(
       'Usage: node scripts/backtest-maker.js <file1.jsonl.gz> [file2...] '
-      + '[--file-list paths.txt] [--legacy] [--compare] [--json]'
+      + '[--file-list paths.txt] [--legacy] [--compare] [--json] '
+      + '[--flatten-sec N] [--entry-cutoff-sec N] [--stop-loss-cents N]'
     );
     process.exit(2);
   }
   if (args.help) {
     console.log(
       'Usage: node scripts/backtest-maker.js <file1.jsonl.gz> [file2...] '
-      + '[--file-list paths.txt] [--legacy] [--compare] [--json]'
+      + '[--file-list paths.txt] [--legacy] [--compare] [--json]\n'
+      + '  --flatten-sec N          PRE_CLOSE_FLATTEN_SEC (default 90)\n'
+      + '  --entry-cutoff-sec N     NEW_ENTRY_CUTOFF_SEC (default 180)\n'
+      + '  --stop-loss-cents N      INVENTORY_STOP_LOSS_CENTS (default 12; 0 disables)\n'
+      + '  --stale-book-gap-ms N    Cancel resting quotes after book gap (default 2000)'
     );
     process.exit(0);
   }
 
+  const btOptions = {
+    flattenSec: args.flattenSec,
+    entryCutoffSec: args.entryCutoffSec,
+    stopLossCents: args.stopLossCents,
+    staleBookGapMs: args.staleBookGapMs,
+  };
+
   // Stream files — never load the full capture set into RAM.
   // --compare streams the same file list twice (legacy then two-sided).
   if (args.compare) {
-    const a = await runBacktest({ filePaths: args.inputs, legacy: true });
-    const b = await runBacktest({ filePaths: args.inputs, legacy: false });
+    const a = await runBacktest({
+      filePaths: args.inputs, legacy: true, options: btOptions,
+    });
+    const b = await runBacktest({
+      filePaths: args.inputs, legacy: false, options: btOptions,
+    });
     if (args.json) {
       console.log(JSON.stringify({ legacy: a, twoSided: b }, null, 2));
     } else {
@@ -1162,6 +1317,7 @@ async function main() {
   const summary = await runBacktest({
     filePaths: args.inputs,
     legacy: args.legacy,
+    options: btOptions,
   });
   if (args.json) {
     console.log(JSON.stringify(summary, null, 2));
@@ -1186,6 +1342,7 @@ module.exports = {
   MarkoutTracker,
   createHarness,
   summarize,
+  processRecord,
   parseTimestamp,
   parseArgs,
   installSimulatedClock,
@@ -1193,6 +1350,7 @@ module.exports = {
   printSummary,
   printCompareTable,
   extractFloorStrike,
+  extractPolyMid,
   createReplayProbabilityModel,
   annualizedToHorizonSigma,
   MARKOUT_HORIZONS_MS,

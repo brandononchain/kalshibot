@@ -128,7 +128,11 @@ function makeQuoter(store, {
   mq.exitProtectSecs = Number(config.EXIT_PROTECT_SECS) || 20;
   mq.exitProtectMinEdge = Number(config.EXIT_PROTECT_MIN_EDGE) || 0.01;
   mq.stopLossCents = Number(config.STOP_LOSS_CENTS) || 0.08;
-  mq.fillCooldownMs = Number(config.POST_FILL_COOLDOWN_MS) || 2500;
+  // Opt-in inventory stop-loss for unit tests (forensics suite covers it)
+  mq.inventoryStopLossCents = Number.isFinite(Number(config.INVENTORY_STOP_LOSS_CENTS))
+    ? Number(config.INVENTORY_STOP_LOSS_CENTS)
+    : 0;
+  mq.fillsCooldownMs = Number(config.POST_FILL_COOLDOWN_MS) || 2500;
   return mq;
 }
 
@@ -428,10 +432,12 @@ test('exit protect floors ask at avgEntry+0.01 within 20s unless stop-loss', asy
 test('exit protect yields to hard stop-loss when pFair moves 8¢ against entry', async () => {
   const dbPath = tmpDb();
   const store = new TradingStore(dbPath);
-  // Adverse Kalshi book mid (~0.40) so consensus-anchored fair is also ≥8¢ below entry
+  // Adverse Kalshi book mid (~0.40) so consensus-anchored fair is also ≥8¢ below entry.
+  // Disable inventory stop-loss so exit-protect path is exercised (not taker flatten).
   const mq = makeQuoter(store, {
     book: { yesBid: { price: 0.38, quantity: 40 }, yesAsk: { price: 0.42, quantity: 40 } },
   });
+  mq.inventoryStopLossCents = 0;
 
   mq.context.registry.get = ((orig) => (name) => {
     if (name === 'probability-model') {

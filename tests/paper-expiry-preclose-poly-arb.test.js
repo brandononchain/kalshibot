@@ -103,6 +103,9 @@ function makeQuoter(store, {
   mq.noNewInventorySecs = Number(config.NO_NEW_INVENTORY_SECS) || 180;
   mq.flattenSecs = Number(config.FLATTEN_SECS) || 60;
   mq.flattenAllowTaker = config.FLATTEN_ALLOW_TAKER !== false;
+  mq.inventoryStopLossCents = Number.isFinite(Number(config.INVENTORY_STOP_LOSS_CENTS))
+    ? Number(config.INVENTORY_STOP_LOSS_CENTS)
+    : 0;
   mq.paperCash = 300;
   return { mq, logs };
 }
