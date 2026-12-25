@@ -253,12 +253,12 @@ test('paper quotes persist remainingSize across cycles — no re-fill on same ti
   try { fs.unlinkSync(dbPath); } catch (_) { /* ignore */ }
 });
 
-test('strict inventory + MAX_POSITION_SIZE blocks phantom 121-contract sells', () => {
+test('strict inventory + MAX_POSITION_SIZE caps flat ask as short YES / buy NO', () => {
   const dbPath = tmpDb();
   const store = new TradingStore(dbPath);
   const { mq } = makeQuoter(store, { MAX_POSITION_SIZE: 15 });
 
-  // Attempt to rest a huge ask with zero inventory
+  // Flat ask fill opens a short (buy NO) but never more than MAX_POSITION_SIZE
   mq.activeQuotes.set('T1', {
     id: 'paper-T1',
     ticker: 'T1',
@@ -281,9 +281,16 @@ test('strict inventory + MAX_POSITION_SIZE blocks phantom 121-contract sells', (
       yesBid: { price: 0.15, quantity: 200 }, // crosses ask
     },
   });
-  assert.equal(result.fills, 0, 'cannot sell without inventory');
-  assert.equal(mq._inv('T1').qty, 0);
-  assert.equal(mq.metrics.virtualFills, 0);
+  assert.equal(result.fills, 1, 'flat ask fills as buy NO / short YES');
+  assert.ok(mq._inv('T1').qty < 0, 'signed inventory goes short');
+  assert.ok(Math.abs(mq._inv('T1').qty) <= 15, 'short capped by MAX_POSITION_SIZE');
+  assert.equal(result.details[0].side, 'no');
+  assert.equal(result.details[0].action, 'buy');
+
+  // Reset for long-only buy/sell cap checks
+  mq.inventory.set('T1', { qty: 0, avgEntry: 0, realizedPnL: 0, cash: 0, closeTime: null, openedAt: null });
+  mq.metrics.virtualFills = 0;
+  mq.paperCash = 300;
 
   // Cap buy size by MAX_POSITION_SIZE (contracts <= 15 and notional)
   mq.activeQuotes.set('T1', {

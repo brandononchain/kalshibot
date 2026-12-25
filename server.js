@@ -36,14 +36,59 @@ const config = {
   POLYMARKET_GAMMA_API: process.env.POLYMARKET_GAMMA_API || 'https://gamma-api.polymarket.com',
   POLYMARKET_CLOB_API: process.env.POLYMARKET_CLOB_API || 'https://clob.polymarket.com',
   PAPER_SUMMARY_LOG_MS: parseInt(process.env.PAPER_SUMMARY_LOG_MS, 10) || 30000,
-  PAPER_FILL_COOLDOWN_MS: parseInt(process.env.PAPER_FILL_COOLDOWN_MS, 10) || 2000,
+  PAPER_FILL_COOLDOWN_MS: parseInt(process.env.PAPER_FILL_COOLDOWN_MS, 10) || 2500,
+  POST_FILL_COOLDOWN_MS: parseInt(process.env.POST_FILL_COOLDOWN_MS, 10)
+    || parseInt(process.env.PAPER_FILL_COOLDOWN_MS, 10)
+    || 2500,
   PAPER_FILL_LOG_MS: parseInt(process.env.PAPER_FILL_LOG_MS, 10) || 5000,
   PAPER_STARTING_CASH: parseFloat(process.env.PAPER_STARTING_CASH) || 300,
 
   // Pre-close inventory risk (15m KXBTC15M defaults)
-  NO_NEW_INVENTORY_SECS: parseInt(process.env.NO_NEW_INVENTORY_SECS, 10) || 180,
-  FLATTEN_SECS: parseInt(process.env.FLATTEN_SECS, 10) || 60,
+  NO_NEW_INVENTORY_SECS: parseInt(
+    process.env.NEW_ENTRY_CUTOFF_SEC || process.env.NO_NEW_INVENTORY_SECS, 10
+  ) || 180,
+  NEW_ENTRY_CUTOFF_SEC: parseInt(
+    process.env.NEW_ENTRY_CUTOFF_SEC || process.env.NO_NEW_INVENTORY_SECS, 10
+  ) || 180,
+  FLATTEN_SECS: parseInt(
+    process.env.PRE_CLOSE_FLATTEN_SEC || process.env.FLATTEN_SECS, 10
+  ) || 90,
+  PRE_CLOSE_FLATTEN_SEC: parseInt(
+    process.env.PRE_CLOSE_FLATTEN_SEC || process.env.FLATTEN_SECS, 10
+  ) || 90,
   FLATTEN_ALLOW_TAKER: process.env.FLATTEN_ALLOW_TAKER !== 'false',
+  INVENTORY_STOP_LOSS_CENTS: (() => {
+    const v = parseFloat(process.env.INVENTORY_STOP_LOSS_CENTS);
+    return Number.isFinite(v) ? v : 0;
+  })(),
+  STOP_LOSS_COOLDOWN_MS: parseInt(process.env.STOP_LOSS_COOLDOWN_MS, 10) || 30000,
+  STALE_BOOK_GAP_MS: parseInt(process.env.STALE_BOOK_GAP_MS, 10) || 2000,
+
+  // Two-sided maker + toxic shield + exit protect
+  BASE_HALF_SPREAD: parseFloat(process.env.BASE_HALF_SPREAD)
+    || parseFloat(process.env.AS_DELTA)
+    || 0.025,
+  MAX_HALF_SPREAD: parseFloat(process.env.MAX_HALF_SPREAD) || 0.06,
+  TOXIC_MOMENTUM_BPS: parseFloat(process.env.TOXIC_MOMENTUM_BPS) || 6,
+  TOXIC_POLY_DELTA: (() => {
+    const v = parseFloat(process.env.TOXIC_POLY_DELTA);
+    return Number.isFinite(v) ? v : 0.08;
+  })(),
+  TOXIC_MOMENTUM_MS: parseInt(process.env.TOXIC_MOMENTUM_MS, 10) || 4000,
+  EXIT_PROTECT_SECS: parseInt(process.env.EXIT_PROTECT_SECS, 10) || 20,
+  EXIT_PROTECT_MIN_EDGE: parseFloat(process.env.EXIT_PROTECT_MIN_EDGE) || 0.01,
+  STOP_LOSS_CENTS: parseFloat(process.env.STOP_LOSS_CENTS) || 0.08,
+  VOL_SCALE_REF_BPS: parseFloat(process.env.VOL_SCALE_REF_BPS) || 8,
+  LEGACY_LONG_ONLY: process.env.LEGACY_LONG_ONLY === 'true',
+  TWO_SIDED_FLAT_QUOTING: process.env.TWO_SIDED_FLAT_QUOTING !== 'false',
+
+  // Consensus fair-value anchor (calibrated BS ↔ Kalshi mid ↔ Poly lead-lag)
+  BOOK_MID_WEIGHT: parseFloat(process.env.BOOK_MID_WEIGHT) || 0.65,
+  MAX_FAIR_MID_DEV: parseFloat(process.env.MAX_FAIR_MID_DEV) || 0.06,
+  POLY_LEAD_WEIGHT: (() => {
+    const v = parseFloat(process.env.POLY_LEAD_WEIGHT);
+    return Number.isFinite(v) ? v : 0;
+  })(),
 
   // Legacy POLY_ARB_* taker — off by default (use Poly WS for lead-lag only)
   ENABLE_POLY_ARB_TAKER: process.env.ENABLE_POLY_ARB_TAKER === 'true',
@@ -84,7 +129,9 @@ const config = {
 
   MAKER_QUOTING: process.env.MAKER_QUOTING !== 'false',
   AS_GAMMA: parseFloat(process.env.AS_GAMMA) || 0.1,
-  AS_DELTA: parseFloat(process.env.AS_DELTA) || 0.02,
+  AS_DELTA: parseFloat(process.env.AS_DELTA)
+    || parseFloat(process.env.BASE_HALF_SPREAD)
+    || 0.025,
   TOXIC_SIGMA_THRESHOLD: parseFloat(process.env.TOXIC_SIGMA_THRESHOLD) || 2.5,
   TOXIC_CANCEL_COOLDOWN_MS: parseInt(process.env.TOXIC_CANCEL_COOLDOWN_MS, 10) || 2000,
   SIGMA_FLOOR: parseFloat(process.env.SIGMA_FLOOR) || 1e-4,

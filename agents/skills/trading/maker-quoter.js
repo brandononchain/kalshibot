@@ -2,27 +2,76 @@
  * MakerQuoter — post_only Avellaneda-Stoikov quoting with toxic-flow cancel.
  * In DRY_RUN, paper quotes + virtual fills are persisted to SQLite with:
  *   - resting quote persistence across cycles (no remainingSize reset)
+ *   - signed YES inventory via YES bid + NO bid (two-sided when flat)
  *   - strict inventory / MAX_POSITION_SIZE / MAX_NET_INVENTORY enforcement
  *   - average-cost realized + mark-to-mid unrealized PnL
+ *   - directional toxic-flow shield + anti-panic exit guard
  */
 
 const BaseSkill = require('../../core/base-skill');
 const { quotePrices, clampPostOnlyQuotes } = require('../../../lib/avellaneda-stoikov');
 const { ToxicFlowGuard } = require('../../../lib/toxic-flow');
 const { buildCreateOrderV2 } = require('../../../lib/kalshi-v2');
-const { effectiveTau } = require('../../../lib/brti-settlement');
+const { effectiveTau, shrinkFairToKalshiMid } = require('../../../lib/brti-settlement');
 const { estimateTakerFeeDollars } = require('../../../lib/kalshi-economics');
 
 const TICK = 0.01;
 const DEFAULT_SUMMARY_LOG_MS = 30000;
-const DEFAULT_FILL_COOLDOWN_MS = 2000;
+const DEFAULT_FILL_COOLDOWN_MS = 2500;
 const DEFAULT_FILL_LOG_MS = 5000;
 const DEFAULT_TOXIC_CANCEL_COOLDOWN_MS = 2000;
+/** Alias: NEW_ENTRY_CUTOFF_SEC — no new opening entries inside this window */
 const DEFAULT_NO_NEW_INVENTORY_SECS = 180;
-const DEFAULT_FLATTEN_SECS = 60;
+/** Alias: PRE_CLOSE_FLATTEN_SEC — taker flatten inside this window */
+const DEFAULT_FLATTEN_SECS = 90;
+const DEFAULT_BASE_HALF_SPREAD = 0.025;
+const DEFAULT_MAX_HALF_SPREAD = 0.06;
+const DEFAULT_TOXIC_MOMENTUM_BPS = 6;
+const DEFAULT_TOXIC_POLY_DELTA = 0.08;
+const DEFAULT_TOXIC_MOMENTUM_MS = 4000;
+const DEFAULT_EXIT_PROTECT_SECS = 20;
+const DEFAULT_EXIT_PROTECT_MIN_EDGE = 0.01;
+/** Exit-protect stop (dollars): allow dump when fair moves this far against entry */
+const DEFAULT_STOP_LOSS_CENTS = 0.08;
+/**
+ * Active inventory stop-loss in cents (12 → $0.12/contract). 0 disables.
+ * Distinct from STOP_LOSS_CENTS (exit-protect fair-move threshold).
+ */
+const DEFAULT_INVENTORY_STOP_LOSS_CENTS = 0;
+const DEFAULT_STOP_LOSS_COOLDOWN_MS = 30000;
+const DEFAULT_VOL_SCALE_REF_BPS = 8;
+const DEFAULT_BOOK_MID_WEIGHT = 0.65;
+const DEFAULT_MAX_FAIR_MID_DEV = 0.06;
+const DEFAULT_POLY_LEAD_WEIGHT = 0;
+const DEFAULT_MAX_POLY_LEAD_LAG = 0.03;
+const DEFAULT_SLOT_DURATION_MS = 900_000;
+const MIN_TAPERED_PRICE = 0.001;
+const MAX_TAPERED_PRICE = 0.999;
 
 function roundTick(px, tick = TICK) {
   return Math.round(Number(px) / tick) * tick;
+}
+
+/** tapered_deci_cent: 0.001 wings, 0.01 in [0.10, 0.90] */
+function tickForPrice(price, structure = 'tapered_deci_cent') {
+  if (structure === 'tapered_deci_cent') {
+    const p = Number(price);
+    if (Number.isFinite(p) && (p < 0.10 || p > 0.90)) return 0.001;
+    return 0.01;
+  }
+  return 0.01;
+}
+
+function priceBounds(structure = 'tapered_deci_cent') {
+  if (structure === 'tapered_deci_cent') {
+    return { minPrice: MIN_TAPERED_PRICE, maxPrice: MAX_TAPERED_PRICE };
+  }
+  return { minPrice: 0.01, maxPrice: 0.99 };
+}
+
+function roundMarketTick(price, structure = 'tapered_deci_cent') {
+  const tick = tickForPrice(price, structure);
+  return roundTick(price, tick);
 }
 
 function ticksEqual(a, b, tick = TICK) {
@@ -44,10 +93,17 @@ class MakerQuoter extends BaseSkill {
     });
 
     this.gamma = 0.1;
-    this.delta = 0.02;
-    this.toxic = new ToxicFlowGuard({ sigmaThreshold: 2.5 });
+    this.delta = DEFAULT_BASE_HALF_SPREAD;
+    this.baseHalfSpread = DEFAULT_BASE_HALF_SPREAD;
+    this.maxHalfSpread = DEFAULT_MAX_HALF_SPREAD;
+    this.toxic = new ToxicFlowGuard({
+      sigmaThreshold: 2.5,
+      momentumLookbackMs: DEFAULT_TOXIC_MOMENTUM_MS,
+    });
     this.activeQuotes = new Map(); // ticker -> quote state
-    this.inventory = new Map(); // ticker -> { qty, avgEntry, realizedPnL, cash, closeTime }
+    // qty is signed YES inventory in [-maxPosition, +maxPosition];
+    // avgEntry is always YES-equivalent probability in [0.001, 0.999].
+    this.inventory = new Map(); // ticker -> { qty, avgEntry, realizedPnL, cash, closeTime, openedAt }
     this.enabled = true;
     this.tradingStore = null;
     this.dryRun = true;
@@ -59,12 +115,35 @@ class MakerQuoter extends BaseSkill {
     this.noNewInventorySecs = DEFAULT_NO_NEW_INVENTORY_SECS;
     this.flattenSecs = DEFAULT_FLATTEN_SECS;
     this.flattenAllowTaker = true;
+    this.toxicMomentumBps = DEFAULT_TOXIC_MOMENTUM_BPS;
+    this.toxicPolyDelta = DEFAULT_TOXIC_POLY_DELTA;
+    this.toxicMomentumMs = DEFAULT_TOXIC_MOMENTUM_MS;
+    this.exitProtectSecs = DEFAULT_EXIT_PROTECT_SECS;
+    this.exitProtectMinEdge = DEFAULT_EXIT_PROTECT_MIN_EDGE;
+    this.stopLossCents = DEFAULT_STOP_LOSS_CENTS;
+    this.inventoryStopLossCents = DEFAULT_INVENTORY_STOP_LOSS_CENTS;
+    this.stopLossCooldownMs = DEFAULT_STOP_LOSS_COOLDOWN_MS;
+    this.volScaleRefBps = DEFAULT_VOL_SCALE_REF_BPS;
+    this.bookMidWeight = DEFAULT_BOOK_MID_WEIGHT;
+    this.maxFairMidDev = DEFAULT_MAX_FAIR_MID_DEV;
+    this.polyLeadWeight = DEFAULT_POLY_LEAD_WEIGHT;
+    this.maxPolyLeadLag = DEFAULT_MAX_POLY_LEAD_LAG;
+    /** PR #20 long-only bid-only-when-flat mode for A/B replay */
+    this.legacyLongOnly = false;
+    /**
+     * When true (default), flat inventory posts YES bid + NO bid (short YES).
+     * Decoupled from legacyLongOnly so the toxic shield can stay active with
+     * YES-only flat quoting via TWO_SIDED_FLAT_QUOTING=false.
+     */
+    this.twoSidedFlatQuoting = true;
     /** @type {number} Markets settled via expiry reconciler this process */
     this.settledMarkets = 0;
     /** @type {number} Global toxic-cancel cooldown until (ms epoch) */
     this._toxicCooldownUntil = 0;
     /** @type {Map<string, number>} Per-ticker toxic-cancel cooldown */
     this._toxicCooldownByTicker = new Map();
+    /** @type {Map<string, number>} Per-ticker inventory stop-loss re-entry cooldown until */
+    this._stopLossCooldownByTicker = new Map();
 
     this.metrics = {
       quoteCycles: 0,
@@ -87,10 +166,23 @@ class MakerQuoter extends BaseSkill {
   async initialize(context) {
     await super.initialize(context);
     this.gamma = context.config.AS_GAMMA ?? 0.1;
-    this.delta = context.config.AS_DELTA ?? 0.02;
+    const baseSpread = Number(context.config.BASE_HALF_SPREAD ?? context.config.AS_DELTA);
+    this.baseHalfSpread = Number.isFinite(baseSpread) && baseSpread > 0
+      ? baseSpread
+      : DEFAULT_BASE_HALF_SPREAD;
+    this.delta = this.baseHalfSpread;
+    const maxSpread = Number(context.config.MAX_HALF_SPREAD);
+    this.maxHalfSpread = Number.isFinite(maxSpread) && maxSpread > 0
+      ? maxSpread
+      : DEFAULT_MAX_HALF_SPREAD;
     this.enabled = context.config.MAKER_QUOTING !== false;
+    this.toxicMomentumMs = Math.max(
+      500,
+      Number(context.config.TOXIC_MOMENTUM_MS) || DEFAULT_TOXIC_MOMENTUM_MS
+    );
     this.toxic = new ToxicFlowGuard({
       sigmaThreshold: context.config.TOXIC_SIGMA_THRESHOLD ?? 2.5,
+      momentumLookbackMs: this.toxicMomentumMs,
     });
     this.tradingStore = context.tradingStore || null;
     const orderExecutor = context.registry.get('order-executor');
@@ -99,9 +191,14 @@ class MakerQuoter extends BaseSkill {
       1000,
       Number(context.config.PAPER_SUMMARY_LOG_MS) || DEFAULT_SUMMARY_LOG_MS
     );
+    // Prefer POST_FILL_COOLDOWN_MS; fall back to PAPER_FILL_COOLDOWN_MS for compat
+    const postFill = Number(context.config.POST_FILL_COOLDOWN_MS);
+    const paperFill = Number(context.config.PAPER_FILL_COOLDOWN_MS);
     this.fillCooldownMs = Math.max(
       0,
-      Number(context.config.PAPER_FILL_COOLDOWN_MS) || DEFAULT_FILL_COOLDOWN_MS
+      (Number.isFinite(postFill) ? postFill : NaN)
+        || (Number.isFinite(paperFill) ? paperFill : NaN)
+        || DEFAULT_FILL_COOLDOWN_MS
     );
     this.fillLogMs = Math.max(
       1000,
@@ -111,18 +208,117 @@ class MakerQuoter extends BaseSkill {
       0,
       Number(context.config.TOXIC_CANCEL_COOLDOWN_MS) || DEFAULT_TOXIC_CANCEL_COOLDOWN_MS
     );
+    // NEW_ENTRY_CUTOFF_SEC preferred; fall back to NO_NEW_INVENTORY_SECS
+    const entryCutoff = Number(
+      context.config.NEW_ENTRY_CUTOFF_SEC ?? context.config.NO_NEW_INVENTORY_SECS
+    );
     this.noNewInventorySecs = Math.max(
       0,
-      Number(context.config.NO_NEW_INVENTORY_SECS) || DEFAULT_NO_NEW_INVENTORY_SECS
+      Number.isFinite(entryCutoff) ? entryCutoff : DEFAULT_NO_NEW_INVENTORY_SECS
+    );
+    // PRE_CLOSE_FLATTEN_SEC preferred; fall back to FLATTEN_SECS
+    const flattenSec = Number(
+      context.config.PRE_CLOSE_FLATTEN_SEC ?? context.config.FLATTEN_SECS
     );
     this.flattenSecs = Math.max(
       0,
-      Number(context.config.FLATTEN_SECS) || DEFAULT_FLATTEN_SECS
+      Number.isFinite(flattenSec) ? flattenSec : DEFAULT_FLATTEN_SECS
     );
     this.flattenAllowTaker = context.config.FLATTEN_ALLOW_TAKER !== false
       && context.config.FLATTEN_ALLOW_TAKER !== 'false';
+    this.toxicMomentumBps = Math.max(
+      0,
+      Number(context.config.TOXIC_MOMENTUM_BPS) || DEFAULT_TOXIC_MOMENTUM_BPS
+    );
+    const polyDeltaCfg = Number(context.config.TOXIC_POLY_DELTA);
+    this.toxicPolyDelta = Number.isFinite(polyDeltaCfg)
+      ? Math.max(0, polyDeltaCfg)
+      : DEFAULT_TOXIC_POLY_DELTA;
+    this.exitProtectSecs = Math.max(
+      0,
+      Number(context.config.EXIT_PROTECT_SECS) || DEFAULT_EXIT_PROTECT_SECS
+    );
+    this.exitProtectMinEdge = Math.max(
+      0,
+      Number(context.config.EXIT_PROTECT_MIN_EDGE) || DEFAULT_EXIT_PROTECT_MIN_EDGE
+    );
+    this.stopLossCents = Math.max(
+      0,
+      Number(context.config.STOP_LOSS_CENTS) || DEFAULT_STOP_LOSS_CENTS
+    );
+    const invStop = Number(context.config.INVENTORY_STOP_LOSS_CENTS);
+    this.inventoryStopLossCents = Number.isFinite(invStop)
+      ? Math.max(0, invStop)
+      : DEFAULT_INVENTORY_STOP_LOSS_CENTS;
+    this.stopLossCooldownMs = Math.max(
+      0,
+      Number(context.config.STOP_LOSS_COOLDOWN_MS) || DEFAULT_STOP_LOSS_COOLDOWN_MS
+    );
+    this.volScaleRefBps = Math.max(
+      1,
+      Number(context.config.VOL_SCALE_REF_BPS) || DEFAULT_VOL_SCALE_REF_BPS
+    );
+    const bookMidW = Number(context.config.BOOK_MID_WEIGHT);
+    this.bookMidWeight = Number.isFinite(bookMidW) ? bookMidW : DEFAULT_BOOK_MID_WEIGHT;
+    const maxFairDev = Number(context.config.MAX_FAIR_MID_DEV);
+    this.maxFairMidDev = Number.isFinite(maxFairDev) ? maxFairDev : DEFAULT_MAX_FAIR_MID_DEV;
+    const polyLeadW = Number(context.config.POLY_LEAD_WEIGHT);
+    this.polyLeadWeight = Number.isFinite(polyLeadW) ? polyLeadW : DEFAULT_POLY_LEAD_WEIGHT;
+    this.legacyLongOnly = context.config.LEGACY_LONG_ONLY === true
+      || context.config.LEGACY_LONG_ONLY === 'true';
+    const twoSidedCfg = context.config.TWO_SIDED_FLAT_QUOTING;
+    if (twoSidedCfg === false || twoSidedCfg === 'false') {
+      this.twoSidedFlatQuoting = false;
+    } else if (twoSidedCfg === true || twoSidedCfg === 'true') {
+      this.twoSidedFlatQuoting = true;
+    } else {
+      this.twoSidedFlatQuoting = true;
+    }
     const startCash = Number(context.config.PAPER_STARTING_CASH);
     this.paperCash = Number.isFinite(startCash) ? startCash : 300;
+  }
+
+  /**
+   * Flat-inventory long-only gate (no NO bid / short YES when flat).
+   * Uses legacyLongOnly OR TWO_SIDED_FLAT_QUOTING=false — does NOT disable
+   * the directional toxic-flow shield (that remains tied to legacyLongOnly).
+   */
+  _longOnlyFlat() {
+    return this.legacyLongOnly === true || this.twoSidedFlatQuoting === false;
+  }
+
+  /**
+   * Market-consensus fair: blend calibrated BS pFair with Kalshi book mid,
+   * clamp |fair − mid| ≤ MAX_FAIR_MID_DEV (unless deep through strike), then
+   * apply POLY_LEAD_WEIGHT × Polymarket lead-lag Δmid capped at ±3¢.
+   */
+  _anchorFairValue({
+    rawProb,
+    kalshiMid = null,
+    polymarketLeadLag = null,
+    spot = null,
+    floorStrike = null,
+  } = {}) {
+    const raw = Number.isFinite(rawProb) ? rawProb : 0.5;
+    const midAnchored = shrinkFairToKalshiMid(raw, kalshiMid, {
+      spot,
+      floorStrike,
+      maxDev: this.maxFairMidDev ?? DEFAULT_MAX_FAIR_MID_DEV,
+      bookMidWeight: this.bookMidWeight ?? DEFAULT_BOOK_MID_WEIGHT,
+    });
+    let polyLeadLagAdj = 0;
+    if (Number.isFinite(polymarketLeadLag)) {
+      const w = this.polyLeadWeight ?? DEFAULT_POLY_LEAD_WEIGHT;
+      const cap = this.maxPolyLeadLag ?? DEFAULT_MAX_POLY_LEAD_LAG;
+      polyLeadLagAdj = Math.max(-cap, Math.min(cap, w * polymarketLeadLag));
+    }
+    const probUp = Math.max(0.001, Math.min(0.999, midAnchored + polyLeadLagAdj));
+    return {
+      probUp,
+      rawProbUp: raw,
+      kalshiShrink: Number.isFinite(kalshiMid) ? midAnchored - raw : 0,
+      polyLeadLagAdj,
+    };
   }
 
   async handleTask(task) {
@@ -159,7 +355,9 @@ class MakerQuoter extends BaseSkill {
   _inv(ticker) {
     let row = this.inventory.get(ticker);
     if (!row) {
-      row = { qty: 0, avgEntry: 0, realizedPnL: 0, cash: 0, closeTime: null };
+      row = {
+        qty: 0, avgEntry: 0, realizedPnL: 0, cash: 0, closeTime: null, openedAt: null,
+      };
       this.inventory.set(ticker, row);
     }
     return row;
@@ -178,15 +376,15 @@ class MakerQuoter extends BaseSkill {
   }
 
   /**
-   * Global inventory for caps — counts only non-expired markets so positions
-   * waiting on Kalshi `finalized` never block the next 15m window.
+   * Global inventory for caps — absolute signed exposure on non-expired markets
+   * so positions waiting on Kalshi `finalized` never block the next 15m window.
    */
   _netInventoryContracts({ includeExpired = false, now = Date.now() } = {}) {
     let net = 0;
     for (const row of this.inventory.values()) {
-      if (!(row.qty > 0)) continue;
+      if (row.qty === 0) continue;
       if (!includeExpired && Number.isFinite(row.closeTime) && row.closeTime <= now) continue;
-      net += row.qty;
+      net += Math.abs(row.qty);
     }
     return net;
   }
@@ -194,7 +392,7 @@ class MakerQuoter extends BaseSkill {
   _expiredPendingCount(now = Date.now()) {
     let n = 0;
     for (const row of this.inventory.values()) {
-      if (row.qty > 0 && Number.isFinite(row.closeTime) && row.closeTime <= now) n += 1;
+      if (row.qty !== 0 && Number.isFinite(row.closeTime) && row.closeTime <= now) n += 1;
     }
     return n;
   }
@@ -209,19 +407,51 @@ class MakerQuoter extends BaseSkill {
     return Math.min(byNotional, byContracts);
   }
 
+  /**
+   * Room to buy YES (increase signed inventory toward +maxPosition).
+   * Closing a short also counts as YES-buy room.
+   */
   _buyRoom(ticker, price) {
     const inv = this._inv(ticker);
     const maxPos = this._maxContractsForPrice(price);
     const perMarketRoom = Math.max(0, maxPos - inv.qty);
     const maxNet = Number(this.context?.config?.MAX_NET_INVENTORY) || 45;
+    // When covering a short, abs exposure falls — don't burn net room on closes.
+    if (inv.qty < 0) {
+      const coverRoom = Math.min(perMarketRoom, -inv.qty);
+      const openLongRoom = Math.max(0, perMarketRoom + inv.qty); // = maxPos after flat
+      const netRoom = Math.max(0, maxNet - this._netInventoryContracts());
+      return coverRoom + Math.min(openLongRoom, netRoom);
+    }
     const netRoom = Math.max(0, maxNet - this._netInventoryContracts());
     return Math.min(perMarketRoom, netRoom);
   }
 
-  _sellRoom(ticker) {
+  /**
+   * Room on the ask / short-YES side:
+   *  - qty > 0: sell YES up to held inventory (reduce long)
+   *  - qty <= 0 (non-legacy): buy NO / short YES up to maxPosition
+   *  - legacyLongOnly: long-only — cannot sell without inventory
+   */
+  _sellRoom(ticker, yesPrice = null) {
     const inv = this._inv(ticker);
-    // Long-only paper inventory: cannot sell more than we hold
-    return Math.max(0, inv.qty);
+    if (this._longOnlyFlat()) {
+      return Math.max(0, inv.qty);
+    }
+    if (inv.qty > 0) {
+      return inv.qty;
+    }
+    const px = Number.isFinite(yesPrice) ? yesPrice : (1 - TICK);
+    const maxPos = this._maxContractsForPrice(Math.max(TICK, Math.min(1 - TICK, px)));
+    const perMarketRoom = Math.max(0, maxPos - Math.abs(inv.qty));
+    const maxNet = Number(this.context?.config?.MAX_NET_INVENTORY) || 45;
+    const netRoom = Math.max(0, maxNet - this._netInventoryContracts());
+    return Math.min(perMarketRoom, netRoom);
+  }
+
+  /** Alias used by quote sizing for clarity */
+  _askRoom(ticker, yesPrice = null) {
+    return this._sellRoom(ticker, yesPrice);
   }
 
   _markMid(ticker) {
@@ -295,10 +525,14 @@ class MakerQuoter extends BaseSkill {
           avgEntry: r.avgEntry,
           realizedPnL: r.realizedPnL,
           closeTime: r.closeTime ?? null,
-          expired: Number.isFinite(r.closeTime) && r.closeTime <= now && r.qty > 0,
+          openedAt: r.openedAt ?? null,
+          expired: Number.isFinite(r.closeTime) && r.closeTime <= now && r.qty !== 0,
         }])
       ),
       paperCash: this.paperCash,
+      openCostBasis: this.openCostBasis(),
+      startingCash: this.startingPaperCash(),
+      cashConservation: this.checkCashConservation(),
       realizedPnL,
       unrealizedPnL,
       totalPnL: realizedPnL + unrealizedPnL,
@@ -473,10 +707,55 @@ class MakerQuoter extends BaseSkill {
     return eventGen > restedAt;
   }
 
-  _clampFillPrice(price) {
+  _clampFillPrice(price, structure = 'tapered_deci_cent') {
     const px = Number(price);
     if (!Number.isFinite(px)) return null;
-    return Math.max(0.01, Math.min(0.99, roundTick(px, TICK)));
+    const { minPrice, maxPrice } = priceBounds(structure);
+    const tick = tickForPrice(px, structure);
+    return Math.max(minPrice, Math.min(maxPrice, roundTick(px, tick)));
+  }
+
+  /**
+   * Clear resting paper quotes without waiting for exchange cancels.
+   * Used when a fresh snapshot / sequence gap / stale book gap arrives so
+   * onBookUpdate cannot match against the pre-gap book.
+   */
+  invalidateRestingQuotes(ticker, reason = 'stale_book_gap') {
+    if (!ticker) return false;
+    const had = this.activeQuotes.has(ticker);
+    if (had) this.activeQuotes.delete(ticker);
+    return had;
+  }
+
+  /**
+   * Active inventory stop-loss: cross the spread when unrealized adverse move
+   * reaches INVENTORY_STOP_LOSS_CENTS/100. Returns flatten result or null.
+   */
+  async _maybeInventoryStopLoss(ticker, { bestBid, bestAsk, inventory, avgEntry, now } = {}) {
+    const cents = this.inventoryStopLossCents;
+    if (!(cents > 0) || inventory === 0) return null;
+    if (!(this.dryRun && this.flattenAllowTaker)) return null;
+    const stop = cents / 100;
+    let hit = false;
+    if (inventory > 0 && Number.isFinite(bestBid) && Number.isFinite(avgEntry)) {
+      hit = (avgEntry - bestBid) >= stop - 1e-12;
+    } else if (inventory < 0 && Number.isFinite(bestAsk) && Number.isFinite(avgEntry)) {
+      hit = (bestAsk - avgEntry) >= stop - 1e-12;
+    }
+    if (!hit) return null;
+    const flat = await this._flattenPaperInventory(ticker, {
+      bestBid,
+      bestAsk,
+      reason: 'inventory_stop_loss',
+    });
+    const until = (now || Date.now()) + (this.stopLossCooldownMs || 0);
+    this._stopLossCooldownByTicker.set(ticker, until);
+    return {
+      quoted: false,
+      reason: 'inventory_stop_loss',
+      ...flat,
+      cooldownUntil: until,
+    };
   }
 
   /**
@@ -530,7 +809,8 @@ class MakerQuoter extends BaseSkill {
       }
     }
 
-    // Resting ask: fill when live best bid crosses through our ask (subsequent event only)
+    // Resting ask: fill when live best bid crosses through our ask (subsequent event only).
+    // Long inventory → sell YES; flat/short → buy NO at (1 - ask) (economically short YES).
     if (
       this._sideFillEligible(q, 'ask', eventGen)
       && Number.isFinite(yesBid) && Number.isFinite(q.ask) && yesBid >= q.ask && q.askRemaining > 0
@@ -538,24 +818,40 @@ class MakerQuoter extends BaseSkill {
       const ahead = Math.max(0, q.askQueue || 0);
       const available = Math.max(0, bidSize - ahead * 0.1);
       const fillPx = this._clampFillPrice(q.ask);
-      const room = this._sellRoom(ticker);
+      const invQty = this._inv(ticker).qty;
+      const asNoBuy = !this._longOnlyFlat() && invQty <= 0;
+      const room = asNoBuy
+        ? this._sellRoom(ticker, fillPx)
+        : Math.max(0, invQty);
       const fillSize = Math.min(q.askRemaining, room, Math.max(0, Math.floor(available || 0)));
       if (fillPx != null && fillSize > 0 && (yesBid > q.ask || available >= 1)) {
-        const fill = this._recordVirtualFill({
-          ticker,
-          side: 'yes',
-          action: 'sell',
-          price: fillPx,
-          size: fillSize,
-          reason: 'bbo_cross_ask',
-          quoteId: q.id,
-          markMid: Number.isFinite(yesBid) && Number.isFinite(yesAsk)
-            ? (yesBid + yesAsk) / 2
-            : yesBid,
-        });
+        const markMid = Number.isFinite(yesBid) && Number.isFinite(yesAsk)
+          ? (yesBid + yesAsk) / 2
+          : yesBid;
+        const fill = asNoBuy
+          ? this._recordVirtualFill({
+            ticker,
+            side: 'no',
+            action: 'buy',
+            price: roundTick(1 - fillPx, TICK),
+            size: fillSize,
+            reason: 'bbo_cross_ask_no',
+            quoteId: q.id,
+            markMid,
+          })
+          : this._recordVirtualFill({
+            ticker,
+            side: 'yes',
+            action: 'sell',
+            price: fillPx,
+            size: fillSize,
+            reason: 'bbo_cross_ask',
+            quoteId: q.id,
+            markMid,
+          });
         if (fill) {
           fills.push(fill);
-          q.askRemaining -= fillSize;
+          q.askRemaining -= fill.size || fillSize;
           if (q.askRemaining <= 0) {
             q.askOrderId = null;
             q.askCooldownUntil = Date.now() + this.fillCooldownMs;
@@ -600,16 +896,26 @@ class MakerQuoter extends BaseSkill {
     }
     if (this._sideFillEligible(q, 'ask', eventGen) && q.askRemaining > 0 && px >= q.ask) {
       const fillPx = this._clampFillPrice(q.ask);
-      const room = this._sellRoom(ticker);
+      const invQty = this._inv(ticker).qty;
+      const asNoBuy = !this._longOnlyFlat() && invQty <= 0;
+      const room = asNoBuy
+        ? this._sellRoom(ticker, fillPx)
+        : Math.max(0, invQty);
       const fillSize = Math.min(q.askRemaining, room, sz);
       if (fillPx != null && fillSize > 0) {
-        const fill = this._recordVirtualFill({
-          ticker, side: 'yes', action: 'sell', price: fillPx, size: fillSize,
-          reason: 'trade_cross_ask', quoteId: q.id, markMid: px,
-        });
+        const fill = asNoBuy
+          ? this._recordVirtualFill({
+            ticker, side: 'no', action: 'buy',
+            price: roundTick(1 - fillPx, TICK), size: fillSize,
+            reason: 'trade_cross_ask_no', quoteId: q.id, markMid: px,
+          })
+          : this._recordVirtualFill({
+            ticker, side: 'yes', action: 'sell', price: fillPx, size: fillSize,
+            reason: 'trade_cross_ask', quoteId: q.id, markMid: px,
+          });
         if (fill) {
           fills.push(fill);
-          q.askRemaining -= fillSize;
+          q.askRemaining -= fill.size || fillSize;
           if (q.askRemaining <= 0) {
             q.askOrderId = null;
             q.askCooldownUntil = Date.now() + this.fillCooldownMs;
@@ -643,8 +949,65 @@ class MakerQuoter extends BaseSkill {
     }
   }
 
+  _markPositionOpened(inv) {
+    if (inv.qty !== 0 && !Number.isFinite(inv.openedAt)) {
+      inv.openedAt = Date.now();
+    }
+    if (inv.qty === 0) inv.openedAt = null;
+  }
+
   /**
-   * Apply average-cost inventory accounting. Returns fill record or null if rejected.
+   * Open cost basis locked in paper inventory (cash already spent).
+   * Long YES: qty * avgYesEntry
+   * Short YES / long NO: |qty| * (1 - avgYesEntry) = |qty| * avgNoEntry
+   */
+  openCostBasis(ticker = null) {
+    let total = 0;
+    const rows = ticker
+      ? [[ticker, this._inv(ticker)]]
+      : [...this.inventory.entries()];
+    for (const [, inv] of rows) {
+      if (!inv || inv.qty === 0 || !Number.isFinite(inv.avgEntry)) continue;
+      if (inv.qty > 0) total += inv.qty * inv.avgEntry;
+      else total += Math.abs(inv.qty) * (1 - inv.avgEntry);
+    }
+    return total;
+  }
+
+  startingPaperCash() {
+    const start = Number(this.context?.config?.PAPER_STARTING_CASH);
+    return Number.isFinite(start) ? start : 300;
+  }
+
+  /**
+   * Cash conservation:
+   *   paperCash + openCostBasis === startingCash + realizedPnL - fees
+   * Returns { ok, left, right, drift } (ok if |drift| <= eps).
+   */
+  checkCashConservation({ fees = 0, eps = 1e-6 } = {}) {
+    const left = this.paperCash + this.openCostBasis();
+    const right = this.startingPaperCash() + this._totalRealized() - (Number(fees) || 0);
+    const drift = left - right;
+    return {
+      ok: Math.abs(drift) <= eps,
+      left,
+      right,
+      drift,
+      paperCash: this.paperCash,
+      openCostBasis: this.openCostBasis(),
+      realizedPnL: this._totalRealized(),
+      fees: Number(fees) || 0,
+    };
+  }
+
+  /**
+   * Apply average-cost signed inventory accounting.
+   * - buy YES: qty↑; covering short sells NO at (1 - yesPx) → cash += (1 - yesPx);
+   *   opening long spends yesPx. Realized on cover: (avgEntry - yesPx) * cover
+   * - sell YES: qty↓ (long only); cash += yesPx; realizes (yesPx - avgEntry) * fill
+   * - buy NO: qty↓ (open/add short); YES-equivalent avgEntry = 1 - noPx;
+   *   cash spends noPx = 1 - yesPx
+   * Returns fill record or null if rejected.
    */
   _recordVirtualFill({ ticker, side, action, price, size, reason, quoteId, markMid }) {
     const qty = Math.floor(Number(size) || 0);
@@ -652,41 +1015,104 @@ class MakerQuoter extends BaseSkill {
     if (!Number.isFinite(px) || qty <= 0) return null;
 
     const inv = this._inv(ticker);
-    let realizedDelta = 0;
+    const sideNorm = String(side || 'yes').toLowerCase();
 
-    if (action === 'buy') {
-      const room = this._buyRoom(ticker, px);
-      const fillQty = Math.min(qty, room);
+    // ---- Buy NO (short YES) ----
+    if (action === 'buy' && sideNorm === 'no') {
+      if (this._longOnlyFlat()) return null;
+      const yesPx = this._clampFillPrice(1 - px) ?? roundTick(1 - px, TICK);
+      const noPx = this._clampFillPrice(px) ?? roundTick(px, TICK);
+      if (!(yesPx > 0) || !(noPx > 0)) return null;
+      // Only open/add short when flat or already short (do not flip long→short here)
+      if (inv.qty > 0) return null;
+      const room = this._sellRoom(ticker, yesPx);
+      let fillQty = Math.min(qty, room);
       if (fillQty <= 0) return null;
-      const cost = fillQty * px;
+      const cost = fillQty * noPx;
       if (cost > this.paperCash + 1e-9) {
-        const affordable = Math.floor(this.paperCash / Math.max(px, TICK));
+        const affordable = Math.floor(this.paperCash / Math.max(noPx, TICK));
         if (affordable <= 0) return null;
-        return this._recordVirtualFill({
-          ticker, side, action, price: px, size: Math.min(fillQty, affordable),
-          reason, quoteId, markMid,
-        });
+        fillQty = Math.min(fillQty, affordable);
       }
-      const newQty = inv.qty + fillQty;
-      inv.avgEntry = newQty > 0
-        ? ((inv.avgEntry * inv.qty) + (px * fillQty)) / newQty
+      const absOld = Math.abs(inv.qty);
+      const absNew = absOld + fillQty;
+      inv.avgEntry = absNew > 0
+        ? ((inv.avgEntry * absOld) + (yesPx * fillQty)) / absNew
         : 0;
-      inv.qty = newQty;
-      this.paperCash -= cost;
-      inv.cash -= cost;
-
-      const fill = this._emitFill({
-        ticker, side, action, price: px, size: fillQty, pnl: 0,
+      inv.qty -= fillQty;
+      this.paperCash -= fillQty * noPx;
+      inv.cash -= fillQty * noPx;
+      this._markPositionOpened(inv);
+      return this._emitFill({
+        ticker, side: 'no', action: 'buy', price: noPx, size: fillQty, pnl: 0,
         realizedDelta: 0, quoteId, reason, markMid,
+        yesPrice: yesPx,
       });
-      return fill;
     }
 
+    // ---- Buy YES ----
+    if (action === 'buy' && sideNorm === 'yes') {
+      const room = this._buyRoom(ticker, px);
+      let fillQty = Math.min(qty, room);
+      if (fillQty <= 0) return null;
+
+      // Covering a short returns (1 - yesPx) cash (sell NO); only the long-open
+      // remainder spends yesPx. Do not require yesPx capital for the cover leg.
+      const coverPreview = inv.qty < 0 ? Math.min(fillQty, -inv.qty) : 0;
+      const openLongPreview = fillQty - coverPreview;
+      const cost = openLongPreview * px;
+      if (cost > this.paperCash + 1e-9) {
+        const affordable = Math.floor(this.paperCash / Math.max(px, TICK));
+        if (affordable <= 0 && coverPreview <= 0) return null;
+        // Keep full cover; shrink only the long-open remainder
+        fillQty = coverPreview + Math.min(openLongPreview, Math.max(0, affordable));
+        if (fillQty <= 0) return null;
+      }
+
+      let realizedDelta = 0;
+      let remaining = fillQty;
+      let covered = 0;
+      // Cover short first: realize (avgEntry - yesPx) per contract.
+      // Cash: credit (1 - yesPx) = sell NO / redeem YES+NO pair net of buy.
+      if (inv.qty < 0 && remaining > 0) {
+        const cover = Math.min(remaining, -inv.qty);
+        realizedDelta += (inv.avgEntry - px) * cover;
+        inv.qty += cover;
+        remaining -= cover;
+        covered = cover;
+        if (inv.qty === 0) inv.avgEntry = 0;
+        const credit = cover * (1 - px);
+        this.paperCash += credit;
+        inv.cash += credit;
+      }
+      // Open / add long with any remainder
+      if (remaining > 0) {
+        const newQty = inv.qty + remaining;
+        inv.avgEntry = newQty > 0
+          ? ((inv.avgEntry * inv.qty) + (px * remaining)) / newQty
+          : 0;
+        inv.qty = newQty;
+        this.paperCash -= remaining * px;
+        inv.cash -= remaining * px;
+      }
+      if (realizedDelta !== 0) {
+        inv.realizedPnL += realizedDelta;
+        this.metrics.realizedPnL += realizedDelta;
+      }
+      this._markPositionOpened(inv);
+      return this._emitFill({
+        ticker, side: 'yes', action: 'buy', price: px, size: fillQty,
+        pnl: realizedDelta, realizedDelta, quoteId, reason, markMid,
+        covered,
+      });
+    }
+
+    // ---- Sell YES (reduce long only; never opens a short) ----
     if (action === 'sell') {
-      const room = this._sellRoom(ticker);
+      const room = Math.max(0, inv.qty); // cannot sell more YES than held
       const fillQty = Math.min(qty, room);
       if (fillQty <= 0) return null;
-      realizedDelta = (px - inv.avgEntry) * fillQty;
+      const realizedDelta = (px - inv.avgEntry) * fillQty;
       inv.qty -= fillQty;
       if (inv.qty <= 0) {
         inv.qty = 0;
@@ -696,9 +1122,10 @@ class MakerQuoter extends BaseSkill {
       this.metrics.realizedPnL += realizedDelta;
       this.paperCash += fillQty * px;
       inv.cash += fillQty * px;
+      this._markPositionOpened(inv);
 
       return this._emitFill({
-        ticker, side, action, price: px, size: fillQty, pnl: realizedDelta,
+        ticker, side: 'yes', action: 'sell', price: px, size: fillQty, pnl: realizedDelta,
         realizedDelta, quoteId, reason, markMid,
       });
     }
@@ -774,6 +1201,9 @@ class MakerQuoter extends BaseSkill {
 
   /**
    * Settle paper inventory at expiry (0 or 1) against Kalshi result / BRTI outcome.
+   * Long YES (qty>0): pays $1 if yes else $0.
+   * Short YES / long NO (qty<0): pays $1 per |qty| if no else $0.
+   * Realized PnL = (settle - avgEntry) * qty for both signs.
    */
   settlePaper({ ticker, settlementPrice, result = null }) {
     const settle = Number(settlementPrice);
@@ -789,13 +1219,16 @@ class MakerQuoter extends BaseSkill {
       }
       return { settled: true, pnl: 0, qty: 0 };
     }
-    const pnl = (settle - inv.avgEntry) * inv.qty;
+    const qty = inv.qty;
+    const absQ = Math.abs(qty);
+    const pnl = (settle - inv.avgEntry) * qty;
     inv.realizedPnL += pnl;
     this.metrics.realizedPnL += pnl;
-    this.paperCash += settle * inv.qty;
-    const qty = inv.qty;
+    // Long YES: credit settle; short YES/long NO: credit (1 - settle)
+    this.paperCash += (qty > 0 ? settle : (1 - settle)) * absQ;
     inv.qty = 0;
     inv.avgEntry = 0;
+    inv.openedAt = null;
     this.activeQuotes.delete(ticker);
     if (this.tradingStore) {
       try { this.tradingStore.removePaperQuote(`paper-${ticker}`); } catch (_) { /* ignore */ }
@@ -808,10 +1241,10 @@ class MakerQuoter extends BaseSkill {
       this.tradingStore.recordPaperFill({
         mode: 'DRY_RUN',
         ticker,
-        side: 'yes',
+        side: qty > 0 ? 'yes' : 'no',
         action: 'settle',
         price: settle,
-        size: qty,
+        size: absQ,
         pnl,
         reason,
         filledAt: Date.now(),
@@ -849,7 +1282,7 @@ class MakerQuoter extends BaseSkill {
     let settled = 0;
 
     for (const [ticker, inv] of [...this.inventory.entries()]) {
-      if (!(inv.qty > 0)) continue;
+      if (inv.qty === 0) continue;
       const closeTime = inv.closeTime;
       const expired = Number.isFinite(closeTime) && closeTime <= now;
       if (!expired) continue;
@@ -878,7 +1311,7 @@ class MakerQuoter extends BaseSkill {
         }
         const settlementPrice = result === 'yes' ? 1 : 0;
         const out = this.settlePaper({ ticker, settlementPrice, result });
-        if (out.settled && out.qty > 0) settled += 1;
+        if (out.settled && out.qty !== 0) settled += 1;
         results.push({ ticker, ...out });
       } catch (err) {
         results.push({ ticker, settled: false, reason: err.message });
@@ -894,53 +1327,104 @@ class MakerQuoter extends BaseSkill {
   }
 
   /**
-   * DRY_RUN pre-close flatten: taker exit at bestBid minus estimated fee.
+   * DRY_RUN pre-close flatten — immediate taker cross against BBO:
+   *  - qty > 0: sell YES at bestBid
+   *  - qty < 0: buy YES at bestAsk (≡ sell NO at 1 - bestAsk)
+   * Goes through `_recordVirtualFill` / `_emitFill` so replay fillEvents,
+   * flattenPnl, and cash conservation all see the fill.
    */
-  async _flattenPaperInventory(ticker, { bestBid, reason = 'pre_close_flatten' } = {}) {
+  async _flattenPaperInventory(ticker, {
+    bestBid,
+    bestAsk,
+    reason = 'pre_close_flatten',
+  } = {}) {
     const inv = this._inv(ticker);
-    if (!(inv.qty > 0)) {
+    if (inv.qty === 0) {
       await this.cancelQuotes(ticker);
-      return { flattened: true, qty: 0, reason: 'already_flat' };
+      return { flattened: true, qty: 0, reason: 'already_flat', pnl: 0 };
     }
-    const px = Number(bestBid);
-    if (!Number.isFinite(px) || px < 0.01) {
-      return { flattened: false, qty: inv.qty, reason: 'no_bid' };
-    }
-    const qty = inv.qty;
     const feeRate = this.context?.config?.KALSHI_TAKER_FEE_RATE ?? 0.07;
-    const fee = estimateTakerFeeDollars(px, qty, feeRate, 1);
-    const feeSafe = Number.isFinite(fee) ? fee : 0;
-    const realizedDelta = (px - inv.avgEntry) * qty - feeSafe;
-    inv.realizedPnL += realizedDelta;
-    this.metrics.realizedPnL += realizedDelta;
-    this.paperCash += qty * px - feeSafe;
-    inv.cash += qty * px - feeSafe;
-    inv.qty = 0;
-    inv.avgEntry = 0;
-    this.metrics.virtualFills += 1;
-    this.metrics.lastChangeAt = Date.now();
-    await this.cancelQuotes(ticker);
-    if (this.tradingStore) {
-      this.tradingStore.recordPaperFill({
-        mode: 'DRY_RUN',
+
+    if (inv.qty > 0) {
+      const px = Number(bestBid);
+      if (!Number.isFinite(px) || px < MIN_TAPERED_PRICE) {
+        return { flattened: false, qty: inv.qty, reason: 'no_bid', pnl: 0 };
+      }
+      const qty = inv.qty;
+      const fee = estimateTakerFeeDollars(px, qty, feeRate, 1);
+      const feeSafe = Number.isFinite(fee) ? fee : 0;
+      const fill = this._recordVirtualFill({
         ticker,
         side: 'yes',
         action: 'sell',
         price: px,
         size: qty,
-        pnl: realizedDelta,
         reason,
-        filledAt: Date.now(),
+        markMid: px,
       });
+      if (!fill) {
+        return { flattened: false, qty: inv.qty, reason: 'fill_rejected', pnl: 0 };
+      }
+      if (feeSafe > 0) {
+        this.paperCash -= feeSafe;
+        inv.cash -= feeSafe;
+        inv.realizedPnL -= feeSafe;
+        this.metrics.realizedPnL -= feeSafe;
+        fill.pnl = (Number(fill.pnl) || 0) - feeSafe;
+      }
+      fill.fee = feeSafe;
+      await this.cancelQuotes(ticker);
+      this._maybeSummaryLog('pre_close_flatten');
+      return {
+        flattened: true,
+        qty,
+        price: px,
+        fee: feeSafe,
+        pnl: fill.pnl,
+        reason,
+        fill,
+      };
     }
+
+    // Short YES / long NO: cover at bestAsk via buy-YES (cash credits 1 - yesPx)
+    const px = Number(bestAsk);
+    if (!Number.isFinite(px) || px > MAX_TAPERED_PRICE || px < MIN_TAPERED_PRICE) {
+      return { flattened: false, qty: inv.qty, reason: 'no_ask', pnl: 0 };
+    }
+    const absQ = Math.abs(inv.qty);
+    const fee = estimateTakerFeeDollars(px, absQ, feeRate, 1);
+    const feeSafe = Number.isFinite(fee) ? fee : 0;
+    const signedQty = inv.qty;
+    const fill = this._recordVirtualFill({
+      ticker,
+      side: 'yes',
+      action: 'buy',
+      price: px,
+      size: absQ,
+      reason,
+      markMid: px,
+    });
+    if (!fill) {
+      return { flattened: false, qty: inv.qty, reason: 'fill_rejected', pnl: 0 };
+    }
+    if (feeSafe > 0) {
+      this.paperCash -= feeSafe;
+      inv.cash -= feeSafe;
+      inv.realizedPnL -= feeSafe;
+      this.metrics.realizedPnL -= feeSafe;
+      fill.pnl = (Number(fill.pnl) || 0) - feeSafe;
+    }
+    fill.fee = feeSafe;
+    await this.cancelQuotes(ticker);
     this._maybeSummaryLog('pre_close_flatten');
     return {
       flattened: true,
-      qty,
+      qty: signedQty,
       price: px,
       fee: feeSafe,
-      pnl: realizedDelta,
+      pnl: fill.pnl,
       reason,
+      fill,
     };
   }
 
@@ -985,6 +1469,85 @@ class MakerQuoter extends BaseSkill {
     return q;
   }
 
+  /**
+   * Volatility-scaled half-spread: widen when short-term BTC vol is elevated.
+   */
+  _scaledHalfSpread(now = Date.now()) {
+    const base = this.baseHalfSpread || this.delta || DEFAULT_BASE_HALF_SPREAD;
+    const maxSpread = this.maxHalfSpread || DEFAULT_MAX_HALF_SPREAD;
+    const volBps = this.toxic?.realizedVolBps?.(this.toxicMomentumMs, now) || 0;
+    const ref = this.volScaleRefBps || DEFAULT_VOL_SCALE_REF_BPS;
+    const scale = 1 + Math.max(0, volBps / ref);
+    return Math.min(maxSpread, Math.max(base, base * scale));
+  }
+
+  /**
+   * Anti-panic-dump exit guard: within EXIT_PROTECT_SECS of entry, do not let
+   * inventory skew slash the exit quote through avgEntry ± EXIT_PROTECT_MIN_EDGE
+   * unless hard stop-loss fires.
+   *
+   * Disabled entirely during the pre-close window (secsToClose <= NO_NEW_INVENTORY_SECS)
+   * so both long and short inventory can always exit at BBO before expiry.
+   *
+   * Stop-loss signs (YES-equivalent avgEntry):
+   *  - qty > 0 (long YES): adverse when fair falls (avgEntry - pFair >= stop)
+   *  - qty < 0 (short YES): adverse when fair rises (pFair - avgEntry >= stop)
+   */
+  _applyExitProtect({
+    bid,
+    ask,
+    inventory,
+    avgEntry,
+    openedAt,
+    pFair,
+    secondsUntilClose,
+    tick = TICK,
+    now = Date.now(),
+  }) {
+    let outBid = bid;
+    let outAsk = ask;
+    let protectedSide = null;
+    if (!Number.isFinite(avgEntry) || avgEntry <= 0 || inventory === 0) {
+      return { bid: outBid, ask: outAsk, protectedSide };
+    }
+    if (!(this.exitProtectSecs > 0) || !Number.isFinite(openedAt)) {
+      return { bid: outBid, ask: outAsk, protectedSide };
+    }
+    const ageSec = (now - openedAt) / 1000;
+    if (ageSec > this.exitProtectSecs) {
+      return { bid: outBid, ask: outAsk, protectedSide };
+    }
+    // Pre-close: disable soft guard so flatten / one-sided unwind can hit BBO
+    if (Number.isFinite(secondsUntilClose) && secondsUntilClose <= this.noNewInventorySecs) {
+      return { bid: outBid, ask: outAsk, protectedSide, disabled: 'pre_close' };
+    }
+
+    const stop = this.stopLossCents || DEFAULT_STOP_LOSS_CENTS;
+    const edge = this.exitProtectMinEdge || DEFAULT_EXIT_PROTECT_MIN_EDGE;
+
+    if (inventory > 0) {
+      const adverse = Number.isFinite(pFair) && (avgEntry - pFair) >= stop;
+      if (!adverse && Number.isFinite(outAsk)) {
+        const floorAsk = roundTick(avgEntry + edge, tick);
+        if (outAsk < floorAsk - 1e-12) {
+          outAsk = floorAsk;
+          protectedSide = 'ask';
+        }
+      }
+    } else if (inventory < 0) {
+      // Short YES loses when YES price rises
+      const adverse = Number.isFinite(pFair) && (pFair - avgEntry) >= stop;
+      if (!adverse && Number.isFinite(outBid)) {
+        const capBid = roundTick(avgEntry - edge, tick);
+        if (outBid > capBid + 1e-12) {
+          outBid = capBid;
+          protectedSide = 'bid';
+        }
+      }
+    }
+    return { bid: outBid, ask: outAsk, protectedSide };
+  }
+
   async quoteMarket({ ticker }) {
     if (!this.enabled || !ticker) return { quoted: false };
     const now = Date.now();
@@ -996,47 +1559,86 @@ class MakerQuoter extends BaseSkill {
     this.dryRun = !orderExecutor?.canSubmitLive?.();
 
     const state = this.context.registry.get('state-manager').botState;
-    const market = state.activeMarkets.find((m) => m.ticker === ticker);
-    if (!market) return { quoted: false, reason: 'no_market' };
-
-    this._touchCloseTime(ticker, market.closeTime);
-
-    const timeRemainingMs = market.closeTime - now;
-    const secondsUntilClose = timeRemainingMs / 1000;
-    const noNewSecs = this.noNewInventorySecs;
-    const flattenSecs = this.flattenSecs;
-
     const kalshi = this.context.registry.get('kalshi-market-data');
     const bookQuotes = kalshi.getWs?.()?.getQuotes?.(ticker);
-    const bestBid = bookQuotes?.yesBid?.price ?? market.yesBid;
-    const bestAsk = bookQuotes?.yesAsk?.price ?? market.yesAsk;
+    const invRow = this._inv(ticker);
     const inventory = this._liveInventory(ticker, state);
 
-    // Flatten window: actively exit remaining inventory (DRY_RUN taker at bestBid)
+    // Resolve close time even if market row briefly drops out of activeMarkets
+    const market = state.activeMarkets.find((m) => m.ticker === ticker);
+    const closeTime = market?.closeTime
+      ?? invRow.closeTime
+      ?? null;
+    if (Number.isFinite(closeTime)) this._touchCloseTime(ticker, closeTime);
+
+    const bestBid = bookQuotes?.yesBid?.price ?? market?.yesBid;
+    const bestAsk = bookQuotes?.yesAsk?.price ?? market?.yesAsk;
+    const noNewSecs = this.noNewInventorySecs;
+    const flattenSecs = this.flattenSecs;
+    const secondsUntilClose = Number.isFinite(closeTime)
+      ? (closeTime - now) / 1000
+      : Infinity;
+
+    // Active inventory stop-loss: cross the spread before the book pins.
+    // Only outside the hard flatten window (inside it, pre_close_flatten owns exits).
+    if (inventory !== 0 && secondsUntilClose > flattenSecs) {
+      const stopResult = await this._maybeInventoryStopLoss(ticker, {
+        bestBid,
+        bestAsk,
+        inventory,
+        avgEntry: invRow.avgEntry,
+        now,
+      });
+      if (stopResult) return stopResult;
+    }
+
+    // Flatten window: actively exit remaining signed inventory (long AND short).
+    // Runs even if the market row is missing from activeMarkets, as long as we
+    // have a closeTime + BBO — prevents expiry traps after quiet books.
     if (secondsUntilClose <= flattenSecs) {
-      if (inventory > 0) {
+      if (inventory !== 0) {
         if (this.dryRun && this.flattenAllowTaker) {
-          const flat = await this._flattenPaperInventory(ticker, { bestBid });
+          const flat = await this._flattenPaperInventory(ticker, {
+            bestBid,
+            bestAsk,
+            reason: 'pre_close_flatten',
+          });
           return {
             quoted: false,
             reason: 'pre_close_flatten',
             ...flat,
           };
         }
-        // Live / taker-disabled: fall through to aggressive ask-only unwind below
+        // Live / taker-disabled: need market row to continue one-sided quoting
+        if (!market) return { quoted: false, reason: 'pre_close_no_market' };
       } else {
         await this.cancelQuotes(ticker);
         return { quoted: false, reason: 'pre_close_flat' };
       }
     }
 
-    // No-new-inventory window: stop YES bids; ask-only when holding
-    if (secondsUntilClose <= noNewSecs && inventory <= 0) {
+    if (!market) return { quoted: false, reason: 'no_market' };
+
+    const timeRemainingMs = market.closeTime - now;
+
+    // Stop-loss re-entry cooldown: no new opening quotes on this ticker
+    if (inventory === 0) {
+      const coolUntil = this._stopLossCooldownByTicker.get(ticker) || 0;
+      if (now < coolUntil) {
+        await this.cancelQuotes(ticker);
+        return { quoted: false, reason: 'stop_loss_cooldown' };
+      }
+    }
+
+    // NEW_ENTRY_CUTOFF_SEC / no-new-inventory: block inventory-increasing quotes
+    // qty===0 → stop; qty>0 → ask-only (sell YES); qty<0 → bid-only (buy YES)
+    if (secondsUntilClose <= noNewSecs && inventory === 0) {
       await this.cancelQuotes(ticker);
       return { quoted: false, reason: 'pre_close_no_inventory' };
     }
 
     const askOnly = secondsUntilClose <= noNewSecs && inventory > 0;
+    const bidOnly = secondsUntilClose <= noNewSecs && inventory < 0;
 
     const floorStrike = state.marketOpenPrices[ticker] || market.floorStrike;
     const spot = state.btcPrice?.coinbase || state.btcPrice?.binance;
@@ -1058,30 +1660,63 @@ class MakerQuoter extends BaseSkill {
       ? kalshi.getBrtiWindow().count(market.closeTime, 60)
       : 0;
 
+    // Slot duration: never pass NaN into fairProbUp (returns pinned 0.5)
+    let totalDurationMs = Number(market.closeTime) - Number(market.openTime);
+    if (!Number.isFinite(totalDurationMs) || totalDurationMs <= 0) {
+      totalDurationMs = Number(this.context?.config?.SLOT_DURATION) * 1000
+        || DEFAULT_SLOT_DURATION_MS;
+    }
+
     const probModel = this.context.registry.get('probability-model');
-    const fair = probModel.calculateImpliedProbability(
+    const fairRaw = probModel.calculateImpliedProbability(
       spot,
       floorStrike,
       timeRemainingMs,
-      market.closeTime - market.openTime,
+      totalDurationMs,
       this.context.registry.get('binance-price-feed').getFeed(),
       observed,
-      { kalshiMid, polymarketLeadLag }
+      // Pass null anchors so MakerQuoter owns consensus blend (avoids double-shrink)
+      { kalshiMid: null, polymarketLeadLag: null }
     );
+    const rawProbUp = Number.isFinite(fairRaw?.rawProbUp)
+      ? fairRaw.rawProbUp
+      : (Number.isFinite(fairRaw?.probUp) ? fairRaw.probUp : 0.5);
+    const anchored = this._anchorFairValue({
+      rawProb: rawProbUp,
+      kalshiMid,
+      polymarketLeadLag,
+      spot,
+      floorStrike,
+    });
+    const fair = {
+      ...fairRaw,
+      probUp: anchored.probUp,
+      rawProbUp,
+      kalshiShrink: anchored.kalshiShrink,
+      polyLeadLagAdj: anchored.polyLeadLagAdj,
+    };
 
     const tau = effectiveTau(timeRemainingMs / 1000, { observedPrints: observed }) / 900;
     const sigmaP = Math.max(0.02, Math.min(0.5, fair.remainingSigma * 10 || 0.05));
-    const tick = market.priceLevelStructure === 'tapered_deci_cent' ? 0.01 : 0.01;
+    const structure = market.priceLevelStructure || 'tapered_deci_cent';
+    const bounds = priceBounds(structure);
+    const tick = tickForPrice(fair.probUp, structure);
+    const halfSpread = this._scaledHalfSpread(now);
 
+    const preCloseSkew = askOnly || bidOnly;
     const rawQuotes = quotePrices({
       pFair: fair.probUp,
       inventory,
-      // Boost inventory skew in the pre-close ask-only window
-      gamma: askOnly ? this.gamma * (1 + Math.min(3, (noNewSecs - secondsUntilClose) / Math.max(1, noNewSecs))) : this.gamma,
+      // Boost inventory skew in the pre-close one-sided window
+      gamma: preCloseSkew
+        ? this.gamma * (1 + Math.min(3, (noNewSecs - secondsUntilClose) / Math.max(1, noNewSecs)))
+        : this.gamma,
       sigmaP,
-      tau: Math.max(tau, askOnly ? 0.05 : 0.01),
-      delta: this.delta,
+      tau: Math.max(tau, preCloseSkew ? 0.05 : 0.01),
+      delta: halfSpread,
       tick,
+      minPrice: bounds.minPrice,
+      maxPrice: bounds.maxPrice,
     });
 
     if (askOnly) {
@@ -1095,15 +1730,66 @@ class MakerQuoter extends BaseSkill {
         rawQuotes.ask = roundTick(floorAsk, tick);
       }
       rawQuotes.bid = null;
+    } else if (bidOnly) {
+      const span = Math.max(1, noNewSecs - flattenSecs);
+      const urgency = Math.min(1, Math.max(0, (noNewSecs - secondsUntilClose) / span));
+      const ceilBid = Number.isFinite(bestAsk) ? bestAsk - tick : (1 - tick);
+      if (Number.isFinite(rawQuotes.bid)) {
+        rawQuotes.bid = roundTick(rawQuotes.bid * (1 - urgency) + ceilBid * urgency, tick);
+      } else {
+        rawQuotes.bid = roundTick(ceilBid, tick);
+      }
+      rawQuotes.ask = null;
     }
+
+    // Directional toxic-flow shield (spot micro-momentum + Poly WS lead-lag)
+    const shield = this.legacyLongOnly
+      ? { direction: null, suppressBid: false, suppressAsk: false, spotReturnBps: 0, leadLagDelta: polymarketLeadLag }
+      : this.toxic.directionalShield({
+        leadLagDelta: polymarketLeadLag,
+        toxicMomentumBps: this.toxicMomentumBps,
+        toxicPolyDelta: this.toxicPolyDelta,
+        lookbackMs: this.toxicMomentumMs,
+        nowTs: now,
+      });
+    if (shield.suppressBid && !askOnly) {
+      rawQuotes.bid = null;
+    }
+    if (shield.suppressAsk && !bidOnly) {
+      rawQuotes.ask = null;
+    }
+    // Optional: shade ask down when long + downward flow (faster exit)
+    if (shield.direction === 'down' && inventory > 0 && Number.isFinite(rawQuotes.ask)) {
+      rawQuotes.ask = roundTick(Math.max(tick, rawQuotes.ask - tick), tick);
+    }
+    if (shield.direction === 'up' && inventory < 0 && Number.isFinite(rawQuotes.bid)) {
+      rawQuotes.bid = roundTick(Math.min(1 - tick, rawQuotes.bid + tick), tick);
+    }
+
+    // Anti-panic-dump exit guard (before post_only clamp)
+    const protectedQuotes = this._applyExitProtect({
+      bid: rawQuotes.bid,
+      ask: rawQuotes.ask,
+      inventory,
+      avgEntry: invRow.avgEntry,
+      openedAt: invRow.openedAt,
+      pFair: fair.probUp,
+      secondsUntilClose,
+      tick,
+      now,
+    });
+    rawQuotes.bid = protectedQuotes.bid;
+    rawQuotes.ask = protectedQuotes.ask;
 
     // Strict post_only: never cross the live Kalshi BBO (live + DRY_RUN)
     const clamped = clampPostOnlyQuotes({
       bid: askOnly ? null : rawQuotes.bid,
-      ask: rawQuotes.ask,
+      ask: bidOnly ? null : rawQuotes.ask,
       bestBid,
       bestAsk,
       tick,
+      minPrice: bounds.minPrice,
+      maxPrice: bounds.maxPrice,
     });
     if (clamped.bid == null && clamped.ask == null) {
       await this.cancelQuotes(ticker);
@@ -1113,6 +1799,7 @@ class MakerQuoter extends BaseSkill {
         bestBid,
         bestAsk,
         fair: fair.probUp,
+        shield,
       };
     }
 
@@ -1123,16 +1810,30 @@ class MakerQuoter extends BaseSkill {
       bidRejected: clamped.bidRejected,
       askRejected: clamped.askRejected,
       postOnlyReason: clamped.reason,
+      halfSpread,
+      shield,
+      exitProtect: protectedQuotes.protectedSide,
     };
 
     const existing = this.activeQuotes.get(ticker);
-    // Entering ask-only: clear any resting bid before treating quotes as unchanged
+    // Entering one-sided pre-close: clear the blocked side
     if (this.dryRun && existing && askOnly && (existing.bid != null || existing.bidRemaining > 0)) {
       existing.bid = null;
       existing.bidRemaining = 0;
       existing.bidSize = 0;
       existing.bidOrderId = null;
       existing.askOnly = true;
+      existing.bidOnly = false;
+      existing.closeTime = market.closeTime;
+      if (this.tradingStore) this.tradingStore.savePaperQuote({ ...existing, mode: 'DRY_RUN' });
+    }
+    if (this.dryRun && existing && bidOnly && (existing.ask != null || existing.askRemaining > 0)) {
+      existing.ask = null;
+      existing.askRemaining = 0;
+      existing.askSize = 0;
+      existing.askOrderId = null;
+      existing.bidOnly = true;
+      existing.askOnly = false;
       existing.closeTime = market.closeTime;
       if (this.tradingStore) this.tradingStore.savePaperQuote({ ...existing, mode: 'DRY_RUN' });
     }
@@ -1149,11 +1850,20 @@ class MakerQuoter extends BaseSkill {
       existing.inventory = inventory;
       existing.closeTime = market.closeTime;
       existing.askOnly = Boolean(askOnly);
+      existing.bidOnly = Boolean(bidOnly);
       existing.quoteCycle = this.metrics.quoteCycles;
       // Replenish a fully-filled side only after cooldown + inventory room
       if (quotes.bid != null && !askOnly) this._maybeReplenishSide(existing, 'bid', quotes.bid, tick);
-      if (quotes.ask != null) this._maybeReplenishSide(existing, 'ask', quotes.ask, tick);
-      return { quoted: true, unchanged: true, dryRun: true, quotes, askOnly: Boolean(askOnly) };
+      if (quotes.ask != null && !bidOnly) this._maybeReplenishSide(existing, 'ask', quotes.ask, tick);
+      return {
+        quoted: true,
+        unchanged: true,
+        dryRun: true,
+        quotes,
+        askOnly: Boolean(askOnly),
+        bidOnly: Boolean(bidOnly),
+        shield,
+      };
     }
 
     // Price moved ≥1 tick on at least one side — cancel/repost only moved sides in paper
@@ -1185,6 +1895,7 @@ class MakerQuoter extends BaseSkill {
       existing.inventory = inventory;
       existing.closeTime = market.closeTime;
       existing.askOnly = Boolean(askOnly);
+      existing.bidOnly = Boolean(bidOnly);
       existing.updatedAt = Date.now();
       existing.quoteCycle = this.metrics.quoteCycles;
       if (changed) {
@@ -1201,6 +1912,8 @@ class MakerQuoter extends BaseSkill {
         fair: fair.probUp,
         inventory,
         askOnly: Boolean(askOnly),
+        bidOnly: Boolean(bidOnly),
+        shield,
       };
     }
 
@@ -1218,12 +1931,12 @@ class MakerQuoter extends BaseSkill {
     const askSize = liveAsk != null
       ? Math.min(
         this._maxContractsForPrice(liveAsk),
-        Math.max(1, this._sellRoom(ticker))
+        Math.max(this._longOnlyFlat() ? 0 : 1, this._sellRoom(ticker, liveAsk))
       )
       : 0;
-    // For initial paper ask with zero inventory, rest size 0 (no phantom short)
+    // Two-sided when flat: paper ask size uses short-YES / NO-buy room
     const paperAskSize = this.dryRun
-      ? (liveAsk != null ? this._sellRoom(ticker) : 0)
+      ? (liveAsk != null ? this._sellRoom(ticker, liveAsk) : 0)
       : askSize;
     const paperBidSize = this.dryRun
       ? (liveBid != null
@@ -1232,10 +1945,10 @@ class MakerQuoter extends BaseSkill {
       : bidSize;
 
     if (this.dryRun && paperBidSize <= 0 && paperAskSize <= 0) {
-      return { quoted: false, reason: 'no_inventory_room' };
+      return { quoted: false, reason: 'no_inventory_room', shield };
     }
     if (!this.dryRun && bidSize <= 0 && askSize <= 0) {
-      return { quoted: false, reason: 'post_only_no_size' };
+      return { quoted: false, reason: 'post_only_no_size', shield };
     }
 
     const client = kalshi.getClient();
@@ -1252,11 +1965,14 @@ class MakerQuoter extends BaseSkill {
       postOnly: true,
       timeInForce: 'good_till_canceled',
     }) : null;
+    // LIVE ask when flat/short: post NO bid at (1 - ask) — economically short YES.
+    // When long: sell YES at ask. Paper path tracks YES-ask price and fills as NO when flat.
+    const askIsNoBid = !this._longOnlyFlat() && inventory <= 0 && liveAsk != null;
     const askIntent = liveAsk != null ? buildCreateOrderV2({
       ticker,
-      outcomeSide: 'yes',
-      action: 'sell',
-      priceDecimal: liveAsk,
+      outcomeSide: askIsNoBid ? 'no' : 'yes',
+      action: askIsNoBid ? 'buy' : 'sell',
+      priceDecimal: askIsNoBid ? roundTick(1 - liveAsk, tick) : liveAsk,
       count: this.dryRun ? Math.max(1, paperAskSize || 1) : Math.max(1, askSize || size),
       clientOrderId: `maker-ask-${Date.now()}`,
       postOnly: true,
@@ -1306,6 +2022,8 @@ class MakerQuoter extends BaseSkill {
         mode: 'DRY_RUN',
         status: 'resting',
         askOnly: Boolean(askOnly),
+        bidOnly: Boolean(bidOnly),
+        askIsNoBid: Boolean(askIsNoBid),
       };
       this.activeQuotes.set(ticker, quoteState);
       this.metrics.quotesPlaced += 1;
@@ -1334,14 +2052,14 @@ class MakerQuoter extends BaseSkill {
             orderId: quoteState.askOrderId,
             clientOrderId: askIntent.client_order_id,
             ticker,
-            side: 'yes',
-            action: 'sell',
-            priceDecimal: liveAsk,
+            side: askIsNoBid ? 'no' : 'yes',
+            action: askIsNoBid ? 'buy' : 'sell',
+            priceDecimal: askIsNoBid ? roundTick(1 - liveAsk, tick) : liveAsk,
             contracts: paperAskSize,
             status: 'resting',
             postOnly: true,
             mode: 'DRY_RUN',
-            signalType: 'maker_ask',
+            signalType: askIsNoBid ? 'maker_no_bid' : 'maker_ask',
             closeTime: market.closeTime,
           });
         }
@@ -1355,6 +2073,8 @@ class MakerQuoter extends BaseSkill {
         fair: fair.probUp,
         inventory,
         askOnly: Boolean(askOnly),
+        bidOnly: Boolean(bidOnly),
+        shield,
       };
     } catch (err) {
       await this.cancelQuotes(ticker);
@@ -1369,7 +2089,9 @@ class MakerQuoter extends BaseSkill {
     if (quote[remainingKey] > 0) return false;
     if ((quote[cooldownKey] || 0) > Date.now()) return false;
     if (!Number.isFinite(price)) return false;
-    const room = isBid ? this._buyRoom(quote.ticker, price) : this._sellRoom(quote.ticker);
+    const room = isBid
+      ? this._buyRoom(quote.ticker, price)
+      : this._sellRoom(quote.ticker, price);
     if (room <= 0) return false;
     this._repostSide(quote, side, price, null);
     return true;
@@ -1380,7 +2102,7 @@ class MakerQuoter extends BaseSkill {
     if (!Number.isFinite(price)) return;
     const room = isBid
       ? this._buyRoom(quote.ticker, price)
-      : this._sellRoom(quote.ticker);
+      : this._sellRoom(quote.ticker, price);
     const size = Math.min(this._maxContractsForPrice(price), room);
     const restGen = this._marketEventGeneration;
     if (isBid) {
@@ -1401,6 +2123,7 @@ class MakerQuoter extends BaseSkill {
       quote.askRestGeneration = restGen;
       quote.askCooldownUntil = 0;
       quote.askOrderId = size > 0 ? `dry-maker-ask-${Date.now()}` : null;
+      quote.askIsNoBid = !this._longOnlyFlat() && this._inv(quote.ticker).qty <= 0;
     }
   }
 
@@ -1435,4 +2158,13 @@ class MakerQuoter extends BaseSkill {
 module.exports = MakerQuoter;
 module.exports.ticksEqual = ticksEqual;
 module.exports.roundTick = roundTick;
+module.exports.tickForPrice = tickForPrice;
+module.exports.priceBounds = priceBounds;
+module.exports.roundMarketTick = roundMarketTick;
 module.exports.clampPostOnlyQuotes = clampPostOnlyQuotes;
+module.exports.DEFAULT_INVENTORY_STOP_LOSS_CENTS = DEFAULT_INVENTORY_STOP_LOSS_CENTS;
+module.exports.DEFAULT_TOXIC_POLY_DELTA = DEFAULT_TOXIC_POLY_DELTA;
+module.exports.DEFAULT_POLY_LEAD_WEIGHT = DEFAULT_POLY_LEAD_WEIGHT;
+module.exports.DEFAULT_FLATTEN_SECS = DEFAULT_FLATTEN_SECS;
+module.exports.MIN_TAPERED_PRICE = MIN_TAPERED_PRICE;
+module.exports.MAX_TAPERED_PRICE = MAX_TAPERED_PRICE;

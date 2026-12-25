@@ -14,7 +14,8 @@
     "capture:markets": "node scripts/capture-kalshi-history.js",
     "capture:replay": "node scripts/replay-kalshi-capture.js",
     "capture:simulate": "node scripts/simulate-kalshi-capture.js",
-    "capture:maker": "node scripts/simulate-maker-replay.js"
+    "capture:maker": "node scripts/simulate-maker-replay.js",
+    "backtest:maker": "node scripts/backtest-maker.js"
   },
   "keywords": [
     "kalshi",
