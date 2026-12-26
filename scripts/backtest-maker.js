@@ -223,6 +223,13 @@ function parseArgs(argv) {
   let staleBookGapMs = null;
   let polyShieldThreshold = null;
   let twoSidedFlatQuoting = null;
+  let asGamma = null;
+  let skewCentsPerContract = null;
+  let maxSkewCents = null;
+  let exitUrgencySec = null;
+  let baseHalfSpread = null;
+  let maxInventory = null;
+  let maxBookSpread = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') return { help: true };
@@ -255,6 +262,34 @@ function parseArgs(argv) {
       const value = Number(argv[++i]);
       if (!Number.isFinite(value)) throw new Error('--poly-shield-threshold requires a number');
       polyShieldThreshold = value;
+    } else if (arg === '--as-gamma') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--as-gamma requires a number');
+      asGamma = value;
+    } else if (arg === '--skew-cents-per-contract') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--skew-cents-per-contract requires a number');
+      skewCentsPerContract = value;
+    } else if (arg === '--max-skew-cents') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--max-skew-cents requires a number');
+      maxSkewCents = value;
+    } else if (arg === '--exit-urgency-sec') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--exit-urgency-sec requires a number');
+      exitUrgencySec = value;
+    } else if (arg === '--base-half-spread') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--base-half-spread requires a number');
+      baseHalfSpread = value;
+    } else if (arg === '--max-inventory') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--max-inventory requires a number');
+      maxInventory = value;
+    } else if (arg === '--max-book-spread') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--max-book-spread requires a number');
+      maxBookSpread = value;
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown option: ${arg}`);
     } else {
@@ -282,6 +317,13 @@ function parseArgs(argv) {
     staleBookGapMs,
     polyShieldThreshold,
     twoSidedFlatQuoting,
+    asGamma,
+    skewCentsPerContract,
+    maxSkewCents,
+    exitUrgencySec,
+    baseHalfSpread,
+    maxInventory,
+    maxBookSpread,
   };
 }
 
@@ -483,7 +525,7 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
   const entryCutoffSecs = Number.isFinite(options.entryCutoffSec) ? options.entryCutoffSec : 180;
   const inventoryStopLossCents = Number.isFinite(options.stopLossCents)
     ? options.stopLossCents
-    : 0;
+    : MakerQuoter.DEFAULT_INVENTORY_STOP_LOSS_CENTS;
   const staleBookGapMs = Number.isFinite(options.staleBookGapMs) ? options.staleBookGapMs : 2000;
   const toxicPolyDelta = Number.isFinite(options.polyShieldThreshold)
     ? Math.max(0, options.polyShieldThreshold)
@@ -491,6 +533,23 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
   const twoSidedFlatQuoting = options.twoSidedFlatQuoting === false
     ? false
     : true;
+  const asGamma = Number.isFinite(options.asGamma) ? options.asGamma : 0.1;
+  const skewCentsPerContract = Number.isFinite(options.skewCentsPerContract)
+    ? options.skewCentsPerContract
+    : MakerQuoter.DEFAULT_INVENTORY_SKEW_CENTS_PER_CONTRACT;
+  const maxSkewCents = Number.isFinite(options.maxSkewCents)
+    ? options.maxSkewCents
+    : MakerQuoter.DEFAULT_MAX_INVENTORY_SKEW_CENTS;
+  const exitUrgencySec = Number.isFinite(options.exitUrgencySec)
+    ? options.exitUrgencySec
+    : MakerQuoter.DEFAULT_EXIT_URGENCY_START_SEC;
+  const baseHalfSpread = Number.isFinite(options.baseHalfSpread)
+    ? options.baseHalfSpread
+    : (legacy ? 0.02 : 0.025);
+  const maxInventory = Number.isFinite(options.maxInventory) ? options.maxInventory : 15;
+  const maxBookSpread = Number.isFinite(options.maxBookSpread)
+    ? options.maxBookSpread
+    : MakerQuoter.DEFAULT_MAX_QUOTE_BOOK_SPREAD;
 
   const nowFn = () => (clock ? clock.get() : Date.now());
 
@@ -499,7 +558,8 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
   mq.paperCash = 300;
   mq.legacyLongOnly = Boolean(legacy);
   mq.twoSidedFlatQuoting = twoSidedFlatQuoting;
-  mq.baseHalfSpread = legacy ? 0.02 : 0.025;
+  mq.gamma = asGamma;
+  mq.baseHalfSpread = baseHalfSpread;
   mq.delta = mq.baseHalfSpread;
   mq.maxHalfSpread = 0.06;
   mq.toxicMomentumBps = 6;
@@ -516,6 +576,11 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
   mq.bookMidWeight = 0.65;
   mq.maxFairMidDev = 0.06;
   mq.polyLeadWeight = 0;
+  mq.inventorySkewCentsPerContract = Math.max(0, skewCentsPerContract);
+  mq.maxInventorySkewCents = Math.max(0, maxSkewCents);
+  mq.exitUrgencyStartSec = Math.max(0, exitUrgencySec);
+  mq.maxQuoteBookSpread = Math.max(0, maxBookSpread);
+  mq.staleBookGapMs = staleBookGapMs;
   mq.summaryLogMs = 1e12; // silence summary spam in replay
   // Prevent the first _maybeSummaryLog (lastSummaryAt=0) from printing to stdout
   // and corrupting --json output.
@@ -528,13 +593,14 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
 
   mq.context = {
     config: {
-      MAX_POSITION_SIZE: 15,
+      MAX_POSITION_SIZE: maxInventory,
       MAX_NET_INVENTORY: 45,
       NO_NEW_INVENTORY_SECS: entryCutoffSecs,
       NEW_ENTRY_CUTOFF_SEC: entryCutoffSecs,
       FLATTEN_SECS: flattenSecs,
       PRE_CLOSE_FLATTEN_SEC: flattenSecs,
       FLATTEN_ALLOW_TAKER: true,
+      AS_GAMMA: asGamma,
       BASE_HALF_SPREAD: mq.baseHalfSpread,
       AS_DELTA: mq.baseHalfSpread,
       MAX_HALF_SPREAD: 0.06,
@@ -546,6 +612,10 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
       INVENTORY_STOP_LOSS_CENTS: inventoryStopLossCents,
       STOP_LOSS_COOLDOWN_MS: 30_000,
       STALE_BOOK_GAP_MS: staleBookGapMs,
+      INVENTORY_SKEW_CENTS_PER_CONTRACT: mq.inventorySkewCentsPerContract,
+      MAX_INVENTORY_SKEW_CENTS: mq.maxInventorySkewCents,
+      EXIT_URGENCY_START_SEC: mq.exitUrgencyStartSec,
+      MAX_QUOTE_BOOK_SPREAD: mq.maxQuoteBookSpread,
       POST_FILL_COOLDOWN_MS: mq.fillsCooldownMs,
       PAPER_SUMMARY_LOG_MS: 1e12,
       KALSHI_TAKER_FEE_RATE: 0.07,
@@ -1314,7 +1384,8 @@ async function main() {
     console.error(
       'Usage: node scripts/backtest-maker.js <file1.jsonl.gz> [file2...] '
       + '[--file-list paths.txt] [--legacy] [--compare] [--json] '
-      + '[--flatten-sec N] [--entry-cutoff-sec N] [--stop-loss-cents N]'
+      + '[--flatten-sec N] [--entry-cutoff-sec N] [--stop-loss-cents N] '
+      + '[--skew-cents-per-contract N] [--exit-urgency-sec N] ...'
     );
     process.exit(2);
   }
@@ -1324,9 +1395,16 @@ async function main() {
       + '[--file-list paths.txt] [--legacy] [--compare] [--json]\n'
       + '  --flatten-sec N          PRE_CLOSE_FLATTEN_SEC (default 90)\n'
       + '  --entry-cutoff-sec N     NEW_ENTRY_CUTOFF_SEC (default 180)\n'
-      + '  --stop-loss-cents N      INVENTORY_STOP_LOSS_CENTS (default 0; 0 disables)\n'
-      + '  --stale-book-gap-ms N    Cancel resting quotes after book gap (default 2000)\n'
+      + '  --stop-loss-cents N      INVENTORY_STOP_LOSS_CENTS (default 8; 0 disables)\n'
+      + '  --stale-book-gap-ms N    Cancel resting quotes after book gap (default 2000; 0 disables)\n'
       + '  --poly-shield-threshold N  TOXIC_POLY_DELTA (default 0.08; 0 disables poly leg)\n'
+      + '  --as-gamma N             AS_GAMMA inventory risk aversion (default 0.1)\n'
+      + '  --skew-cents-per-contract N  INVENTORY_SKEW_CENTS_PER_CONTRACT (default 0.2; 0 → pure AS_GAMMA)\n'
+      + '  --max-skew-cents N       MAX_INVENTORY_SKEW_CENTS (default 5)\n'
+      + '  --exit-urgency-sec N     EXIT_URGENCY_START_SEC (default 240)\n'
+      + '  --base-half-spread N     BASE_HALF_SPREAD (default 0.025)\n'
+      + '  --max-inventory N        MAX_POSITION_SIZE (default 15)\n'
+      + '  --max-book-spread N      MAX_QUOTE_BOOK_SPREAD (default 0.25)\n'
       + '  --two-sided             TWO_SIDED_FLAT_QUOTING=true (default)\n'
       + '  --yes-only              TWO_SIDED_FLAT_QUOTING=false (flat YES-only; shield stays on)'
     );
@@ -1340,6 +1418,13 @@ async function main() {
     staleBookGapMs: args.staleBookGapMs,
     polyShieldThreshold: args.polyShieldThreshold,
     twoSidedFlatQuoting: args.twoSidedFlatQuoting,
+    asGamma: args.asGamma,
+    skewCentsPerContract: args.skewCentsPerContract,
+    maxSkewCents: args.maxSkewCents,
+    exitUrgencySec: args.exitUrgencySec,
+    baseHalfSpread: args.baseHalfSpread,
+    maxInventory: args.maxInventory,
+    maxBookSpread: args.maxBookSpread,
   };
 
   // Stream files — never load the full capture set into RAM.

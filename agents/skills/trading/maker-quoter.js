@@ -34,10 +34,10 @@ const DEFAULT_EXIT_PROTECT_MIN_EDGE = 0.01;
 /** Exit-protect stop (dollars): allow dump when fair moves this far against entry */
 const DEFAULT_STOP_LOSS_CENTS = 0.08;
 /**
- * Active inventory stop-loss in cents (12 → $0.12/contract). 0 disables.
+ * Active inventory stop-loss in cents (8 → $0.08/contract). 0 disables.
  * Distinct from STOP_LOSS_CENTS (exit-protect fair-move threshold).
  */
-const DEFAULT_INVENTORY_STOP_LOSS_CENTS = 0;
+const DEFAULT_INVENTORY_STOP_LOSS_CENTS = 8;
 const DEFAULT_STOP_LOSS_COOLDOWN_MS = 30000;
 const DEFAULT_VOL_SCALE_REF_BPS = 8;
 const DEFAULT_BOOK_MID_WEIGHT = 0.65;
@@ -45,8 +45,31 @@ const DEFAULT_MAX_FAIR_MID_DEV = 0.06;
 const DEFAULT_POLY_LEAD_WEIGHT = 0;
 const DEFAULT_MAX_POLY_LEAD_LAG = 0.03;
 const DEFAULT_SLOT_DURATION_MS = 900_000;
+/** Cents of reservation shift per contract of signed YES inventory (0 → pure AS_GAMMA). */
+const DEFAULT_INVENTORY_SKEW_CENTS_PER_CONTRACT = 0.2;
+/** Cap on absolute inventory skew in cents. */
+const DEFAULT_MAX_INVENTORY_SKEW_CENTS = 5;
+/** Seconds-to-close when one-sided exit urgency ramp begins. */
+const DEFAULT_EXIT_URGENCY_START_SEC = 240;
+/** Reject quoting when live book spread exceeds this (dollars). */
+const DEFAULT_MAX_QUOTE_BOOK_SPREAD = 0.25;
+/** Cancel resting quotes after book silence of this many ms (0 disables). */
+const DEFAULT_STALE_BOOK_GAP_MS = 2000;
 const MIN_TAPERED_PRICE = 0.001;
 const MAX_TAPERED_PRICE = 0.999;
+
+/**
+ * Require a real two-sided book before posting any quote.
+ * Rejects missing/zero/$0.00 stubs, crossed books, and overly wide spreads.
+ */
+function isValidQuoteBook(bestBid, bestAsk, maxSpread = DEFAULT_MAX_QUOTE_BOOK_SPREAD) {
+  if (!Number.isFinite(bestBid) || !Number.isFinite(bestAsk)) return false;
+  if (!(bestBid > 0) || !(bestAsk > 0)) return false;
+  if (!(bestBid < bestAsk)) return false;
+  const cap = Number.isFinite(maxSpread) ? maxSpread : DEFAULT_MAX_QUOTE_BOOK_SPREAD;
+  if (cap > 0 && (bestAsk - bestBid) > cap + 1e-12) return false;
+  return true;
+}
 
 function roundTick(px, tick = TICK) {
   return Math.round(Number(px) / tick) * tick;
@@ -128,6 +151,15 @@ class MakerQuoter extends BaseSkill {
     this.maxFairMidDev = DEFAULT_MAX_FAIR_MID_DEV;
     this.polyLeadWeight = DEFAULT_POLY_LEAD_WEIGHT;
     this.maxPolyLeadLag = DEFAULT_MAX_POLY_LEAD_LAG;
+    this.inventorySkewCentsPerContract = DEFAULT_INVENTORY_SKEW_CENTS_PER_CONTRACT;
+    this.maxInventorySkewCents = DEFAULT_MAX_INVENTORY_SKEW_CENTS;
+    this.exitUrgencyStartSec = DEFAULT_EXIT_URGENCY_START_SEC;
+    this.maxQuoteBookSpread = DEFAULT_MAX_QUOTE_BOOK_SPREAD;
+    this.staleBookGapMs = DEFAULT_STALE_BOOK_GAP_MS;
+    /** @type {Map<string, number>} Per-ticker last book-update ts (ms) */
+    this._lastBookTs = new Map();
+    /** When true, MasterAgent owns reprice→fill ordering (kalshi-md skips fill). */
+    this._bookEventOwnedByMaster = false;
     /** PR #20 long-only bid-only-when-flat mode for A/B replay */
     this.legacyLongOnly = false;
     /**
@@ -264,6 +296,26 @@ class MakerQuoter extends BaseSkill {
     this.maxFairMidDev = Number.isFinite(maxFairDev) ? maxFairDev : DEFAULT_MAX_FAIR_MID_DEV;
     const polyLeadW = Number(context.config.POLY_LEAD_WEIGHT);
     this.polyLeadWeight = Number.isFinite(polyLeadW) ? polyLeadW : DEFAULT_POLY_LEAD_WEIGHT;
+    const skewCents = Number(context.config.INVENTORY_SKEW_CENTS_PER_CONTRACT);
+    this.inventorySkewCentsPerContract = Number.isFinite(skewCents)
+      ? Math.max(0, skewCents)
+      : DEFAULT_INVENTORY_SKEW_CENTS_PER_CONTRACT;
+    const maxSkew = Number(context.config.MAX_INVENTORY_SKEW_CENTS);
+    this.maxInventorySkewCents = Number.isFinite(maxSkew)
+      ? Math.max(0, maxSkew)
+      : DEFAULT_MAX_INVENTORY_SKEW_CENTS;
+    const exitUrgency = Number(context.config.EXIT_URGENCY_START_SEC);
+    this.exitUrgencyStartSec = Number.isFinite(exitUrgency)
+      ? Math.max(0, exitUrgency)
+      : DEFAULT_EXIT_URGENCY_START_SEC;
+    const maxBookSpread = Number(context.config.MAX_QUOTE_BOOK_SPREAD);
+    this.maxQuoteBookSpread = Number.isFinite(maxBookSpread)
+      ? Math.max(0, maxBookSpread)
+      : DEFAULT_MAX_QUOTE_BOOK_SPREAD;
+    const staleGap = Number(context.config.STALE_BOOK_GAP_MS);
+    this.staleBookGapMs = Number.isFinite(staleGap)
+      ? Math.max(0, staleGap)
+      : DEFAULT_STALE_BOOK_GAP_MS;
     this.legacyLongOnly = context.config.LEGACY_LONG_ONLY === true
       || context.config.LEGACY_LONG_ONLY === 'true';
     const twoSidedCfg = context.config.TWO_SIDED_FLAT_QUOTING;
@@ -276,6 +328,48 @@ class MakerQuoter extends BaseSkill {
     }
     const startCash = Number(context.config.PAPER_STARTING_CASH);
     this.paperCash = Number.isFinite(startCash) ? startCash : 300;
+  }
+
+  /**
+   * Additive inventory skew in probability space (dollars).
+   * Positive inventory (long YES) → negative reservation shift (toward selling).
+   * When inventorySkewCentsPerContract is 0, returns 0 (pure AS_GAMMA).
+   */
+  _inventorySkewDollars(inventory) {
+    const per = this.inventorySkewCentsPerContract;
+    if (!(per > 0) || !Number.isFinite(inventory) || inventory === 0) return 0;
+    const raw = inventory * (per / 100);
+    const cap = (this.maxInventorySkewCents || 0) / 100;
+    if (!(cap > 0)) return raw;
+    return Math.max(-cap, Math.min(cap, raw));
+  }
+
+  /**
+   * Live book-event path: stale-gap cancel → reprice → fill-match.
+   * Ordering matches the desired live/replay parity (no 50ms coalesce lag).
+   * post_only clamp ensures newly posted quotes cannot self-fill on the same book.
+   */
+  async handleBookEvent({ ticker, quotes, ts } = {}) {
+    if (!ticker) return { fills: 0 };
+    const now = Number.isFinite(ts) ? ts : Date.now();
+    const prev = this._lastBookTs.get(ticker);
+    const gapMs = prev != null ? (now - prev) : 0;
+    if (
+      this.staleBookGapMs > 0
+      && prev != null
+      && gapMs > this.staleBookGapMs
+    ) {
+      this.invalidateRestingQuotes(ticker, 'stale_book_gap');
+    }
+    this._lastBookTs.set(ticker, now);
+
+    // Reprice first so resting quotes reflect the new book before fill match.
+    try {
+      await this.quoteMarket({ ticker });
+    } catch (_) { /* ignore quote errors; still attempt fill match */ }
+
+    if (quotes) return this.onBookUpdate({ ticker, quotes, ts: now });
+    return { fills: 0, repriced: true };
   }
 
   /**
@@ -763,8 +857,21 @@ class MakerQuoter extends BaseSkill {
    * Post-only: bid fills when live ask crosses <= bid; ask fills when live bid >= ask.
    * Never fills on the same market-event generation the quote was (re)posted.
    */
-  onBookUpdate({ ticker, quotes }) {
+  onBookUpdate({ ticker, quotes, ts } = {}) {
     if (!this.dryRun || !ticker || !quotes) return { fills: 0 };
+    // Stale-gap cancel when called directly (backtest / fallback path).
+    // handleBookEvent already applies this before reprice; idempotent here.
+    const now = Number.isFinite(ts) ? ts : Date.now();
+    const prev = this._lastBookTs.get(ticker);
+    if (
+      this.staleBookGapMs > 0
+      && prev != null
+      && (now - prev) > this.staleBookGapMs
+    ) {
+      this.invalidateRestingQuotes(ticker, 'stale_book_gap');
+    }
+    this._lastBookTs.set(ticker, now);
+
     const eventGen = this._nextMarketEvent();
     const q = this.activeQuotes.get(ticker);
     if (!q) return { fills: 0 };
@@ -1009,13 +1116,31 @@ class MakerQuoter extends BaseSkill {
    *   cash spends noPx = 1 - yesPx
    * Returns fill record or null if rejected.
    */
-  _recordVirtualFill({ ticker, side, action, price, size, reason, quoteId, markMid }) {
+  _recordVirtualFill({ ticker, side, action, price, size, reason, quoteId, markMid, fee = 0 }) {
     const qty = Math.floor(Number(size) || 0);
     const px = Number(price);
     if (!Number.isFinite(px) || qty <= 0) return null;
+    const feeSafe = Number.isFinite(fee) && fee > 0 ? fee : 0;
 
     const inv = this._inv(ticker);
     const sideNorm = String(side || 'yes').toLowerCase();
+
+    const applyFeeAndEmit = (partial) => {
+      let realizedDelta = Number(partial.realizedDelta) || 0;
+      if (feeSafe > 0) {
+        this.paperCash -= feeSafe;
+        inv.cash -= feeSafe;
+        inv.realizedPnL -= feeSafe;
+        this.metrics.realizedPnL -= feeSafe;
+        realizedDelta -= feeSafe;
+      }
+      return this._emitFill({
+        ...partial,
+        pnl: realizedDelta,
+        realizedDelta,
+        fee: feeSafe,
+      });
+    };
 
     // ---- Buy NO (short YES) ----
     if (action === 'buy' && sideNorm === 'no') {
@@ -1043,8 +1168,8 @@ class MakerQuoter extends BaseSkill {
       this.paperCash -= fillQty * noPx;
       inv.cash -= fillQty * noPx;
       this._markPositionOpened(inv);
-      return this._emitFill({
-        ticker, side: 'no', action: 'buy', price: noPx, size: fillQty, pnl: 0,
+      return applyFeeAndEmit({
+        ticker, side: 'no', action: 'buy', price: noPx, size: fillQty,
         realizedDelta: 0, quoteId, reason, markMid,
         yesPrice: yesPx,
       });
@@ -1100,9 +1225,9 @@ class MakerQuoter extends BaseSkill {
         this.metrics.realizedPnL += realizedDelta;
       }
       this._markPositionOpened(inv);
-      return this._emitFill({
+      return applyFeeAndEmit({
         ticker, side: 'yes', action: 'buy', price: px, size: fillQty,
-        pnl: realizedDelta, realizedDelta, quoteId, reason, markMid,
+        realizedDelta, quoteId, reason, markMid,
         covered,
       });
     }
@@ -1124,8 +1249,8 @@ class MakerQuoter extends BaseSkill {
       inv.cash += fillQty * px;
       this._markPositionOpened(inv);
 
-      return this._emitFill({
-        ticker, side: 'yes', action: 'sell', price: px, size: fillQty, pnl: realizedDelta,
+      return applyFeeAndEmit({
+        ticker, side: 'yes', action: 'sell', price: px, size: fillQty,
         realizedDelta, quoteId, reason, markMid,
       });
     }
@@ -1133,7 +1258,7 @@ class MakerQuoter extends BaseSkill {
     return null;
   }
 
-  _emitFill({ ticker, side, action, price, size, pnl, realizedDelta, quoteId, reason, markMid }) {
+  _emitFill({ ticker, side, action, price, size, pnl, realizedDelta, quoteId, reason, markMid, fee = 0 }) {
     this.metrics.virtualFills += 1;
     this.metrics.lastChangeAt = Date.now();
     this.metrics.pendingFillLogs += 1;
@@ -1146,12 +1271,14 @@ class MakerQuoter extends BaseSkill {
       price,
       size,
       pnl: realizedDelta ?? pnl ?? 0,
+      fee: Number.isFinite(fee) ? fee : 0,
       quoteId,
       reason,
       markMid: markMid ?? null,
       inventoryAfter: this._inv(ticker).qty,
       filledAt: Date.now(),
     };
+    // Persist AFTER fee is already reflected in fill.pnl (ledger == realizedPnL)
     if (this.tradingStore) this.tradingStore.recordPaperFill(fill);
 
     // Rate-limit individual fill chatter; fold counts into summary
@@ -1353,6 +1480,8 @@ class MakerQuoter extends BaseSkill {
       const qty = inv.qty;
       const fee = estimateTakerFeeDollars(px, qty, feeRate, 1);
       const feeSafe = Number.isFinite(fee) ? fee : 0;
+      // Deduct fee inside _recordVirtualFill BEFORE recordPaperFill so
+      // SUM(paper_fills.pnl) matches realizedPnL to the penny.
       const fill = this._recordVirtualFill({
         ticker,
         side: 'yes',
@@ -1361,18 +1490,11 @@ class MakerQuoter extends BaseSkill {
         size: qty,
         reason,
         markMid: px,
+        fee: feeSafe,
       });
       if (!fill) {
         return { flattened: false, qty: inv.qty, reason: 'fill_rejected', pnl: 0 };
       }
-      if (feeSafe > 0) {
-        this.paperCash -= feeSafe;
-        inv.cash -= feeSafe;
-        inv.realizedPnL -= feeSafe;
-        this.metrics.realizedPnL -= feeSafe;
-        fill.pnl = (Number(fill.pnl) || 0) - feeSafe;
-      }
-      fill.fee = feeSafe;
       await this.cancelQuotes(ticker);
       this._maybeSummaryLog('pre_close_flatten');
       return {
@@ -1403,18 +1525,11 @@ class MakerQuoter extends BaseSkill {
       size: absQ,
       reason,
       markMid: px,
+      fee: feeSafe,
     });
     if (!fill) {
       return { flattened: false, qty: inv.qty, reason: 'fill_rejected', pnl: 0 };
     }
-    if (feeSafe > 0) {
-      this.paperCash -= feeSafe;
-      inv.cash -= feeSafe;
-      inv.realizedPnL -= feeSafe;
-      this.metrics.realizedPnL -= feeSafe;
-      fill.pnl = (Number(fill.pnl) || 0) - feeSafe;
-    }
-    fill.fee = feeSafe;
     await this.cancelQuotes(ticker);
     this._maybeSummaryLog('pre_close_flatten');
     return {
@@ -1575,6 +1690,7 @@ class MakerQuoter extends BaseSkill {
     const bestAsk = bookQuotes?.yesAsk?.price ?? market?.yesAsk;
     const noNewSecs = this.noNewInventorySecs;
     const flattenSecs = this.flattenSecs;
+    const exitUrgencyStart = this.exitUrgencyStartSec ?? DEFAULT_EXIT_URGENCY_START_SEC;
     const secondsUntilClose = Number.isFinite(closeTime)
       ? (closeTime - now) / 1000
       : Infinity;
@@ -1637,16 +1753,30 @@ class MakerQuoter extends BaseSkill {
       return { quoted: false, reason: 'pre_close_no_inventory' };
     }
 
-    const askOnly = secondsUntilClose <= noNewSecs && inventory > 0;
-    const bidOnly = secondsUntilClose <= noNewSecs && inventory < 0;
+    // Reject uninitialized / $0.00 / crossed / overly wide books before posting quotes.
+    // Runs AFTER flatten/stop-loss so inventory exits still work on sparse books.
+    // Newly discovered markets (REST stub before WS) wait for a real two-sided book.
+    if (!isValidQuoteBook(bestBid, bestAsk, this.maxQuoteBookSpread)) {
+      await this.cancelQuotes(ticker);
+      return {
+        quoted: false,
+        reason: 'invalid_book',
+        bestBid,
+        bestAsk,
+        maxQuoteBookSpread: this.maxQuoteBookSpread,
+      };
+    }
+
+    // Exit urgency: one-sided exit quoting starts at EXIT_URGENCY_START_SEC (default 240)
+    const askOnly = secondsUntilClose <= exitUrgencyStart && inventory > 0;
+    const bidOnly = secondsUntilClose <= exitUrgencyStart && inventory < 0;
 
     const floorStrike = state.marketOpenPrices[ticker] || market.floorStrike;
     const spot = state.btcPrice?.coinbase || state.btcPrice?.binance;
     if (!floorStrike || !spot) return { quoted: false, reason: 'missing_spot_or_strike' };
 
-    const kalshiMid = Number.isFinite(bestBid) && Number.isFinite(bestAsk)
-      ? (bestBid + bestAsk) / 2
-      : (Number.isFinite(bestBid) ? bestBid : (Number.isFinite(bestAsk) ? bestAsk : null));
+    // Valid two-sided book guaranteed above — mid is always well-defined here
+    const kalshiMid = (bestBid + bestAsk) / 2;
 
     const polySkill = this.context.registry.get('polymarket-price-feed');
     const polyStatus = polySkill?.getArbStatus?.(market.closeTime, kalshiMid, floorStrike)
@@ -1704,13 +1834,24 @@ class MakerQuoter extends BaseSkill {
     const halfSpread = this._scaledHalfSpread(now);
 
     const preCloseSkew = askOnly || bidOnly;
+    // Additive cents/contract skew (0 → pure AS_GAMMA). Shifts pFair so reservation
+    // moves toward exiting inventory immediately (15 contracts × 0.2¢ = 3¢).
+    const invSkewDollars = this._inventorySkewDollars(inventory);
+    const pFairSkewed = Math.max(
+      bounds.minPrice,
+      Math.min(bounds.maxPrice, fair.probUp - invSkewDollars)
+    );
+    // When cents skew is active, still keep AS_GAMMA; when skew=0, pure AS_GAMMA.
+    const asGamma = this.inventorySkewCentsPerContract > 0
+      ? this.gamma
+      : this.gamma;
     const rawQuotes = quotePrices({
-      pFair: fair.probUp,
+      pFair: pFairSkewed,
       inventory,
       // Boost inventory skew in the pre-close one-sided window
       gamma: preCloseSkew
-        ? this.gamma * (1 + Math.min(3, (noNewSecs - secondsUntilClose) / Math.max(1, noNewSecs)))
-        : this.gamma,
+        ? asGamma * (1 + Math.min(3, (exitUrgencyStart - secondsUntilClose) / Math.max(1, exitUrgencyStart)))
+        : asGamma,
       sigmaP,
       tau: Math.max(tau, preCloseSkew ? 0.05 : 0.01),
       delta: halfSpread,
@@ -1718,11 +1859,13 @@ class MakerQuoter extends BaseSkill {
       minPrice: bounds.minPrice,
       maxPrice: bounds.maxPrice,
     });
+    rawQuotes.inventorySkewDollars = invSkewDollars;
+    rawQuotes.pFairSkewed = pFairSkewed;
 
     if (askOnly) {
       // Progressively tighten ask toward bestBid + tick (still post_only)
-      const span = Math.max(1, noNewSecs - flattenSecs);
-      const urgency = Math.min(1, Math.max(0, (noNewSecs - secondsUntilClose) / span));
+      const span = Math.max(1, exitUrgencyStart - flattenSecs);
+      const urgency = Math.min(1, Math.max(0, (exitUrgencyStart - secondsUntilClose) / span));
       const floorAsk = Number.isFinite(bestBid) ? bestBid + tick : tick;
       if (Number.isFinite(rawQuotes.ask)) {
         rawQuotes.ask = roundTick(rawQuotes.ask * (1 - urgency) + floorAsk * urgency, tick);
@@ -1731,8 +1874,8 @@ class MakerQuoter extends BaseSkill {
       }
       rawQuotes.bid = null;
     } else if (bidOnly) {
-      const span = Math.max(1, noNewSecs - flattenSecs);
-      const urgency = Math.min(1, Math.max(0, (noNewSecs - secondsUntilClose) / span));
+      const span = Math.max(1, exitUrgencyStart - flattenSecs);
+      const urgency = Math.min(1, Math.max(0, (exitUrgencyStart - secondsUntilClose) / span));
       const ceilBid = Number.isFinite(bestAsk) ? bestAsk - tick : (1 - tick);
       if (Number.isFinite(rawQuotes.bid)) {
         rawQuotes.bid = roundTick(rawQuotes.bid * (1 - urgency) + ceilBid * urgency, tick);
@@ -2162,9 +2305,15 @@ module.exports.tickForPrice = tickForPrice;
 module.exports.priceBounds = priceBounds;
 module.exports.roundMarketTick = roundMarketTick;
 module.exports.clampPostOnlyQuotes = clampPostOnlyQuotes;
+module.exports.isValidQuoteBook = isValidQuoteBook;
 module.exports.DEFAULT_INVENTORY_STOP_LOSS_CENTS = DEFAULT_INVENTORY_STOP_LOSS_CENTS;
 module.exports.DEFAULT_TOXIC_POLY_DELTA = DEFAULT_TOXIC_POLY_DELTA;
 module.exports.DEFAULT_POLY_LEAD_WEIGHT = DEFAULT_POLY_LEAD_WEIGHT;
 module.exports.DEFAULT_FLATTEN_SECS = DEFAULT_FLATTEN_SECS;
+module.exports.DEFAULT_INVENTORY_SKEW_CENTS_PER_CONTRACT = DEFAULT_INVENTORY_SKEW_CENTS_PER_CONTRACT;
+module.exports.DEFAULT_MAX_INVENTORY_SKEW_CENTS = DEFAULT_MAX_INVENTORY_SKEW_CENTS;
+module.exports.DEFAULT_EXIT_URGENCY_START_SEC = DEFAULT_EXIT_URGENCY_START_SEC;
+module.exports.DEFAULT_MAX_QUOTE_BOOK_SPREAD = DEFAULT_MAX_QUOTE_BOOK_SPREAD;
+module.exports.DEFAULT_STALE_BOOK_GAP_MS = DEFAULT_STALE_BOOK_GAP_MS;
 module.exports.MIN_TAPERED_PRICE = MIN_TAPERED_PRICE;
 module.exports.MAX_TAPERED_PRICE = MAX_TAPERED_PRICE;

@@ -110,9 +110,11 @@ class KalshiMarketData extends BaseSkill {
     market.lastBookUpdate = Date.now();
     this.restFallback = false;
 
-    // Virtual fill check for DRY_RUN paper quotes (event-driven)
+    // Virtual fill / reprice is owned by MasterAgent's orderbook hook via
+    // MakerQuoter.handleBookEvent (reprice-before-fill, no coalesce lag).
+    // Only fall back here when the master hook is not wired yet.
     const maker = this.context.registry.get('maker-quoter');
-    if (maker?.onBookUpdate) {
+    if (maker && !maker._bookEventOwnedByMaster && maker.onBookUpdate) {
       try { maker.onBookUpdate({ ticker: evt.ticker, quotes: q }); } catch (_) { /* ignore */ }
     }
   }

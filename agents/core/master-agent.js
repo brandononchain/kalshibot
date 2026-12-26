@@ -262,7 +262,16 @@ class MasterAgent extends EventEmitter {
       await this._waitForPrice();
 
       // Event-driven maker/toxic path is primary; intervals are fallback only.
-      this._scanInterval = setInterval(() => this._runScan(), 2000);
+      // When MAKER_QUOTING=true, hard-disable scan-and-trade (DIRECTIONAL_* taker)
+      // unless ENABLE_DIRECTIONAL_TAKER=true — otherwise IOC takers hit bot_orders
+      // and would fire live when DRY_RUN=false.
+      const makerQuoting = this.config.MAKER_QUOTING !== false
+        && this.config.MAKER_QUOTING !== 'false';
+      const enableDirectionalTaker = this.config.ENABLE_DIRECTIONAL_TAKER === true
+        || this.config.ENABLE_DIRECTIONAL_TAKER === 'true';
+      if (!makerQuoting || enableDirectionalTaker) {
+        this._scanInterval = setInterval(() => this._runScan(), 2000);
+      }
       this._takeProfitInterval = setInterval(() => this._runTakeProfit(), 3000);
       this._discoveryInterval = setInterval(() => this._runDiscovery(), 15000);
       this._balanceInterval = setInterval(() => this._runBalanceRefresh(), 15000);
@@ -292,14 +301,28 @@ class MasterAgent extends EventEmitter {
     const kalshi = this.registry.get('kalshi-market-data');
     const coinbase = this.registry.get('coinbase-price-feed');
     const maker = this.registry.get('maker-quoter');
+    // Claim book-event ownership so kalshi-market-data skips its fill fallback
+    if (maker) maker._bookEventOwnedByMaster = true;
 
     if (kalshi?.getWs) {
       const ws = kalshi.getWs();
       if (ws) {
         ws.on('orderbook', (evt) => {
           if (!this.running) return;
-          if (maker?.onBookUpdate) maker.onBookUpdate(evt);
-          this._scheduleMakerEval('book');
+          // Reprice BEFORE fill-match so resting quotes are not checked against
+          // a stale book across the coalesce window. Fire-and-forget keeps the
+          // WS listener non-blocking; post_only clamp prevents same-book self-fill.
+          // kalshi-market-data updates market state first; skip its fill path when
+          // this hook owns reprice→fill ordering (see MakerQuoter.handleBookEvent).
+          const ticker = evt?.ticker;
+          if (maker?.handleBookEvent && ticker) {
+            Promise.resolve(maker.handleBookEvent(evt)).catch(() => {});
+          } else {
+            if (maker?.onBookUpdate) maker.onBookUpdate(evt);
+            if (ticker && maker?.quoteMarket) {
+              Promise.resolve(maker.quoteMarket({ ticker })).catch(() => {});
+            }
+          }
           this._scheduleToxicCheck();
         });
         ws.on('trade', (trade) => {
@@ -373,6 +396,13 @@ class MasterAgent extends EventEmitter {
 
   async _runScan() {
     if (this._scanRunning || !this.running) return;
+    // Belt-and-suspenders: never emit DIRECTIONAL_* when maker owns the book
+    // unless ENABLE_DIRECTIONAL_TAKER is explicitly on.
+    const makerQuoting = this.config.MAKER_QUOTING !== false
+      && this.config.MAKER_QUOTING !== 'false';
+    const enableDirectionalTaker = this.config.ENABLE_DIRECTIONAL_TAKER === true
+      || this.config.ENABLE_DIRECTIONAL_TAKER === 'true';
+    if (makerQuoting && !enableDirectionalTaker) return;
     this._scanRunning = true;
     const state = this.state;
 

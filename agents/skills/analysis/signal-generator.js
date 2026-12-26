@@ -38,6 +38,13 @@ class SignalGenerator extends BaseSkill {
     this.maxContractPrice = 0.88;
     /** Legacy POLY_ARB_* taker — off by default (mismatched 5m/15m strikes). */
     this.enablePolyArbTaker = false;
+    /**
+     * DIRECTIONAL_YES/NO taker path. Hard-disabled when MAKER_QUOTING=true unless
+     * ENABLE_DIRECTIONAL_TAKER=true (default false) — otherwise scan-and-trade
+     * emits IOC taker orders that would fire live when DRY_RUN=false.
+     */
+    this.enableDirectionalTaker = false;
+    this.makerQuoting = true;
   }
 
   async initialize(context) {
@@ -54,6 +61,15 @@ class SignalGenerator extends BaseSkill {
     this.maxContractPrice = (config.MAX_CONTRACT_PRICE ?? 65) / 100;
     this.enablePolyArbTaker = config.ENABLE_POLY_ARB_TAKER === true
       || config.ENABLE_POLY_ARB_TAKER === 'true';
+    this.makerQuoting = config.MAKER_QUOTING !== false && config.MAKER_QUOTING !== 'false';
+    this.enableDirectionalTaker = config.ENABLE_DIRECTIONAL_TAKER === true
+      || config.ENABLE_DIRECTIONAL_TAKER === 'true';
+  }
+
+  /** True when DIRECTIONAL_YES/NO taker emission is allowed. */
+  directionalTakerAllowed() {
+    if (!this.makerQuoting) return true;
+    return this.enableDirectionalTaker === true;
   }
 
   async handleTask(task) {
@@ -156,8 +172,12 @@ class SignalGenerator extends BaseSkill {
       const trendMultYes = trendSkill.getTrendMultiplier('yes');
       const trendMultNo = trendSkill.getTrendMultiplier('no');
       const currentTrend = trendData.trend || 'NEUTRAL';
-      emitDirectional('yes', prob.probUp, market.yesAsk, market.yesAskCents, trendMultYes, currentTrend);
-      emitDirectional('no', prob.probDown, market.noAsk, market.noAskCents, trendMultNo, currentTrend);
+      // Hard-disable DIRECTIONAL_* taker when maker quoting owns the book
+      // unless ENABLE_DIRECTIONAL_TAKER=true (default false).
+      if (this.directionalTakerAllowed()) {
+        emitDirectional('yes', prob.probUp, market.yesAsk, market.yesAskCents, trendMultYes, currentTrend);
+        emitDirectional('no', prob.probDown, market.noAsk, market.noAskCents, trendMultNo, currentTrend);
+      }
 
       // Legacy POLY_ARB_* taker — disabled by default. Even when enabled, require
       // aligned expiry window AND verified matching strike (never raw 5m vs 15m mids).
