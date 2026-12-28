@@ -34,10 +34,10 @@ const DEFAULT_EXIT_PROTECT_MIN_EDGE = 0.01;
 /** Exit-protect stop (dollars): allow dump when fair moves this far against entry */
 const DEFAULT_STOP_LOSS_CENTS = 0.08;
 /**
- * Active inventory stop-loss in cents (8 → $0.08/contract). 0 disables.
+ * Active inventory stop-loss in cents (e.g. 8 → $0.08/contract). 0 disables (default).
  * Distinct from STOP_LOSS_CENTS (exit-protect fair-move threshold).
  */
-const DEFAULT_INVENTORY_STOP_LOSS_CENTS = 8;
+const DEFAULT_INVENTORY_STOP_LOSS_CENTS = 0;
 const DEFAULT_STOP_LOSS_COOLDOWN_MS = 30000;
 const DEFAULT_VOL_SCALE_REF_BPS = 8;
 const DEFAULT_BOOK_MID_WEIGHT = 0.65;
@@ -46,11 +46,11 @@ const DEFAULT_POLY_LEAD_WEIGHT = 0;
 const DEFAULT_MAX_POLY_LEAD_LAG = 0.03;
 const DEFAULT_SLOT_DURATION_MS = 900_000;
 /** Cents of reservation shift per contract of signed YES inventory (0 → pure AS_GAMMA). */
-const DEFAULT_INVENTORY_SKEW_CENTS_PER_CONTRACT = 0.2;
+const DEFAULT_INVENTORY_SKEW_CENTS_PER_CONTRACT = 0;
 /** Cap on absolute inventory skew in cents. */
 const DEFAULT_MAX_INVENTORY_SKEW_CENTS = 5;
 /** Seconds-to-close when one-sided exit urgency ramp begins. */
-const DEFAULT_EXIT_URGENCY_START_SEC = 240;
+const DEFAULT_EXIT_URGENCY_START_SEC = 180;
 /** Reject quoting when live book spread exceeds this (dollars). */
 const DEFAULT_MAX_QUOTE_BOOK_SPREAD = 0.25;
 /** Cancel resting quotes after book silence of this many ms (0 disables). */
@@ -1767,7 +1767,7 @@ class MakerQuoter extends BaseSkill {
       };
     }
 
-    // Exit urgency: one-sided exit quoting starts at EXIT_URGENCY_START_SEC (default 240)
+    // Exit urgency: one-sided exit quoting starts at EXIT_URGENCY_START_SEC (default 180)
     const askOnly = secondsUntilClose <= exitUrgencyStart && inventory > 0;
     const bidOnly = secondsUntilClose <= exitUrgencyStart && inventory < 0;
 
@@ -1835,7 +1835,7 @@ class MakerQuoter extends BaseSkill {
 
     const preCloseSkew = askOnly || bidOnly;
     // Additive cents/contract skew (0 → pure AS_GAMMA). Shifts pFair so reservation
-    // moves toward exiting inventory immediately (15 contracts × 0.2¢ = 3¢).
+    // moves toward exiting inventory immediately (e.g. 15 contracts × 0.2¢ = 3¢).
     const invSkewDollars = this._inventorySkewDollars(inventory);
     const pFairSkewed = Math.max(
       bounds.minPrice,

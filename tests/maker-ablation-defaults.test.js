@@ -3,7 +3,7 @@
 /**
  * Train/Holdout ablation defaults (PR #21 + PR #22):
  * POLY_LEAD_WEIGHT=0, TOXIC_POLY_DELTA=0.08, TWO_SIDED_FLAT_QUOTING decoupling,
- * poly slug-rollover reset. PR #22 raises INVENTORY_STOP_LOSS_CENTS default to 8.
+ * poly slug-rollover reset, INVENTORY_STOP_LOSS_CENTS=0 (Train/Holdout-profitable default).
  */
 
 const test = require('node:test');
@@ -353,18 +353,18 @@ test('TWO_SIDED_FLAT_QUOTING=false disables flat NO-bid but keeps shield', async
 });
 
 // ---------------------------------------------------------------------------
-// (e) INVENTORY_STOP_LOSS_CENTS default (PR #22 → 8; 0 still disables)
+// (e) INVENTORY_STOP_LOSS_CENTS default 0 (disabled; still configurable)
 // ---------------------------------------------------------------------------
 
-test('DEFAULT_INVENTORY_STOP_LOSS_CENTS is 8', () => {
-  assert.equal(MakerQuoter.DEFAULT_INVENTORY_STOP_LOSS_CENTS, 8);
+test('DEFAULT_INVENTORY_STOP_LOSS_CENTS is 0', () => {
+  assert.equal(MakerQuoter.DEFAULT_INVENTORY_STOP_LOSS_CENTS, 0);
   const mq = new MakerQuoter();
-  assert.equal(mq.inventoryStopLossCents, 8);
+  assert.equal(mq.inventoryStopLossCents, 0);
 });
 
-test('backtest harness defaults: stop-loss 8, poly lead 0, toxic 0.08, two-sided', () => {
+test('backtest harness defaults: stop-loss 0, poly lead 0, toxic 0.08, two-sided', () => {
   const harness = createHarness({ legacy: false });
-  assert.equal(harness.mq.inventoryStopLossCents, 8);
+  assert.equal(harness.mq.inventoryStopLossCents, 0);
   assert.equal(harness.mq.polyLeadWeight, 0);
   assert.equal(harness.mq.toxicPolyDelta, 0.08);
   assert.equal(harness.mq.twoSidedFlatQuoting, true);
