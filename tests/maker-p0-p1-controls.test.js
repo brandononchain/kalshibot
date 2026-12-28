@@ -559,18 +559,60 @@ test('flatten taker fees are included in paper_fills.pnl (ledger == realizedPnL)
 // Defaults + CLI
 // ---------------------------------------------------------------------------
 
-test('DEFAULT_INVENTORY_STOP_LOSS_CENTS is 8', () => {
-  assert.equal(MakerQuoter.DEFAULT_INVENTORY_STOP_LOSS_CENTS, 8);
+test('profitable strategy defaults: stop-loss 0, skew 0, exit urgency 180', () => {
+  assert.equal(MakerQuoter.DEFAULT_INVENTORY_STOP_LOSS_CENTS, 0);
+  assert.equal(MakerQuoter.DEFAULT_INVENTORY_SKEW_CENTS_PER_CONTRACT, 0);
+  assert.equal(MakerQuoter.DEFAULT_EXIT_URGENCY_START_SEC, 180);
   const mq = new MakerQuoter();
-  assert.equal(mq.inventoryStopLossCents, 8);
+  assert.equal(mq.inventoryStopLossCents, 0);
+  assert.equal(mq.inventorySkewCentsPerContract, 0);
+  assert.equal(mq.exitUrgencyStartSec, 180);
+});
+
+test('explicit 0 config values are honored, nonzero overrides still apply', async () => {
+  const zero = new MakerQuoter();
+  await zero.initialize({
+    config: {
+      INVENTORY_STOP_LOSS_CENTS: 0,
+      INVENTORY_SKEW_CENTS_PER_CONTRACT: 0,
+      EXIT_URGENCY_START_SEC: 0,
+    },
+    registry: { get: () => null },
+    tradingStore: null,
+  });
+  assert.equal(zero.inventoryStopLossCents, 0);
+  assert.equal(zero.inventorySkewCentsPerContract, 0);
+  assert.equal(zero.exitUrgencyStartSec, 0);
+
+  const tuned = new MakerQuoter();
+  await tuned.initialize({
+    config: {
+      INVENTORY_STOP_LOSS_CENTS: 8,
+      INVENTORY_SKEW_CENTS_PER_CONTRACT: 0.2,
+      EXIT_URGENCY_START_SEC: 240,
+    },
+    registry: { get: () => null },
+    tradingStore: null,
+  });
+  assert.equal(tuned.inventoryStopLossCents, 8);
+  assert.equal(tuned.inventorySkewCentsPerContract, 0.2);
+  assert.equal(tuned.exitUrgencyStartSec, 240);
+
+  const harness = createHarness({
+    legacy: false,
+    options: { stopLossCents: 0, skewCentsPerContract: 0, exitUrgencySec: 0 },
+  });
+  assert.equal(harness.mq.inventoryStopLossCents, 0);
+  assert.equal(harness.mq.inventorySkewCentsPerContract, 0);
+  assert.equal(harness.mq.exitUrgencyStartSec, 0);
 });
 
 test('backtest harness defaults match live strategy controls', () => {
   const harness = createHarness({ legacy: false });
-  assert.equal(harness.mq.inventoryStopLossCents, 8);
-  assert.equal(harness.mq.inventorySkewCentsPerContract, 0.2);
+  assert.equal(harness.mq.inventoryStopLossCents, 0);
+  assert.equal(harness.mq.inventorySkewCentsPerContract, 0);
   assert.equal(harness.mq.maxInventorySkewCents, 5);
-  assert.equal(harness.mq.exitUrgencyStartSec, 240);
+  assert.equal(harness.mq.exitUrgencyStartSec, 180);
   assert.equal(harness.mq.maxQuoteBookSpread, 0.25);
   assert.equal(harness.mq.polyLeadWeight, 0);
   assert.equal(harness.mq.toxicPolyDelta, 0.08);

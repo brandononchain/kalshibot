@@ -59,7 +59,7 @@ const config = {
   FLATTEN_ALLOW_TAKER: process.env.FLATTEN_ALLOW_TAKER !== 'false',
   INVENTORY_STOP_LOSS_CENTS: (() => {
     const v = parseFloat(process.env.INVENTORY_STOP_LOSS_CENTS);
-    return Number.isFinite(v) ? v : 8;
+    return Number.isFinite(v) ? v : 0;
   })(),
   STOP_LOSS_COOLDOWN_MS: parseInt(process.env.STOP_LOSS_COOLDOWN_MS, 10) || 30000,
   STALE_BOOK_GAP_MS: (() => {
@@ -69,7 +69,7 @@ const config = {
   // Inventory skew (cents/contract) — additive with AS_GAMMA; 0 → pure AS_GAMMA
   INVENTORY_SKEW_CENTS_PER_CONTRACT: (() => {
     const v = parseFloat(process.env.INVENTORY_SKEW_CENTS_PER_CONTRACT);
-    return Number.isFinite(v) ? v : 0.2;
+    return Number.isFinite(v) ? v : 0;
   })(),
   MAX_INVENTORY_SKEW_CENTS: (() => {
     const v = parseFloat(process.env.MAX_INVENTORY_SKEW_CENTS);
@@ -77,7 +77,7 @@ const config = {
   })(),
   EXIT_URGENCY_START_SEC: (() => {
     const v = parseInt(process.env.EXIT_URGENCY_START_SEC, 10);
-    return Number.isFinite(v) ? v : 240;
+    return Number.isFinite(v) ? v : 180;
   })(),
   MAX_QUOTE_BOOK_SPREAD: (() => {
     const v = parseFloat(process.env.MAX_QUOTE_BOOK_SPREAD);
