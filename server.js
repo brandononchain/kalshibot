@@ -59,10 +59,30 @@ const config = {
   FLATTEN_ALLOW_TAKER: process.env.FLATTEN_ALLOW_TAKER !== 'false',
   INVENTORY_STOP_LOSS_CENTS: (() => {
     const v = parseFloat(process.env.INVENTORY_STOP_LOSS_CENTS);
-    return Number.isFinite(v) ? v : 0;
+    return Number.isFinite(v) ? v : 8;
   })(),
   STOP_LOSS_COOLDOWN_MS: parseInt(process.env.STOP_LOSS_COOLDOWN_MS, 10) || 30000,
-  STALE_BOOK_GAP_MS: parseInt(process.env.STALE_BOOK_GAP_MS, 10) || 2000,
+  STALE_BOOK_GAP_MS: (() => {
+    const v = parseInt(process.env.STALE_BOOK_GAP_MS, 10);
+    return Number.isFinite(v) ? v : 2000;
+  })(),
+  // Inventory skew (cents/contract) — additive with AS_GAMMA; 0 → pure AS_GAMMA
+  INVENTORY_SKEW_CENTS_PER_CONTRACT: (() => {
+    const v = parseFloat(process.env.INVENTORY_SKEW_CENTS_PER_CONTRACT);
+    return Number.isFinite(v) ? v : 0.2;
+  })(),
+  MAX_INVENTORY_SKEW_CENTS: (() => {
+    const v = parseFloat(process.env.MAX_INVENTORY_SKEW_CENTS);
+    return Number.isFinite(v) ? v : 5;
+  })(),
+  EXIT_URGENCY_START_SEC: (() => {
+    const v = parseInt(process.env.EXIT_URGENCY_START_SEC, 10);
+    return Number.isFinite(v) ? v : 240;
+  })(),
+  MAX_QUOTE_BOOK_SPREAD: (() => {
+    const v = parseFloat(process.env.MAX_QUOTE_BOOK_SPREAD);
+    return Number.isFinite(v) ? v : 0.25;
+  })(),
 
   // Two-sided maker + toxic shield + exit protect
   BASE_HALF_SPREAD: parseFloat(process.env.BASE_HALF_SPREAD)
@@ -92,6 +112,8 @@ const config = {
 
   // Legacy POLY_ARB_* taker — off by default (use Poly WS for lead-lag only)
   ENABLE_POLY_ARB_TAKER: process.env.ENABLE_POLY_ARB_TAKER === 'true',
+  // DIRECTIONAL_YES/NO taker — hard-disabled when MAKER_QUOTING=true unless true
+  ENABLE_DIRECTIONAL_TAKER: process.env.ENABLE_DIRECTIONAL_TAKER === 'true',
 
   SERIES_TICKER: process.env.SERIES_TICKER || 'KXBTC15M',
   SLOT_DURATION: parseInt(process.env.SLOT_DURATION, 10) || 900,

@@ -32,6 +32,9 @@ test('parse dollars and fixed-point counts', () => {
   assert.equal(parseDollars('0.3700'), 0.37);
   assert.equal(formatDollars(0.37), '0.3700');
   assert.equal(parseFixedPointCount('10.00'), 10);
+  // Empty-book stubs must not parse as a real BBO
+  assert.equal(parseDollars('0.0000'), null);
+  assert.equal(parseDollars(0), null);
 });
 
 test('normalizeMarket prefers *_dollars and floor_strike', () => {

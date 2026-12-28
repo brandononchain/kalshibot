@@ -1,9 +1,9 @@
 'use strict';
 
 /**
- * Train/Holdout ablation defaults (PR #21):
- * POLY_LEAD_WEIGHT=0, TOXIC_POLY_DELTA=0.08, INVENTORY_STOP_LOSS_CENTS=0,
- * poly slug-rollover reset, TWO_SIDED_FLAT_QUOTING decoupling.
+ * Train/Holdout ablation defaults (PR #21 + PR #22):
+ * POLY_LEAD_WEIGHT=0, TOXIC_POLY_DELTA=0.08, TWO_SIDED_FLAT_QUOTING decoupling,
+ * poly slug-rollover reset. PR #22 raises INVENTORY_STOP_LOSS_CENTS default to 8.
  */
 
 const test = require('node:test');
@@ -353,23 +353,33 @@ test('TWO_SIDED_FLAT_QUOTING=false disables flat NO-bid but keeps shield', async
 });
 
 // ---------------------------------------------------------------------------
-// (e) INVENTORY_STOP_LOSS_CENTS=0 default
+// (e) INVENTORY_STOP_LOSS_CENTS default (PR #22 → 8; 0 still disables)
 // ---------------------------------------------------------------------------
 
-test('DEFAULT_INVENTORY_STOP_LOSS_CENTS is 0', () => {
-  assert.equal(MakerQuoter.DEFAULT_INVENTORY_STOP_LOSS_CENTS, 0);
+test('DEFAULT_INVENTORY_STOP_LOSS_CENTS is 8', () => {
+  assert.equal(MakerQuoter.DEFAULT_INVENTORY_STOP_LOSS_CENTS, 8);
   const mq = new MakerQuoter();
-  assert.equal(mq.inventoryStopLossCents, 0);
+  assert.equal(mq.inventoryStopLossCents, 8);
 });
 
-test('backtest harness defaults: stop-loss 0, poly lead 0, toxic 0.08, two-sided', () => {
+test('backtest harness defaults: stop-loss 8, poly lead 0, toxic 0.08, two-sided', () => {
   const harness = createHarness({ legacy: false });
-  assert.equal(harness.mq.inventoryStopLossCents, 0);
+  assert.equal(harness.mq.inventoryStopLossCents, 8);
   assert.equal(harness.mq.polyLeadWeight, 0);
   assert.equal(harness.mq.toxicPolyDelta, 0.08);
   assert.equal(harness.mq.twoSidedFlatQuoting, true);
   assert.equal(harness.mq.context.config.POLY_LEAD_WEIGHT, 0);
   assert.equal(harness.mq.context.config.TOXIC_POLY_DELTA, 0.08);
+});
+
+test('INVENTORY_STOP_LOSS_CENTS=0 still disables via initialize', async () => {
+  const mq = new MakerQuoter();
+  await mq.initialize({
+    config: { INVENTORY_STOP_LOSS_CENTS: 0 },
+    registry: { get: () => null },
+    tradingStore: null,
+  });
+  assert.equal(mq.inventoryStopLossCents, 0);
 });
 
 test('parseArgs accepts --poly-shield-threshold --two-sided --yes-only', () => {
