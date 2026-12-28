@@ -111,7 +111,7 @@ class KalshiMarketData extends BaseSkill {
     this.restFallback = false;
 
     // Virtual fill / reprice is owned by MasterAgent's orderbook hook via
-    // MakerQuoter.handleBookEvent (reprice-before-fill, no coalesce lag).
+    // MakerQuoter.handleBookEvent (fill-before-reprice, no coalesce lag).
     // Only fall back here when the master hook is not wired yet.
     const maker = this.context.registry.get('maker-quoter');
     if (maker && !maker._bookEventOwnedByMaster && maker.onBookUpdate) {

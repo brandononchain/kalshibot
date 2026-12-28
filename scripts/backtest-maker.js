@@ -26,6 +26,7 @@ const { openCaptureReadStream } = require('../lib/capture-io');
 const { KalshiCaptureReplay } = require('../lib/kalshi-capture-replay');
 const MakerQuoter = require('../agents/skills/trading/maker-quoter');
 const { estimateTakerFeeDollars } = require('../lib/kalshi-economics');
+const { normalizeWsTrade } = require('../lib/kalshi-v2');
 const {
   fairProbUp,
   calibrateSigma,
@@ -1297,16 +1298,11 @@ async function processRecord(harness, replay, record, clock) {
 
   if (type === 'kalshi_ws' && payload?.type === 'trade') {
     const msg = payload.msg || {};
-    const ticker = msg.market_ticker || msg.ticker;
-    const price = Number(
-      msg.yes_price_dollars
-      || msg.price
-      || (msg.yes_price != null ? msg.yes_price / 100 : NaN)
-    );
-    const count = Math.floor(Number(msg.count) || 0);
-    if (ticker && Number.isFinite(price) && count > 0) {
-      harness.mq.onTrade({ ticker, price, count, side: msg.taker_side || 'yes' });
-      const quoted = await harness.mq.quoteMarket({ ticker });
+    // Live captures use yes_price_dollars + count_fp; legacy fixtures use price + count.
+    const trade = normalizeWsTrade(msg);
+    if (trade) {
+      harness.mq.onTrade(trade);
+      const quoted = await harness.mq.quoteMarket({ ticker: trade.ticker });
       harness.recordShield(quoted);
       harness.markEquity(ts);
     }

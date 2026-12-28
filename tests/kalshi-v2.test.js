@@ -9,6 +9,7 @@ const {
   normalizeMarket,
   normalizeOrder,
   normalizePosition,
+  normalizeWsTrade,
   buildCreateOrderV2,
   extractFillCount,
 } = require('../lib/kalshi-v2');
@@ -70,6 +71,40 @@ test('normalizeOrder reads fill_count_fp', () => {
   assert.equal(extractFillCount(o), 3);
   assert.equal(o.remainingCount, 7);
   assert.equal(o.yesPrice, 0.55);
+});
+
+test('normalizeWsTrade reads live yes_price_dollars + count_fp and legacy price + count', () => {
+  const live = normalizeWsTrade({
+    market_ticker: 'KXBTC15M-T',
+    yes_price_dollars: '0.6900',
+    count_fp: '70.77',
+    taker_side: 'no',
+  });
+  assert.deepEqual(live, {
+    ticker: 'KXBTC15M-T',
+    price: 0.69,
+    count: 70,
+    side: 'no',
+  });
+
+  const legacy = normalizeWsTrade({
+    ticker: 'T1',
+    price: 0.42,
+    count: 3,
+    side: 'yes',
+  });
+  assert.deepEqual(legacy, { ticker: 'T1', price: 0.42, count: 3, side: 'yes' });
+
+  // count_fp preferred over legacy count when both present
+  const both = normalizeWsTrade({
+    ticker: 'T2',
+    yes_price_dollars: '0.5000',
+    count_fp: '5.90',
+    count: 99,
+  });
+  assert.equal(both.count, 5);
+
+  assert.equal(normalizeWsTrade({ market_ticker: 'T', yes_price_dollars: '0.5' }), null);
 });
 
 test('normalizePosition uses signed position_fp', () => {
