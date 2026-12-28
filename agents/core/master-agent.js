@@ -309,11 +309,12 @@ class MasterAgent extends EventEmitter {
       if (ws) {
         ws.on('orderbook', (evt) => {
           if (!this.running) return;
-          // Reprice BEFORE fill-match so resting quotes are not checked against
-          // a stale book across the coalesce window. Fire-and-forget keeps the
-          // WS listener non-blocking; post_only clamp prevents same-book self-fill.
+          // Fill-match BEFORE reprice (parity with backtest-maker.js).
+          // Stale-gap invalidation runs first inside handleBookEvent; post_only
+          // clamp on the subsequent quoteMarket prevents same-book self-fill.
+          // Fire-and-forget keeps the WS listener non-blocking.
           // kalshi-market-data updates market state first; skip its fill path when
-          // this hook owns reprice→fill ordering (see MakerQuoter.handleBookEvent).
+          // this hook owns fill→reprice ordering (see MakerQuoter.handleBookEvent).
           const ticker = evt?.ticker;
           if (maker?.handleBookEvent && ticker) {
             Promise.resolve(maker.handleBookEvent(evt)).catch(() => {});
@@ -328,6 +329,7 @@ class MasterAgent extends EventEmitter {
         ws.on('trade', (trade) => {
           if (!this.running) return;
           const ticker = trade?.market_ticker || trade?.ticker;
+          // Pass raw WS trade (yes_price_dollars / count_fp); onTrade normalizes.
           if (maker?.onTrade) maker.onTrade({ ticker, ...trade });
           this._scheduleMakerEval('trade');
         });

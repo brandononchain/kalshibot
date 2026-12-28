@@ -11,7 +11,7 @@
 const BaseSkill = require('../../core/base-skill');
 const { quotePrices, clampPostOnlyQuotes } = require('../../../lib/avellaneda-stoikov');
 const { ToxicFlowGuard } = require('../../../lib/toxic-flow');
-const { buildCreateOrderV2 } = require('../../../lib/kalshi-v2');
+const { buildCreateOrderV2, normalizeWsTrade } = require('../../../lib/kalshi-v2');
 const { effectiveTau, shrinkFairToKalshiMid } = require('../../../lib/brti-settlement');
 const { estimateTakerFeeDollars } = require('../../../lib/kalshi-economics');
 
@@ -345,9 +345,12 @@ class MakerQuoter extends BaseSkill {
   }
 
   /**
-   * Live book-event path: stale-gap cancel → reprice → fill-match.
-   * Ordering matches the desired live/replay parity (no 50ms coalesce lag).
-   * post_only clamp ensures newly posted quotes cannot self-fill on the same book.
+   * Live book-event path: stale-gap cancel → fill-match → reprice.
+   * Parity with scripts/backtest-maker.js:
+   *   1) Invalidate resting quotes on staleBookGapMs / snapshot gaps
+   *   2) Match fills against EXISTING resting quotes (onBookUpdate)
+   *   3) Reprice (quoteMarket) with post_only clamp so newly posted quotes
+   *      cannot self-fill on this same book event
    */
   async handleBookEvent({ ticker, quotes, ts } = {}) {
     if (!ticker) return { fills: 0 };
@@ -363,13 +366,19 @@ class MakerQuoter extends BaseSkill {
     }
     this._lastBookTs.set(ticker, now);
 
-    // Reprice first so resting quotes reflect the new book before fill match.
+    // Fill-match first against resting quotes that survived gap invalidation.
+    // Repricing before this step would post_only-clamp quotes away from the
+    // incoming BBO and make BBO-cross virtual fills impossible.
+    let fillResult = { fills: 0 };
+    if (quotes) {
+      fillResult = this.onBookUpdate({ ticker, quotes, ts: now });
+    }
+
     try {
       await this.quoteMarket({ ticker });
-    } catch (_) { /* ignore quote errors; still attempt fill match */ }
+    } catch (_) { /* ignore quote errors after fill match */ }
 
-    if (quotes) return this.onBookUpdate({ ticker, quotes, ts: now });
-    return { fills: 0, repriced: true };
+    return { ...fillResult, repriced: true };
   }
 
   /**
@@ -972,14 +981,18 @@ class MakerQuoter extends BaseSkill {
     return { fills: fills.length, details: fills };
   }
 
-  onTrade({ ticker, price, count, side }) {
-    if (!this.dryRun || !ticker) return { fills: 0 };
+  /**
+   * Trade-print fill matching. Accepts either normalized { ticker, price, count, side }
+   * or raw Kalshi WS trade payloads ({ yes_price_dollars, count_fp, taker_side, ... }).
+   */
+  onTrade(raw = {}) {
+    if (!this.dryRun) return { fills: 0 };
+    const trade = normalizeWsTrade(raw);
+    if (!trade) return { fills: 0 };
+    const { ticker, price: px, count: sz, side: _side } = trade;
     const eventGen = this._nextMarketEvent();
     const q = this.activeQuotes.get(ticker);
     if (!q) return { fills: 0 };
-    const px = Number(price);
-    const sz = Math.max(0, Math.floor(Number(count) || 0));
-    if (!Number.isFinite(px) || sz <= 0) return { fills: 0 };
 
     const fills = [];
     if (this._sideFillEligible(q, 'bid', eventGen) && q.bidRemaining > 0 && px <= q.bid) {
