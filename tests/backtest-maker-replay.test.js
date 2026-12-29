@@ -365,15 +365,11 @@ test('remaining open inventory is marked-to-market at end', async () => {
   // Either we filled and have open MTM, or no fill — both valid; fields must exist
   assert.ok(Number.isFinite(summary.unrealizedPnL));
   assert.ok(Number.isFinite(summary.totalNetPnL));
+  // Fees are already netted into realizedPnL — do not subtract again.
   assert.ok(
-    summary.totalNetPnL
-      === summary.realizedPnL + summary.unrealizedPnL
-        - summary.estimatedMakerFees - summary.estimatedTakerFees
-      || Math.abs(
-        summary.totalNetPnL
-        - (summary.realizedPnL + summary.unrealizedPnL
-          - summary.estimatedMakerFees - summary.estimatedTakerFees)
-      ) < 1e-9
+    Math.abs(
+      summary.totalNetPnL - (summary.realizedPnL + summary.unrealizedPnL)
+    ) < 1e-9
   );
   assert.ok('shield' in summary);
   assert.ok(Number.isFinite(summary.shield.quoteCycles));
@@ -551,7 +547,7 @@ test('streamRecords yields rows without buffering the full set', async () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('MarkoutTracker resolves 5s/15s on the fly and bounds pending window', () => {
+test('MarkoutTracker resolves 5s/15s/30s/60s on the fly and bounds pending window', () => {
   const mt = new MarkoutTracker();
   const t0 = 1_700_000_000_000;
   mt.onFill({
@@ -569,9 +565,15 @@ test('MarkoutTracker resolves 5s/15s on the fly and bounds pending window', () =
   assert.ok(Math.abs(mt.samples5[0] - (0.52 - 0.50)) < 1e-9);
   assert.equal(mt.samples15.length, 0);
 
-  // Mid at +16s resolves 15s markout
+  // Mid at +16s resolves 15s markout (30s/60s still pending)
   mt.onMid('T1', 0.55, t0 + 16_000);
   assert.equal(mt.samples15.length, 1);
+  assert.ok(mt.pending.length >= 1);
+
+  mt.onMid('T1', 0.56, t0 + 31_000);
+  assert.equal(mt.samples30.length, 1);
+  mt.onMid('T1', 0.57, t0 + 61_000);
+  assert.equal(mt.samples60.length, 1);
   assert.equal(mt.pending.length, 0);
 
   // Stale pending beyond rolling window is dropped
@@ -583,6 +585,8 @@ test('MarkoutTracker resolves 5s/15s on the fly and bounds pending window', () =
   assert.equal(mt.pending.length, 0, 'stale pending dropped past rolling window');
   assert.equal(MARKOUT_HORIZONS_MS.m5, 5000);
   assert.equal(MARKOUT_HORIZONS_MS.m15, 15000);
+  assert.equal(MARKOUT_HORIZONS_MS.m30, 30000);
+  assert.equal(MARKOUT_HORIZONS_MS.m60, 60000);
 });
 
 test('streaming multi-file --compare replay stays O(1) and reports markouts', async () => {

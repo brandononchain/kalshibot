@@ -5,13 +5,16 @@
  * Offline MakerQuoter DRY_RUN replay over capture JSONL / .jsonl.gz.
  *
  * Usage:
- *   node scripts/backtest-maker.js <file1.jsonl.gz> [file2.jsonl.gz ...] [--legacy] [--compare] [--json]
- *   node scripts/backtest-maker.js --file-list <paths.txt> [--legacy] [--compare] [--json]
+ *   node scripts/backtest-maker.js <file1.jsonl.gz> [file2.jsonl.gz ...] [--legacy] [--compare] [--compare-fill-model] [--json]
+ *   node scripts/backtest-maker.js --file-list <paths.txt> [--optimistic|--realistic] [--compare-fill-model]
  *
- *   --legacy     PR #20 long-only / bid-only-when-flat (LEGACY_LONG_ONLY)
- *   --compare    Run both modes and print a side-by-side A/B summary
- *   --json       Emit machine-readable JSON summary (or A/B object)
- *   --file-list  Text file with one capture path per line
+ *   --legacy              PR #20 long-only / bid-only-when-flat (LEGACY_LONG_ONLY)
+ *   --compare             Run legacy vs two-sided A/B
+ *   --compare-fill-model  Optimistic vs realistic paper-fill model A/B
+ *   --optimistic          Legacy immediate fills (no queue/latency)
+ *   --realistic           Queue-aware + latency + maker fees (default)
+ *   --json                Emit machine-readable JSON summary (or A/B object)
+ *   --file-list           Text file with one capture path per line
  *
  * Multiple files are stitched chronologically into ONE continuous MakerQuoter
  * session (inventory, cash, avg entry, shield state carry across chunks).
@@ -25,8 +28,19 @@ const readline = require('readline');
 const { openCaptureReadStream } = require('../lib/capture-io');
 const { KalshiCaptureReplay } = require('../lib/kalshi-capture-replay');
 const MakerQuoter = require('../agents/skills/trading/maker-quoter');
-const { estimateTakerFeeDollars } = require('../lib/kalshi-economics');
+const {
+  estimateTakerFeeDollars,
+  estimateMakerFeeDollars,
+} = require('../lib/kalshi-economics');
 const { normalizeWsTrade } = require('../lib/kalshi-v2');
+const {
+  parseFillModel,
+  classifyFillReason,
+  DEFAULT_ORDER_ACK_LATENCY_MS,
+  DEFAULT_CANCEL_ACK_LATENCY_MS,
+  DEFAULT_CANCEL_AHEAD_FRACTION,
+  DEFAULT_MAKER_FEE_MULTIPLIER,
+} = require('../lib/paper-fill-sim');
 const {
   fairProbUp,
   calibrateSigma,
@@ -216,6 +230,7 @@ function parseArgs(argv) {
   const inputs = [];
   let legacy = false;
   let compare = false;
+  let compareFillModel = false;
   let json = false;
   let fileList = null;
   let flattenSec = null;
@@ -231,18 +246,46 @@ function parseArgs(argv) {
   let baseHalfSpread = null;
   let maxInventory = null;
   let maxBookSpread = null;
+  let fillModel = null;
+  let orderAckLatencyMs = null;
+  let cancelAckLatencyMs = null;
+  let cancelAheadFraction = null;
+  let makerFeeMultiplier = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') return { help: true };
     if (arg === '--legacy') legacy = true;
     else if (arg === '--compare') compare = true;
+    else if (arg === '--compare-fill-model') compareFillModel = true;
     else if (arg === '--json') json = true;
     else if (arg === '--two-sided') twoSidedFlatQuoting = true;
     else if (arg === '--yes-only') twoSidedFlatQuoting = false;
+    else if (arg === '--optimistic') fillModel = 'optimistic';
+    else if (arg === '--realistic') fillModel = 'realistic';
     else if (arg === '--file-list') {
       const value = argv[++i];
       if (!value || value.startsWith('--')) throw new Error('--file-list requires a path');
       fileList = path.resolve(value);
+    } else if (arg === '--fill-model') {
+      const value = argv[++i];
+      if (!value || value.startsWith('--')) throw new Error('--fill-model requires realistic|optimistic');
+      fillModel = parseFillModel(value);
+    } else if (arg === '--order-ack-latency-ms') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--order-ack-latency-ms requires a number');
+      orderAckLatencyMs = value;
+    } else if (arg === '--cancel-ack-latency-ms') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--cancel-ack-latency-ms requires a number');
+      cancelAckLatencyMs = value;
+    } else if (arg === '--cancel-ahead-fraction') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--cancel-ahead-fraction requires a number');
+      cancelAheadFraction = value;
+    } else if (arg === '--maker-fee-multiplier') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--maker-fee-multiplier requires a number');
+      makerFeeMultiplier = value;
     } else if (arg === '--flatten-sec') {
       const value = Number(argv[++i]);
       if (!Number.isFinite(value)) throw new Error('--flatten-sec requires a number');
@@ -311,6 +354,7 @@ function parseArgs(argv) {
     inputs,
     legacy,
     compare,
+    compareFillModel,
     json,
     flattenSec,
     entryCutoffSec,
@@ -325,6 +369,11 @@ function parseArgs(argv) {
     baseHalfSpread,
     maxInventory,
     maxBookSpread,
+    fillModel,
+    orderAckLatencyMs,
+    cancelAckLatencyMs,
+    cancelAheadFraction,
+    makerFeeMultiplier,
   };
 }
 
@@ -392,19 +441,26 @@ async function streamRecords(filePaths, onRecord) {
   return count;
 }
 
-const MARKOUT_HORIZONS_MS = Object.freeze({ m5: 5000, m15: 15000 });
-const MARKOUT_PENDING_MAX_AGE_MS = 30_000;
+const MARKOUT_HORIZONS_MS = Object.freeze({
+  m5: 5000,
+  m15: 15000,
+  m30: 30000,
+  m60: 60000,
+});
+const MARKOUT_PENDING_MAX_AGE_MS = 90_000;
 
 /**
- * On-the-fly 5s/15s markout tracker — O(pending fills) RAM, not O(all mids).
- * Pending fills older than ~30s without a mid sample are dropped.
+ * On-the-fly 5s/15s/30s/60s markout tracker — O(pending fills) RAM.
+ * Pending fills older than ~90s without a mid sample are dropped.
  */
 class MarkoutTracker {
   constructor() {
-    /** @type {{ ts: number, ticker: string, entryMid: number, sign: number, resolved5: boolean, resolved15: boolean }[]} */
+    /** @type {object[]} */
     this.pending = [];
     this.samples5 = [];
     this.samples15 = [];
+    this.samples30 = [];
+    this.samples60 = [];
     /** Last mid per ticker (and a global fallback) for resolve-at-horizon */
     this.lastMidByTicker = new Map();
     this.lastMid = null;
@@ -427,6 +483,8 @@ class MarkoutTracker {
       sign,
       resolved5: false,
       resolved15: false,
+      resolved30: false,
+      resolved60: false,
     });
   }
 
@@ -444,27 +502,39 @@ class MarkoutTracker {
     return this.lastMid?.mid ?? null;
   }
 
+  _allResolved(p) {
+    return p.resolved5 && p.resolved15 && p.resolved30 && p.resolved60;
+  }
+
   _resolve(nowTs) {
     const still = [];
     for (const p of this.pending) {
       const age = nowTs - p.ts;
-      if (age > MARKOUT_PENDING_MAX_AGE_MS && p.resolved5 && p.resolved15) continue;
-      if (age > MARKOUT_PENDING_MAX_AGE_MS && !p.resolved15) {
-        // Drop unresolved past the rolling window
+      if (age > MARKOUT_PENDING_MAX_AGE_MS && this._allResolved(p)) continue;
+      if (age > MARKOUT_PENDING_MAX_AGE_MS && !p.resolved60) {
         continue;
       }
       const mid = this._midFor(p.ticker);
       if (Number.isFinite(mid)) {
+        const signed = p.sign * (mid - p.entryMid);
         if (!p.resolved5 && nowTs >= p.ts + MARKOUT_HORIZONS_MS.m5) {
-          this.samples5.push(p.sign * (mid - p.entryMid));
+          this.samples5.push(signed);
           p.resolved5 = true;
         }
         if (!p.resolved15 && nowTs >= p.ts + MARKOUT_HORIZONS_MS.m15) {
-          this.samples15.push(p.sign * (mid - p.entryMid));
+          this.samples15.push(signed);
           p.resolved15 = true;
         }
+        if (!p.resolved30 && nowTs >= p.ts + MARKOUT_HORIZONS_MS.m30) {
+          this.samples30.push(signed);
+          p.resolved30 = true;
+        }
+        if (!p.resolved60 && nowTs >= p.ts + MARKOUT_HORIZONS_MS.m60) {
+          this.samples60.push(signed);
+          p.resolved60 = true;
+        }
       }
-      if (!(p.resolved5 && p.resolved15) && age <= MARKOUT_PENDING_MAX_AGE_MS) {
+      if (!this._allResolved(p) && age <= MARKOUT_PENDING_MAX_AGE_MS) {
         still.push(p);
       }
     }
@@ -472,16 +542,20 @@ class MarkoutTracker {
   }
 
   flush(nowTs) {
-    if (Number.isFinite(nowTs)) this._resolve(nowTs + MARKOUT_HORIZONS_MS.m15);
+    if (Number.isFinite(nowTs)) this._resolve(nowTs + MARKOUT_HORIZONS_MS.m60);
   }
 
   summary() {
     return {
       markout5s: median(this.samples5),
       markout15s: median(this.samples15),
+      markout30s: median(this.samples30),
+      markout60s: median(this.samples60),
       pending: this.pending.length,
       samples5: this.samples5.length,
       samples15: this.samples15.length,
+      samples30: this.samples30.length,
+      samples60: this.samples60.length,
     };
   }
 }
@@ -551,6 +625,19 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
   const maxBookSpread = Number.isFinite(options.maxBookSpread)
     ? options.maxBookSpread
     : MakerQuoter.DEFAULT_MAX_QUOTE_BOOK_SPREAD;
+  const fillModel = parseFillModel(options.fillModel);
+  const orderAckLatencyMs = Number.isFinite(options.orderAckLatencyMs)
+    ? Math.max(0, options.orderAckLatencyMs)
+    : DEFAULT_ORDER_ACK_LATENCY_MS;
+  const cancelAckLatencyMs = Number.isFinite(options.cancelAckLatencyMs)
+    ? Math.max(0, options.cancelAckLatencyMs)
+    : DEFAULT_CANCEL_ACK_LATENCY_MS;
+  const cancelAheadFraction = Number.isFinite(options.cancelAheadFraction)
+    ? Math.max(0, Math.min(1, options.cancelAheadFraction))
+    : DEFAULT_CANCEL_AHEAD_FRACTION;
+  const makerFeeMultiplier = Number.isFinite(options.makerFeeMultiplier)
+    ? Math.max(0, options.makerFeeMultiplier)
+    : DEFAULT_MAKER_FEE_MULTIPLIER;
 
   const nowFn = () => (clock ? clock.get() : Date.now());
 
@@ -582,6 +669,11 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
   mq.exitUrgencyStartSec = Math.max(0, exitUrgencySec);
   mq.maxQuoteBookSpread = Math.max(0, maxBookSpread);
   mq.staleBookGapMs = staleBookGapMs;
+  mq.paperFillModel = fillModel;
+  mq.orderAckLatencyMs = orderAckLatencyMs;
+  mq.cancelAckLatencyMs = cancelAckLatencyMs;
+  mq.cancelAheadFraction = cancelAheadFraction;
+  mq.makerFeeMultiplier = makerFeeMultiplier;
   mq.summaryLogMs = 1e12; // silence summary spam in replay
   // Prevent the first _maybeSummaryLog (lastSummaryAt=0) from printing to stdout
   // and corrupting --json output.
@@ -628,6 +720,11 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
       POLY_LEAD_WEIGHT: 0,
       SLOT_DURATION: 900,
       SIGMA_FLOOR: 1e-4,
+      PAPER_FILL_MODEL: fillModel,
+      ORDER_ACK_LATENCY_MS: orderAckLatencyMs,
+      CANCEL_ACK_LATENCY_MS: cancelAckLatencyMs,
+      CANCEL_AHEAD_FRACTION: cancelAheadFraction,
+      KALSHI_MAKER_FEE_MULTIPLIER: makerFeeMultiplier,
     },
     registry: {
       get: (name) => {
@@ -982,8 +1079,34 @@ function summarize(harness, label) {
   const wins = [];
   const losses = [];
   const flats = [];
-  const makerFees = 0; // post_only maker fee = $0 on KXBTC15M
+  // Maker fees are already netted into realizedPnL / fill.pnl via _recordVirtualFill.
+  // Sum stamped fees for reporting (KXBTC15M default M=0 → $0).
+  let makerFees = 0;
   let takerFees = 0;
+  const pnlByFillType = {
+    trade_cross_at_price: { count: 0, pnl: 0, fees: 0 },
+    trade_cross_through: { count: 0, pnl: 0, fees: 0 },
+    bbo_cross: { count: 0, pnl: 0, fees: 0 },
+    flatten: { count: 0, pnl: 0, fees: 0 },
+    expiry: { count: 0, pnl: 0, fees: 0 },
+    other: { count: 0, pnl: 0, fees: 0 },
+  };
+
+  for (const f of fillEvents) {
+    if (f.action !== 'buy' && f.action !== 'sell' && f.action !== 'settle') continue;
+    const bucket = classifyFillReason(f.reason);
+    if (!pnlByFillType[bucket]) pnlByFillType[bucket] = { count: 0, pnl: 0, fees: 0 };
+    pnlByFillType[bucket].count += 1;
+    pnlByFillType[bucket].pnl += Number(f.pnl) || 0;
+    pnlByFillType[bucket].fees += Number(f.fee) || 0;
+  }
+
+  for (const f of trades) {
+    const fee = Number.isFinite(f.fee)
+      ? f.fee
+      : estimateMakerFeeDollars(f.price, Math.abs(f.size), mq.makerFeeMultiplier || 0);
+    if (Number.isFinite(fee) && fee > 0) makerFees += fee;
+  }
 
   for (const f of flattens) {
     // Prefer fee stamped on the fill; else estimate (informational only —
@@ -1042,9 +1165,9 @@ function summarize(harness, label) {
   harness.markEquity();
 
   const realizedPnL = status.realizedPnL;
-  // Taker flatten fees are already deducted inside realizedPnL / fill.pnl —
-  // do not subtract estimatedTakerFees again (would double-count).
-  const totalNetPnL = realizedPnL + unrealizedPnL - makerFees;
+  // Maker + taker fees are already deducted inside realizedPnL / fill.pnl —
+  // do not subtract estimatedMakerFees / estimatedTakerFees again.
+  const totalNetPnL = realizedPnL + unrealizedPnL;
   const openPositions = openPositionsSnapshot(harness);
   harness.markouts.flush(harness.nowFn());
   const marks = harness.markouts.summary();
@@ -1055,6 +1178,10 @@ function summarize(harness, label) {
   const conservation = harness.mq.checkCashConservation();
   return {
     label,
+    fillModel: mq.paperFillModel || 'realistic',
+    orderAckLatencyMs: mq.orderAckLatencyMs,
+    cancelAckLatencyMs: mq.cancelAckLatencyMs,
+    makerFeeMultiplier: mq.makerFeeMultiplier,
     markets: markets.size,
     fills: trades.length,
     settlements: settlements.length,
@@ -1088,6 +1215,15 @@ function summarize(harness, label) {
     maxDrawdown: harness.maxDrawdown,
     markout5s: marks.markout5s,
     markout15s: marks.markout15s,
+    markout30s: marks.markout30s,
+    markout60s: marks.markout60s,
+    markoutSamples: {
+      s5: marks.samples5,
+      s15: marks.samples15,
+      s30: marks.samples30,
+      s60: marks.samples60,
+    },
+    pnlByFillType,
     netInventory: status.netInventory,
     virtualFills: status.virtualFills,
     shield: { ...shieldStats },
@@ -1098,6 +1234,7 @@ function printSummary(s) {
   const fmt = (n, d = 4) => (Number.isFinite(n) ? Number(n).toFixed(d) : 'n/a');
   console.log(
     `[backtest-maker] mode=${s.label}`
+    + ` fillModel=${s.fillModel || 'realistic'}`
     + ` markets=${s.markets}`
     + ` fills=${s.fills}`
     + ` wins=${s.wins} losses=${s.losses} flats=${s.flats}`
@@ -1113,17 +1250,25 @@ function printSummary(s) {
     + ` flattens=${s.flattenCount ?? 0}`
     + ` flattenPnl=$${fmt(s.flattenPnl)}`
     + ` markout5s=${fmt(s.markout5s)}`
-    + ` markout15s=${fmt(s.markout15s)}`
+    + ` markout30s=${fmt(s.markout30s)}`
+    + ` markout60s=${fmt(s.markout60s)}`
     + ` shieldBid=${s.shield?.suppressBid ?? 0}`
     + ` shieldAsk=${s.shield?.suppressAsk ?? 0}`
     + ` shieldBoth=${s.shield?.suppressBoth ?? 0}`
     + ` quoteCycles=${s.shield?.quoteCycles ?? 0}`
   );
+  if (s.pnlByFillType) {
+    const parts = Object.entries(s.pnlByFillType)
+      .filter(([, v]) => v.count > 0)
+      .map(([k, v]) => `${k}:${v.count}/$${fmt(v.pnl)}`);
+    if (parts.length) console.log(`[backtest-maker] fillTypes ${parts.join(' ')}`);
+  }
 }
 
 function printCompareTable(a, b) {
   const rows = [
     ['metric', a.label, b.label, 'delta'],
+    ['fillModel', a.fillModel, b.fillModel, ''],
     ['markets', a.markets, b.markets, b.markets - a.markets],
     ['fills', a.fills, b.fills, b.fills - a.fills],
     ['wins', a.wins, b.wins, b.wins - a.wins],
@@ -1132,7 +1277,15 @@ function printCompareTable(a, b) {
     ['realizedPnL', a.realizedPnL, b.realizedPnL, b.realizedPnL - a.realizedPnL],
     ['unrealizedPnL', a.unrealizedPnL, b.unrealizedPnL, b.unrealizedPnL - a.unrealizedPnL],
     ['totalNetPnL', a.totalNetPnL, b.totalNetPnL, b.totalNetPnL - a.totalNetPnL],
+    ['estimatedMakerFees', a.estimatedMakerFees, b.estimatedMakerFees,
+      b.estimatedMakerFees - a.estimatedMakerFees],
     ['maxDrawdown', a.maxDrawdown, b.maxDrawdown, b.maxDrawdown - a.maxDrawdown],
+    ['markout5s', a.markout5s, b.markout5s,
+      (Number(b.markout5s) || 0) - (Number(a.markout5s) || 0)],
+    ['markout30s', a.markout30s, b.markout30s,
+      (Number(b.markout30s) || 0) - (Number(a.markout30s) || 0)],
+    ['markout60s', a.markout60s, b.markout60s,
+      (Number(b.markout60s) || 0) - (Number(a.markout60s) || 0)],
     ['inferredSettlements', a.inferredSettlements, b.inferredSettlements,
       b.inferredSettlements - a.inferredSettlements],
     ['shieldBid', a.shield?.suppressBid ?? 0, b.shield?.suppressBid ?? 0,
@@ -1388,7 +1541,7 @@ async function main() {
   if (args.help) {
     console.log(
       'Usage: node scripts/backtest-maker.js <file1.jsonl.gz> [file2...] '
-      + '[--file-list paths.txt] [--legacy] [--compare] [--json]\n'
+      + '[--file-list paths.txt] [--legacy] [--compare] [--compare-fill-model] [--json]\n'
       + '  --flatten-sec N          PRE_CLOSE_FLATTEN_SEC (default 90)\n'
       + '  --entry-cutoff-sec N     NEW_ENTRY_CUTOFF_SEC (default 180)\n'
       + '  --stop-loss-cents N      INVENTORY_STOP_LOSS_CENTS (default 0; 0 disables)\n'
@@ -1402,7 +1555,18 @@ async function main() {
       + '  --max-inventory N        MAX_POSITION_SIZE (default 15)\n'
       + '  --max-book-spread N      MAX_QUOTE_BOOK_SPREAD (default 0.25)\n'
       + '  --two-sided             TWO_SIDED_FLAT_QUOTING=true (default)\n'
-      + '  --yes-only              TWO_SIDED_FLAT_QUOTING=false (flat YES-only; shield stays on)'
+      + '  --yes-only              TWO_SIDED_FLAT_QUOTING=false (flat YES-only; shield stays on)\n'
+      + '  --realistic             PAPER_FILL_MODEL=realistic (default: queue+latency+fees)\n'
+      + '  --optimistic            PAPER_FILL_MODEL=optimistic (legacy immediate fills)\n'
+      + '  --fill-model MODE       realistic|optimistic\n'
+      + '  --compare-fill-model    Side-by-side optimistic vs realistic (same strategy)\n'
+      + '  --order-ack-latency-ms N  Default 200; 0 disables\n'
+      + '  --cancel-ack-latency-ms N Default 50; prior price stays fillable briefly\n'
+      + '  --cancel-ahead-fraction N  0..1 (default 1 = cancels clear queue first)\n'
+      + '  --maker-fee-multiplier N  Kalshi M_maker (KXBTC15M default 0)\n'
+      + '\nRe-score captures on a server (side-by-side):\n'
+      + '  node scripts/backtest-maker.js --file-list /data/captures/list.txt '
+      + '--compare-fill-model --json > /tmp/fill-model-compare.json'
     );
     process.exit(0);
   }
@@ -1421,9 +1585,38 @@ async function main() {
     baseHalfSpread: args.baseHalfSpread,
     maxInventory: args.maxInventory,
     maxBookSpread: args.maxBookSpread,
+    fillModel: args.fillModel,
+    orderAckLatencyMs: args.orderAckLatencyMs,
+    cancelAckLatencyMs: args.cancelAckLatencyMs,
+    cancelAheadFraction: args.cancelAheadFraction,
+    makerFeeMultiplier: args.makerFeeMultiplier,
   };
 
   // Stream files — never load the full capture set into RAM.
+  // --compare-fill-model: optimistic vs realistic (same two-sided strategy).
+  if (args.compareFillModel) {
+    const optimistic = await runBacktest({
+      filePaths: args.inputs,
+      legacy: args.legacy,
+      options: { ...btOptions, fillModel: 'optimistic' },
+    });
+    optimistic.label = 'optimistic';
+    const realistic = await runBacktest({
+      filePaths: args.inputs,
+      legacy: args.legacy,
+      options: { ...btOptions, fillModel: 'realistic' },
+    });
+    realistic.label = 'realistic';
+    if (args.json) {
+      console.log(JSON.stringify({ optimistic, realistic }, null, 2));
+    } else {
+      printSummary(optimistic);
+      printSummary(realistic);
+      printCompareTable(optimistic, realistic);
+    }
+    return;
+  }
+
   // --compare streams the same file list twice (legacy then two-sided).
   if (args.compare) {
     const a = await runBacktest({

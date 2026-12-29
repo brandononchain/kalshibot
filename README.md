@@ -44,7 +44,7 @@ Fair value uses:
 
 ## Maker quoting
 
-On `KXBTC15M`, maker fee is $0 (`fee_type` quadratic, multiplier 1). The `maker-quoter` skill:
+On `KXBTC15M`, maker fee is **$0** by schedule (`fee_type` quadratic; series is **not** on Kalshi’s maker-fee exception list, so `KALSHI_MAKER_FEE_MULTIPLIER` defaults to `0`). Formula when M>0: `round_up(M × 0.0175 × C × P × (1−P))`. See `docs/kalshi-paper-fill-model.md`. The `maker-quoter` skill:
 
 1. Computes fair YES prob from floor_strike + spot
 2. Quotes both sides with Avellaneda–Stoikov reservation  
@@ -114,7 +114,15 @@ npm run capture:simulate -- data/captures/...
 
 # Queue-aware post_only maker replay + 70/30 report
 npm run capture:maker -- data/captures/...
+
+# MakerQuoter backtest (realistic paper fills by default)
+npm run backtest:maker -- --file-list /data/captures/list.txt --json
+
+# Side-by-side optimistic vs queue+latency+fees
+npm run backtest:maker -- --file-list /data/captures/list.txt --compare-fill-model --json
 ```
+
+Paper fill realism (queue, latency, fees): `docs/kalshi-paper-fill-model.md`.
 
 Capture defaults: gzip (`.jsonl.gz`), lean `derived_quote` (BBO + top-3, throttled), directory cap `CAPTURE_MAX_DIR_MB=2048`, and US spot feeds (Coinbase + Binance.US; set `CAPTURE_BINANCE_GLOBAL=true` only if you need global Binance). Capture never places or cancels orders.
 
