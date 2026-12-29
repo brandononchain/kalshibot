@@ -13,7 +13,25 @@ const { quotePrices, clampPostOnlyQuotes } = require('../../../lib/avellaneda-st
 const { ToxicFlowGuard } = require('../../../lib/toxic-flow');
 const { buildCreateOrderV2, normalizeWsTrade } = require('../../../lib/kalshi-v2');
 const { effectiveTau, shrinkFairToKalshiMid } = require('../../../lib/brti-settlement');
-const { estimateTakerFeeDollars } = require('../../../lib/kalshi-economics');
+const {
+  estimateTakerFeeDollars,
+  estimateMakerFeeDollars,
+} = require('../../../lib/kalshi-economics');
+const {
+  parseFillModel,
+  applyDisplayedSizeDecrease,
+  consumeTradeAgainstQueue,
+  consumeBboCross,
+  isLatencyEligible,
+  tradeCrossReason,
+  bboCrossReason,
+  restSideState,
+  pricesEqual,
+  DEFAULT_ORDER_ACK_LATENCY_MS,
+  DEFAULT_CANCEL_ACK_LATENCY_MS,
+  DEFAULT_CANCEL_AHEAD_FRACTION,
+  DEFAULT_MAKER_FEE_MULTIPLIER,
+} = require('../../../lib/paper-fill-sim');
 
 const TICK = 0.01;
 const DEFAULT_SUMMARY_LOG_MS = 30000;
@@ -156,6 +174,16 @@ class MakerQuoter extends BaseSkill {
     this.exitUrgencyStartSec = DEFAULT_EXIT_URGENCY_START_SEC;
     this.maxQuoteBookSpread = DEFAULT_MAX_QUOTE_BOOK_SPREAD;
     this.staleBookGapMs = DEFAULT_STALE_BOOK_GAP_MS;
+    /**
+     * Paper fill model: 'realistic' (queue + latency + maker fees) or
+     * 'optimistic' (legacy immediate at-price fills, no queue/latency).
+     */
+    this.paperFillModel = 'realistic';
+    this.orderAckLatencyMs = DEFAULT_ORDER_ACK_LATENCY_MS;
+    this.cancelAckLatencyMs = DEFAULT_CANCEL_ACK_LATENCY_MS;
+    this.cancelAheadFraction = DEFAULT_CANCEL_AHEAD_FRACTION;
+    /** KXBTC15M schedule default M_maker=0; override via KALSHI_MAKER_FEE_MULTIPLIER */
+    this.makerFeeMultiplier = DEFAULT_MAKER_FEE_MULTIPLIER;
     /** @type {Map<string, number>} Per-ticker last book-update ts (ms) */
     this._lastBookTs = new Map();
     /** When true, MasterAgent owns reprice→fill ordering (kalshi-md skips fill). */
@@ -316,6 +344,27 @@ class MakerQuoter extends BaseSkill {
     this.staleBookGapMs = Number.isFinite(staleGap)
       ? Math.max(0, staleGap)
       : DEFAULT_STALE_BOOK_GAP_MS;
+    this.paperFillModel = parseFillModel(
+      context.config.PAPER_FILL_MODEL ?? context.config.FILL_MODEL
+    );
+    const ackLat = Number(context.config.ORDER_ACK_LATENCY_MS);
+    this.orderAckLatencyMs = Number.isFinite(ackLat)
+      ? Math.max(0, ackLat)
+      : DEFAULT_ORDER_ACK_LATENCY_MS;
+    const cancelLat = Number(context.config.CANCEL_ACK_LATENCY_MS);
+    this.cancelAckLatencyMs = Number.isFinite(cancelLat)
+      ? Math.max(0, cancelLat)
+      : DEFAULT_CANCEL_ACK_LATENCY_MS;
+    const cancelFrac = Number(context.config.CANCEL_AHEAD_FRACTION);
+    this.cancelAheadFraction = Number.isFinite(cancelFrac)
+      ? Math.max(0, Math.min(1, cancelFrac))
+      : DEFAULT_CANCEL_AHEAD_FRACTION;
+    const makerMult = Number(
+      context.config.KALSHI_MAKER_FEE_MULTIPLIER ?? context.config.MAKER_FEE_MULTIPLIER
+    );
+    this.makerFeeMultiplier = Number.isFinite(makerMult)
+      ? Math.max(0, makerMult)
+      : DEFAULT_MAKER_FEE_MULTIPLIER;
     this.legacyLongOnly = context.config.LEGACY_LONG_ONLY === true
       || context.config.LEGACY_LONG_ONLY === 'true';
     const twoSidedCfg = context.config.TWO_SIDED_FLAT_QUOTING;
@@ -328,6 +377,15 @@ class MakerQuoter extends BaseSkill {
     }
     const startCash = Number(context.config.PAPER_STARTING_CASH);
     this.paperCash = Number.isFinite(startCash) ? startCash : 300;
+  }
+
+  _optimisticFills() {
+    return this.paperFillModel === 'optimistic';
+  }
+
+  _makerFeeFor(price, size) {
+    if (this._optimisticFills()) return 0;
+    return estimateMakerFeeDollars(price, size, this.makerFeeMultiplier);
   }
 
   /**
@@ -803,11 +861,93 @@ class MakerQuoter extends BaseSkill {
     return this._marketEventGeneration;
   }
 
-  _sideFillEligible(quote, side, eventGen) {
+  _sideFillEligible(quote, side, eventGen, now = Date.now()) {
     if (!quote) return false;
     const restedAt = side === 'bid' ? quote.bidRestGeneration : quote.askRestGeneration;
-    if (!Number.isFinite(restedAt)) return true; // legacy fixtures without generation
-    return eventGen > restedAt;
+    if (Number.isFinite(restedAt) && !(eventGen > restedAt)) return false;
+    const eligibleAt = side === 'bid' ? quote.bidEligibleAt : quote.askEligibleAt;
+    return isLatencyEligible(eligibleAt, now, this._optimisticFills());
+  }
+
+  /**
+   * Ghost cancel: after a reprice, the prior price stays fillable until
+   * cancelAckLatencyMs elapses (conservative adverse-selection assumption).
+   */
+  _armGhostCancel(quote, side, now = Date.now()) {
+    if (!quote || this._optimisticFills()) return;
+    const latency = Math.max(0, this.cancelAckLatencyMs || 0);
+    if (!(latency > 0)) return;
+    const isBid = side === 'bid';
+    const price = isBid ? quote.bid : quote.ask;
+    const remaining = isBid ? quote.bidRemaining : quote.askRemaining;
+    const queue = isBid ? quote.bidQueue : quote.askQueue;
+    if (!Number.isFinite(price) || !(remaining > 0)) return;
+    const ghost = {
+      price,
+      remaining,
+      queueAhead: Math.max(0, queue || 0),
+      expiresAt: now + latency,
+    };
+    if (isBid) quote.bidGhost = ghost;
+    else quote.askGhost = ghost;
+  }
+
+  _expireGhosts(quote, now = Date.now()) {
+    if (!quote) return;
+    if (quote.bidGhost && now >= quote.bidGhost.expiresAt) quote.bidGhost = null;
+    if (quote.askGhost && now >= quote.askGhost.expiresAt) quote.askGhost = null;
+  }
+
+  /**
+   * Shrink queue ahead when displayed BBO size at our resting price falls
+   * (cancels ahead of us). Trades are handled in onTrade.
+   */
+  _updateQueueFromBook(quote, quotes) {
+    if (!quote || this._optimisticFills()) return;
+    const yesBid = quotes?.yesBid?.price;
+    const yesAsk = quotes?.yesAsk?.price;
+    const bidSize = Math.max(0, Math.floor(Number(quotes?.yesBid?.quantity) || 0));
+    const askSize = Math.max(0, Math.floor(Number(quotes?.yesAsk?.quantity) || 0));
+
+    if (
+      Number.isFinite(quote.bid)
+      && Number.isFinite(yesBid)
+      && pricesEqual(quote.bid, yesBid)
+      && quote.bidRemaining > 0
+    ) {
+      const prev = Number.isFinite(quote.bidDisplayedSize)
+        ? quote.bidDisplayedSize
+        : bidSize;
+      quote.bidQueue = applyDisplayedSizeDecrease(
+        quote.bidQueue || 0,
+        prev,
+        bidSize,
+        this.cancelAheadFraction
+      );
+      quote.bidDisplayedSize = bidSize;
+    } else if (Number.isFinite(quote.bid)) {
+      quote.bidDisplayedSize = bidSize;
+    }
+
+    if (
+      Number.isFinite(quote.ask)
+      && Number.isFinite(yesAsk)
+      && pricesEqual(quote.ask, yesAsk)
+      && quote.askRemaining > 0
+    ) {
+      const prev = Number.isFinite(quote.askDisplayedSize)
+        ? quote.askDisplayedSize
+        : askSize;
+      quote.askQueue = applyDisplayedSizeDecrease(
+        quote.askQueue || 0,
+        prev,
+        askSize,
+        this.cancelAheadFraction
+      );
+      quote.askDisplayedSize = askSize;
+    } else if (Number.isFinite(quote.ask)) {
+      quote.askDisplayedSize = askSize;
+    }
   }
 
   _clampFillPrice(price, structure = 'tapered_deci_cent') {
@@ -885,93 +1025,173 @@ class MakerQuoter extends BaseSkill {
     const q = this.activeQuotes.get(ticker);
     if (!q) return { fills: 0 };
 
+    this._expireGhosts(q, now);
+    this._updateQueueFromBook(q, quotes);
+
     const fills = [];
     const yesAsk = quotes.yesAsk?.price;
     const yesBid = quotes.yesBid?.price;
     const askSize = Number(quotes.yesAsk?.quantity) || 0;
     const bidSize = Number(quotes.yesBid?.quantity) || 0;
+    const markMid = Number.isFinite(yesBid) && Number.isFinite(yesAsk)
+      ? (yesBid + yesAsk) / 2
+      : (Number.isFinite(yesAsk) ? yesAsk : yesBid);
 
-    // Resting bid: fill when live best ask crosses through our bid (subsequent event only)
+    // Active resting bid + optional ghost cancel bid
+    const bidTargets = [];
     if (
-      this._sideFillEligible(q, 'bid', eventGen)
-      && Number.isFinite(yesAsk) && Number.isFinite(q.bid) && yesAsk <= q.bid && q.bidRemaining > 0
+      this._sideFillEligible(q, 'bid', eventGen, now)
+      && Number.isFinite(q.bid) && q.bidRemaining > 0
     ) {
-      const ahead = Math.max(0, q.bidQueue || 0);
-      const available = Math.max(0, askSize - ahead * 0.1);
-      const fillPx = this._clampFillPrice(q.bid);
+      bidTargets.push({
+        price: q.bid,
+        remainingKey: 'bidRemaining',
+        queueKey: 'bidQueue',
+        ghost: false,
+      });
+    }
+    if (
+      q.bidGhost
+      && now < q.bidGhost.expiresAt
+      && Number.isFinite(q.bidGhost.price)
+      && q.bidGhost.remaining > 0
+    ) {
+      bidTargets.push({
+        price: q.bidGhost.price,
+        remainingKey: null,
+        queueKey: null,
+        ghost: true,
+      });
+    }
+
+    for (const target of bidTargets) {
+      if (!(Number.isFinite(yesAsk) && yesAsk <= target.price)) continue;
+      const remaining = target.ghost ? q.bidGhost.remaining : q.bidRemaining;
+      const ahead = target.ghost ? (q.bidGhost.queueAhead || 0) : (q.bidQueue || 0);
+      const cross = consumeBboCross({
+        queueAhead: ahead,
+        remaining,
+        ourPrice: target.price,
+        crossPrice: yesAsk,
+        crossSize: askSize,
+        side: 'bid',
+        optimistic: this._optimisticFills(),
+      });
+      if (!(cross.fillQty > 0)) continue;
+      const fillPx = this._clampFillPrice(target.price);
       const room = this._buyRoom(ticker, fillPx);
-      const fillSize = Math.min(q.bidRemaining, room, Math.max(0, Math.floor(available || 0)));
-      if (fillPx != null && fillSize > 0 && (yesAsk < q.bid || available >= 1)) {
-        const fill = this._recordVirtualFill({
-          ticker,
-          side: 'yes',
-          action: 'buy',
-          price: fillPx,
-          size: fillSize,
-          reason: 'bbo_cross_bid',
-          quoteId: q.id,
-          markMid: Number.isFinite(yesBid) && Number.isFinite(yesAsk)
-            ? (yesBid + yesAsk) / 2
-            : yesAsk,
-        });
-        if (fill) {
-          fills.push(fill);
-          q.bidRemaining -= fillSize;
-          if (q.bidRemaining <= 0) {
-            q.bidOrderId = null;
-            q.bidCooldownUntil = Date.now() + this.fillCooldownMs;
-          }
+      const fillSize = Math.min(cross.fillQty, room);
+      if (fillPx == null || fillSize <= 0) continue;
+      const fee = this._makerFeeFor(fillPx, fillSize);
+      const fill = this._recordVirtualFill({
+        ticker,
+        side: 'yes',
+        action: 'buy',
+        price: fillPx,
+        size: fillSize,
+        reason: bboCrossReason('bid', cross.fillKind),
+        quoteId: q.id,
+        markMid,
+        fee,
+        fillKind: cross.fillKind,
+      });
+      if (!fill) continue;
+      fills.push(fill);
+      if (target.ghost) {
+        q.bidGhost.remaining -= fillSize;
+        if (q.bidGhost.remaining <= 0) q.bidGhost = null;
+      } else {
+        q.bidRemaining -= fillSize;
+        q.bidQueue = cross.queueAhead;
+        if (q.bidRemaining <= 0) {
+          q.bidOrderId = null;
+          q.bidCooldownUntil = now + this.fillCooldownMs;
         }
       }
     }
 
-    // Resting ask: fill when live best bid crosses through our ask (subsequent event only).
-    // Long inventory → sell YES; flat/short → buy NO at (1 - ask) (economically short YES).
+    // Resting ask: long → sell YES; flat/short → buy NO at (1 - ask)
+    const askTargets = [];
     if (
-      this._sideFillEligible(q, 'ask', eventGen)
-      && Number.isFinite(yesBid) && Number.isFinite(q.ask) && yesBid >= q.ask && q.askRemaining > 0
+      this._sideFillEligible(q, 'ask', eventGen, now)
+      && Number.isFinite(q.ask) && q.askRemaining > 0
     ) {
-      const ahead = Math.max(0, q.askQueue || 0);
-      const available = Math.max(0, bidSize - ahead * 0.1);
-      const fillPx = this._clampFillPrice(q.ask);
+      askTargets.push({
+        price: q.ask,
+        ghost: false,
+      });
+    }
+    if (
+      q.askGhost
+      && now < q.askGhost.expiresAt
+      && Number.isFinite(q.askGhost.price)
+      && q.askGhost.remaining > 0
+    ) {
+      askTargets.push({
+        price: q.askGhost.price,
+        ghost: true,
+      });
+    }
+
+    for (const target of askTargets) {
+      if (!(Number.isFinite(yesBid) && yesBid >= target.price)) continue;
+      const remaining = target.ghost ? q.askGhost.remaining : q.askRemaining;
+      const ahead = target.ghost ? (q.askGhost.queueAhead || 0) : (q.askQueue || 0);
+      const cross = consumeBboCross({
+        queueAhead: ahead,
+        remaining,
+        ourPrice: target.price,
+        crossPrice: yesBid,
+        crossSize: bidSize,
+        side: 'ask',
+        optimistic: this._optimisticFills(),
+      });
+      if (!(cross.fillQty > 0)) continue;
+      const fillPx = this._clampFillPrice(target.price);
       const invQty = this._inv(ticker).qty;
       const asNoBuy = !this._longOnlyFlat() && invQty <= 0;
       const room = asNoBuy
         ? this._sellRoom(ticker, fillPx)
         : Math.max(0, invQty);
-      const fillSize = Math.min(q.askRemaining, room, Math.max(0, Math.floor(available || 0)));
-      if (fillPx != null && fillSize > 0 && (yesBid > q.ask || available >= 1)) {
-        const markMid = Number.isFinite(yesBid) && Number.isFinite(yesAsk)
-          ? (yesBid + yesAsk) / 2
-          : yesBid;
-        const fill = asNoBuy
-          ? this._recordVirtualFill({
-            ticker,
-            side: 'no',
-            action: 'buy',
-            price: roundTick(1 - fillPx, TICK),
-            size: fillSize,
-            reason: 'bbo_cross_ask_no',
-            quoteId: q.id,
-            markMid,
-          })
-          : this._recordVirtualFill({
-            ticker,
-            side: 'yes',
-            action: 'sell',
-            price: fillPx,
-            size: fillSize,
-            reason: 'bbo_cross_ask',
-            quoteId: q.id,
-            markMid,
-          });
-        if (fill) {
-          fills.push(fill);
-          q.askRemaining -= fill.size || fillSize;
-          if (q.askRemaining <= 0) {
-            q.askOrderId = null;
-            q.askCooldownUntil = Date.now() + this.fillCooldownMs;
-          }
+      const fillSize = Math.min(cross.fillQty, room);
+      if (fillPx == null || fillSize <= 0) continue;
+      const fee = this._makerFeeFor(fillPx, fillSize);
+      const fill = asNoBuy
+        ? this._recordVirtualFill({
+          ticker,
+          side: 'no',
+          action: 'buy',
+          price: roundTick(1 - fillPx, TICK),
+          size: fillSize,
+          reason: bboCrossReason('ask', cross.fillKind, true),
+          quoteId: q.id,
+          markMid,
+          fee,
+          fillKind: cross.fillKind,
+        })
+        : this._recordVirtualFill({
+          ticker,
+          side: 'yes',
+          action: 'sell',
+          price: fillPx,
+          size: fillSize,
+          reason: bboCrossReason('ask', cross.fillKind),
+          quoteId: q.id,
+          markMid,
+          fee,
+          fillKind: cross.fillKind,
+        });
+      if (!fill) continue;
+      fills.push(fill);
+      if (target.ghost) {
+        q.askGhost.remaining -= fill.size || fillSize;
+        if (q.askGhost.remaining <= 0) q.askGhost = null;
+      } else {
+        q.askRemaining -= fill.size || fillSize;
+        q.askQueue = cross.queueAhead;
+        if (q.askRemaining <= 0) {
+          q.askOrderId = null;
+          q.askCooldownUntil = now + this.fillCooldownMs;
         }
       }
     }
@@ -989,56 +1209,191 @@ class MakerQuoter extends BaseSkill {
     if (!this.dryRun) return { fills: 0 };
     const trade = normalizeWsTrade(raw);
     if (!trade) return { fills: 0 };
-    const { ticker, price: px, count: sz, side: _side } = trade;
+    const { ticker, price: px, count: sz } = trade;
+    const now = Number.isFinite(raw.ts) ? Number(raw.ts)
+      : (Number.isFinite(trade.ts) ? Number(trade.ts) : Date.now());
     const eventGen = this._nextMarketEvent();
     const q = this.activeQuotes.get(ticker);
     if (!q) return { fills: 0 };
 
+    this._expireGhosts(q, now);
     const fills = [];
-    if (this._sideFillEligible(q, 'bid', eventGen) && q.bidRemaining > 0 && px <= q.bid) {
-      const fillPx = this._clampFillPrice(q.bid);
-      const room = this._buyRoom(ticker, fillPx);
-      const fillSize = Math.min(q.bidRemaining, room, sz);
-      if (fillPx != null && fillSize > 0) {
-        const fill = this._recordVirtualFill({
-          ticker, side: 'yes', action: 'buy', price: fillPx, size: fillSize,
-          reason: 'trade_cross_bid', quoteId: q.id, markMid: px,
-        });
-        if (fill) {
-          fills.push(fill);
-          q.bidRemaining -= fillSize;
-          if (q.bidRemaining <= 0) {
-            q.bidOrderId = null;
-            q.bidCooldownUntil = Date.now() + this.fillCooldownMs;
+    let tradeLeft = sz;
+
+    // --- Active bid ---
+    if (
+      this._sideFillEligible(q, 'bid', eventGen, now)
+      && q.bidRemaining > 0
+      && Number.isFinite(q.bid)
+      && tradeLeft > 0
+    ) {
+      const result = consumeTradeAgainstQueue({
+        queueAhead: q.bidQueue || 0,
+        remaining: q.bidRemaining,
+        tradePrice: px,
+        tradeSize: tradeLeft,
+        ourPrice: q.bid,
+        side: 'bid',
+        optimistic: this._optimisticFills(),
+      });
+      q.bidQueue = result.queueAhead;
+      tradeLeft = result.tradeRemaining;
+      if (result.fillQty > 0) {
+        const fillPx = this._clampFillPrice(q.bid);
+        const room = this._buyRoom(ticker, fillPx);
+        const fillSize = Math.min(result.fillQty, room);
+        if (fillPx != null && fillSize > 0) {
+          const fee = this._makerFeeFor(fillPx, fillSize);
+          const fill = this._recordVirtualFill({
+            ticker, side: 'yes', action: 'buy', price: fillPx, size: fillSize,
+            reason: tradeCrossReason('bid', result.fillKind),
+            quoteId: q.id, markMid: px, fee, fillKind: result.fillKind,
+          });
+          if (fill) {
+            fills.push(fill);
+            q.bidRemaining -= fillSize;
+            if (q.bidRemaining <= 0) {
+              q.bidOrderId = null;
+              q.bidCooldownUntil = now + this.fillCooldownMs;
+            }
           }
         }
       }
     }
-    if (this._sideFillEligible(q, 'ask', eventGen) && q.askRemaining > 0 && px >= q.ask) {
-      const fillPx = this._clampFillPrice(q.ask);
-      const invQty = this._inv(ticker).qty;
-      const asNoBuy = !this._longOnlyFlat() && invQty <= 0;
-      const room = asNoBuy
-        ? this._sellRoom(ticker, fillPx)
-        : Math.max(0, invQty);
-      const fillSize = Math.min(q.askRemaining, room, sz);
-      if (fillPx != null && fillSize > 0) {
-        const fill = asNoBuy
-          ? this._recordVirtualFill({
-            ticker, side: 'no', action: 'buy',
-            price: roundTick(1 - fillPx, TICK), size: fillSize,
-            reason: 'trade_cross_ask_no', quoteId: q.id, markMid: px,
-          })
-          : this._recordVirtualFill({
-            ticker, side: 'yes', action: 'sell', price: fillPx, size: fillSize,
-            reason: 'trade_cross_ask', quoteId: q.id, markMid: px,
+
+    // --- Ghost cancel bid ---
+    if (
+      q.bidGhost
+      && now < q.bidGhost.expiresAt
+      && q.bidGhost.remaining > 0
+      && tradeLeft > 0
+    ) {
+      const result = consumeTradeAgainstQueue({
+        queueAhead: q.bidGhost.queueAhead || 0,
+        remaining: q.bidGhost.remaining,
+        tradePrice: px,
+        tradeSize: tradeLeft,
+        ourPrice: q.bidGhost.price,
+        side: 'bid',
+        optimistic: this._optimisticFills(),
+      });
+      q.bidGhost.queueAhead = result.queueAhead;
+      tradeLeft = result.tradeRemaining;
+      if (result.fillQty > 0) {
+        const fillPx = this._clampFillPrice(q.bidGhost.price);
+        const room = this._buyRoom(ticker, fillPx);
+        const fillSize = Math.min(result.fillQty, room);
+        if (fillPx != null && fillSize > 0) {
+          const fee = this._makerFeeFor(fillPx, fillSize);
+          const fill = this._recordVirtualFill({
+            ticker, side: 'yes', action: 'buy', price: fillPx, size: fillSize,
+            reason: tradeCrossReason('bid', result.fillKind),
+            quoteId: q.id, markMid: px, fee, fillKind: result.fillKind,
           });
-        if (fill) {
-          fills.push(fill);
-          q.askRemaining -= fill.size || fillSize;
-          if (q.askRemaining <= 0) {
-            q.askOrderId = null;
-            q.askCooldownUntil = Date.now() + this.fillCooldownMs;
+          if (fill) {
+            fills.push(fill);
+            q.bidGhost.remaining -= fillSize;
+            if (q.bidGhost.remaining <= 0) q.bidGhost = null;
+          }
+        }
+      }
+    }
+
+    // --- Active ask ---
+    if (
+      this._sideFillEligible(q, 'ask', eventGen, now)
+      && q.askRemaining > 0
+      && Number.isFinite(q.ask)
+      && tradeLeft > 0
+    ) {
+      const result = consumeTradeAgainstQueue({
+        queueAhead: q.askQueue || 0,
+        remaining: q.askRemaining,
+        tradePrice: px,
+        tradeSize: tradeLeft,
+        ourPrice: q.ask,
+        side: 'ask',
+        optimistic: this._optimisticFills(),
+      });
+      q.askQueue = result.queueAhead;
+      tradeLeft = result.tradeRemaining;
+      if (result.fillQty > 0) {
+        const fillPx = this._clampFillPrice(q.ask);
+        const invQty = this._inv(ticker).qty;
+        const asNoBuy = !this._longOnlyFlat() && invQty <= 0;
+        const room = asNoBuy
+          ? this._sellRoom(ticker, fillPx)
+          : Math.max(0, invQty);
+        const fillSize = Math.min(result.fillQty, room);
+        if (fillPx != null && fillSize > 0) {
+          const fee = this._makerFeeFor(fillPx, fillSize);
+          const fill = asNoBuy
+            ? this._recordVirtualFill({
+              ticker, side: 'no', action: 'buy',
+              price: roundTick(1 - fillPx, TICK), size: fillSize,
+              reason: `${tradeCrossReason('ask', result.fillKind)}_no`,
+              quoteId: q.id, markMid: px, fee, fillKind: result.fillKind,
+            })
+            : this._recordVirtualFill({
+              ticker, side: 'yes', action: 'sell', price: fillPx, size: fillSize,
+              reason: tradeCrossReason('ask', result.fillKind),
+              quoteId: q.id, markMid: px, fee, fillKind: result.fillKind,
+            });
+          if (fill) {
+            fills.push(fill);
+            q.askRemaining -= fill.size || fillSize;
+            if (q.askRemaining <= 0) {
+              q.askOrderId = null;
+              q.askCooldownUntil = now + this.fillCooldownMs;
+            }
+          }
+        }
+      }
+    }
+
+    // --- Ghost cancel ask ---
+    if (
+      q.askGhost
+      && now < q.askGhost.expiresAt
+      && q.askGhost.remaining > 0
+      && tradeLeft > 0
+    ) {
+      const result = consumeTradeAgainstQueue({
+        queueAhead: q.askGhost.queueAhead || 0,
+        remaining: q.askGhost.remaining,
+        tradePrice: px,
+        tradeSize: tradeLeft,
+        ourPrice: q.askGhost.price,
+        side: 'ask',
+        optimistic: this._optimisticFills(),
+      });
+      q.askGhost.queueAhead = result.queueAhead;
+      if (result.fillQty > 0) {
+        const fillPx = this._clampFillPrice(q.askGhost.price);
+        const invQty = this._inv(ticker).qty;
+        const asNoBuy = !this._longOnlyFlat() && invQty <= 0;
+        const room = asNoBuy
+          ? this._sellRoom(ticker, fillPx)
+          : Math.max(0, invQty);
+        const fillSize = Math.min(result.fillQty, room);
+        if (fillPx != null && fillSize > 0) {
+          const fee = this._makerFeeFor(fillPx, fillSize);
+          const fill = asNoBuy
+            ? this._recordVirtualFill({
+              ticker, side: 'no', action: 'buy',
+              price: roundTick(1 - fillPx, TICK), size: fillSize,
+              reason: `${tradeCrossReason('ask', result.fillKind)}_no`,
+              quoteId: q.id, markMid: px, fee, fillKind: result.fillKind,
+            })
+            : this._recordVirtualFill({
+              ticker, side: 'yes', action: 'sell', price: fillPx, size: fillSize,
+              reason: tradeCrossReason('ask', result.fillKind),
+              quoteId: q.id, markMid: px, fee, fillKind: result.fillKind,
+            });
+          if (fill) {
+            fills.push(fill);
+            q.askGhost.remaining -= fill.size || fillSize;
+            if (q.askGhost.remaining <= 0) q.askGhost = null;
           }
         }
       }
@@ -1129,7 +1484,9 @@ class MakerQuoter extends BaseSkill {
    *   cash spends noPx = 1 - yesPx
    * Returns fill record or null if rejected.
    */
-  _recordVirtualFill({ ticker, side, action, price, size, reason, quoteId, markMid, fee = 0 }) {
+  _recordVirtualFill({
+    ticker, side, action, price, size, reason, quoteId, markMid, fee = 0, fillKind = null,
+  }) {
     const qty = Math.floor(Number(size) || 0);
     const px = Number(price);
     if (!Number.isFinite(px) || qty <= 0) return null;
@@ -1152,6 +1509,7 @@ class MakerQuoter extends BaseSkill {
         pnl: realizedDelta,
         realizedDelta,
         fee: feeSafe,
+        fillKind: fillKind || partial.fillKind || null,
       });
     };
 
@@ -1271,7 +1629,10 @@ class MakerQuoter extends BaseSkill {
     return null;
   }
 
-  _emitFill({ ticker, side, action, price, size, pnl, realizedDelta, quoteId, reason, markMid, fee = 0 }) {
+  _emitFill({
+    ticker, side, action, price, size, pnl, realizedDelta, quoteId, reason, markMid,
+    fee = 0, fillKind = null,
+  }) {
     this.metrics.virtualFills += 1;
     this.metrics.lastChangeAt = Date.now();
     this.metrics.pendingFillLogs += 1;
@@ -1287,6 +1648,7 @@ class MakerQuoter extends BaseSkill {
       fee: Number.isFinite(fee) ? fee : 0,
       quoteId,
       reason,
+      fillKind: fillKind || null,
       markMid: markMid ?? null,
       inventoryAfter: this._inv(ticker).qty,
       filledAt: Date.now(),
@@ -2151,6 +2513,31 @@ class MakerQuoter extends BaseSkill {
       }
 
       const quoteId = `paper-${ticker}`;
+      const placedAt = Date.now();
+      const bidRest = liveBid != null
+        ? restSideState({
+          price: liveBid,
+          size: this.dryRun ? paperBidSize : (bidSize || 0),
+          side: 'bid',
+          bookQuotes,
+          now: placedAt,
+          orderAckLatencyMs: this.orderAckLatencyMs,
+          optimistic: this._optimisticFills(),
+          tick,
+        })
+        : { queueAhead: 0, displayedSize: 0, eligibleAt: null };
+      const askRest = liveAsk != null
+        ? restSideState({
+          price: liveAsk,
+          size: this.dryRun ? paperAskSize : (askSize || 0),
+          side: 'ask',
+          bookQuotes,
+          now: placedAt,
+          orderAckLatencyMs: this.orderAckLatencyMs,
+          optimistic: this._optimisticFills(),
+          tick,
+        })
+        : { queueAhead: 0, displayedSize: 0, eligibleAt: null };
       const quoteState = {
         id: quoteId,
         ticker,
@@ -2163,17 +2550,23 @@ class MakerQuoter extends BaseSkill {
         askSize: this.dryRun ? paperAskSize : (askSize || 0),
         bidRemaining: this.dryRun ? paperBidSize : (bidSize || 0),
         askRemaining: this.dryRun ? paperAskSize : (askSize || 0),
-        bidQueue: bookQuotes?.yesBid?.quantity || 0,
-        askQueue: bookQuotes?.yesAsk?.quantity || 0,
-        bidRestingAt: paperBidSize > 0 || bidSize > 0 ? Date.now() : null,
-        askRestingAt: paperAskSize > 0 || askSize > 0 ? Date.now() : null,
+        bidQueue: bidRest.queueAhead,
+        askQueue: askRest.queueAhead,
+        bidDisplayedSize: bidRest.displayedSize,
+        askDisplayedSize: askRest.displayedSize,
+        bidRestingAt: (paperBidSize > 0 || bidSize > 0) ? placedAt : null,
+        askRestingAt: (paperAskSize > 0 || askSize > 0) ? placedAt : null,
+        bidEligibleAt: (paperBidSize > 0 || bidSize > 0) ? bidRest.eligibleAt : null,
+        askEligibleAt: (paperAskSize > 0 || askSize > 0) ? askRest.eligibleAt : null,
+        bidGhost: null,
+        askGhost: null,
         bidRestGeneration: restGen,
         askRestGeneration: restGen,
         bidCooldownUntil: 0,
         askCooldownUntil: 0,
         pFair: fair.probUp,
         inventory,
-        updatedAt: Date.now(),
+        updatedAt: placedAt,
         quoteCycle: this.metrics.quoteCycles,
         mode: 'DRY_RUN',
         status: 'resting',
@@ -2256,29 +2649,50 @@ class MakerQuoter extends BaseSkill {
   _repostSide(quote, side, price, bookQuotes) {
     const isBid = side === 'bid';
     if (!Number.isFinite(price)) return;
+    const now = Date.now();
+    // Arm ghost at the prior price before overwriting (cancel-ack latency)
+    const priorRemaining = isBid ? quote.bidRemaining : quote.askRemaining;
+    if (priorRemaining > 0) {
+      this._armGhostCancel(quote, side, now);
+    }
     const room = isBid
       ? this._buyRoom(quote.ticker, price)
       : this._sellRoom(quote.ticker, price);
     const size = Math.min(this._maxContractsForPrice(price), room);
     const restGen = this._marketEventGeneration;
+    const tick = tickForPrice(price);
+    const rest = restSideState({
+      price,
+      size,
+      side,
+      bookQuotes,
+      now,
+      orderAckLatencyMs: this.orderAckLatencyMs,
+      optimistic: this._optimisticFills(),
+      tick,
+    });
     if (isBid) {
       quote.bid = price;
       quote.bidSize = size;
       quote.bidRemaining = size;
-      quote.bidQueue = bookQuotes?.yesBid?.quantity || quote.bidQueue || 0;
-      quote.bidRestingAt = size > 0 ? Date.now() : null;
+      quote.bidQueue = rest.queueAhead;
+      quote.bidDisplayedSize = rest.displayedSize;
+      quote.bidRestingAt = size > 0 ? now : null;
+      quote.bidEligibleAt = size > 0 ? rest.eligibleAt : null;
       quote.bidRestGeneration = restGen;
       quote.bidCooldownUntil = 0;
-      quote.bidOrderId = size > 0 ? `dry-maker-bid-${Date.now()}` : null;
+      quote.bidOrderId = size > 0 ? `dry-maker-bid-${now}` : null;
     } else {
       quote.ask = price;
       quote.askSize = size;
       quote.askRemaining = size;
-      quote.askQueue = bookQuotes?.yesAsk?.quantity || quote.askQueue || 0;
-      quote.askRestingAt = size > 0 ? Date.now() : null;
+      quote.askQueue = rest.queueAhead;
+      quote.askDisplayedSize = rest.displayedSize;
+      quote.askRestingAt = size > 0 ? now : null;
+      quote.askEligibleAt = size > 0 ? rest.eligibleAt : null;
       quote.askRestGeneration = restGen;
       quote.askCooldownUntil = 0;
-      quote.askOrderId = size > 0 ? `dry-maker-ask-${Date.now()}` : null;
+      quote.askOrderId = size > 0 ? `dry-maker-ask-${now}` : null;
       quote.askIsNoBid = !this._longOnlyFlat() && this._inv(quote.ticker).qty <= 0;
     }
   }
@@ -2328,5 +2742,9 @@ module.exports.DEFAULT_MAX_INVENTORY_SKEW_CENTS = DEFAULT_MAX_INVENTORY_SKEW_CEN
 module.exports.DEFAULT_EXIT_URGENCY_START_SEC = DEFAULT_EXIT_URGENCY_START_SEC;
 module.exports.DEFAULT_MAX_QUOTE_BOOK_SPREAD = DEFAULT_MAX_QUOTE_BOOK_SPREAD;
 module.exports.DEFAULT_STALE_BOOK_GAP_MS = DEFAULT_STALE_BOOK_GAP_MS;
+module.exports.DEFAULT_ORDER_ACK_LATENCY_MS = DEFAULT_ORDER_ACK_LATENCY_MS;
+module.exports.DEFAULT_CANCEL_ACK_LATENCY_MS = DEFAULT_CANCEL_ACK_LATENCY_MS;
+module.exports.DEFAULT_CANCEL_AHEAD_FRACTION = DEFAULT_CANCEL_AHEAD_FRACTION;
+module.exports.DEFAULT_MAKER_FEE_MULTIPLIER = DEFAULT_MAKER_FEE_MULTIPLIER;
 module.exports.MIN_TAPERED_PRICE = MIN_TAPERED_PRICE;
 module.exports.MAX_TAPERED_PRICE = MAX_TAPERED_PRICE;

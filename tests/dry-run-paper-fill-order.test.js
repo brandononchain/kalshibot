@@ -187,7 +187,10 @@ test('handleBookEvent fills resting bid when incoming BBO crosses it', async () 
   });
 
   assert.ok(result.fills >= 1, `expected BBO-cross fill, got fills=${result.fills}`);
-  assert.equal(result.details[0].reason, 'bbo_cross_bid');
+  assert.ok(
+    String(result.details[0].reason).startsWith('bbo_cross_bid'),
+    `expected bbo_cross_bid*, got ${result.details[0].reason}`
+  );
   assert.equal(result.details[0].price, 0.50);
   assert.ok(mq._inv('T1').qty > 0, 'inventory should rise after bid fill');
   assert.equal(result.repriced, true);
@@ -367,7 +370,10 @@ test('onTrade fills from live Kalshi WS yes_price_dollars + count_fp payload', (
   });
 
   assert.equal(result.fills, 1);
-  assert.equal(result.details[0].reason, 'trade_cross_bid');
+  assert.ok(
+    String(result.details[0].reason).startsWith('trade_cross_bid'),
+    `expected trade_cross_bid*, got ${result.details[0].reason}`
+  );
   assert.ok(Math.abs(result.details[0].price - 0.70) < 1e-9);
   assert.equal(result.details[0].size, 10); // capped by remaining, not full 70
   assert.equal(mq._inv('T1').qty, 10);

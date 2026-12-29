@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   estimateTakerFeeDollars,
+  estimateMakerFeeDollars,
   expectedValuePerContract,
   kellyBankrollFraction,
   sizeContracts,
@@ -11,6 +12,12 @@ const {
 test('standard taker fee is rounded up to cents', () => {
   assert.equal(estimateTakerFeeDollars(0.5, 100), 1.75);
   assert.equal(estimateTakerFeeDollars(0.5, 1), 0.02);
+});
+
+test('maker fee M=0 is zero; M=1 uses 0.0175 with centicent round-up', () => {
+  assert.equal(estimateMakerFeeDollars(0.5, 100, 0), 0);
+  assert.equal(estimateMakerFeeDollars(0.5, 100, 1), 0.4375);
+  assert.equal(estimateMakerFeeDollars(0.5, 1, 1), 0.0044);
 });
 
 test('expected value subtracts executable ask and fee', () => {

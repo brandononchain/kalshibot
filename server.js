@@ -42,6 +42,25 @@ const config = {
     || 2500,
   PAPER_FILL_LOG_MS: parseInt(process.env.PAPER_FILL_LOG_MS, 10) || 5000,
   PAPER_STARTING_CASH: parseFloat(process.env.PAPER_STARTING_CASH) || 300,
+  // Paper fill realism (shared live DRY_RUN + backtest-maker)
+  PAPER_FILL_MODEL: process.env.PAPER_FILL_MODEL || 'realistic',
+  ORDER_ACK_LATENCY_MS: (() => {
+    const v = parseInt(process.env.ORDER_ACK_LATENCY_MS, 10);
+    return Number.isFinite(v) ? v : 200;
+  })(),
+  CANCEL_ACK_LATENCY_MS: (() => {
+    const v = parseInt(process.env.CANCEL_ACK_LATENCY_MS, 10);
+    return Number.isFinite(v) ? v : 50;
+  })(),
+  CANCEL_AHEAD_FRACTION: (() => {
+    const v = parseFloat(process.env.CANCEL_AHEAD_FRACTION);
+    return Number.isFinite(v) ? v : 1;
+  })(),
+  // KXBTC15M is NOT on Kalshi's maker-fee exception list → default M=0
+  KALSHI_MAKER_FEE_MULTIPLIER: (() => {
+    const v = parseFloat(process.env.KALSHI_MAKER_FEE_MULTIPLIER);
+    return Number.isFinite(v) ? v : 0;
+  })(),
 
   // Pre-close inventory risk (15m KXBTC15M defaults)
   NO_NEW_INVENTORY_SECS: parseInt(
