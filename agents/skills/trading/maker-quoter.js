@@ -17,9 +17,12 @@ const {
   estimateTakerFeeDollars,
   estimateMakerFeeDollars,
 } = require('../../../lib/kalshi-economics');
+const { executableQuotes } = require('../../../lib/kalshi-orderbook');
 const {
   parseFillModel,
-  applyDisplayedSizeDecrease,
+  parseCancelAheadFraction,
+  syncQueueAfterBookSize,
+  levelSizeAtPrice,
   consumeTradeAgainstQueue,
   consumeBboCross,
   isLatencyEligible,
@@ -355,10 +358,9 @@ class MakerQuoter extends BaseSkill {
     this.cancelAckLatencyMs = Number.isFinite(cancelLat)
       ? Math.max(0, cancelLat)
       : DEFAULT_CANCEL_ACK_LATENCY_MS;
-    const cancelFrac = Number(context.config.CANCEL_AHEAD_FRACTION);
-    this.cancelAheadFraction = Number.isFinite(cancelFrac)
-      ? Math.max(0, Math.min(1, cancelFrac))
-      : DEFAULT_CANCEL_AHEAD_FRACTION;
+    this.cancelAheadFraction = parseCancelAheadFraction(
+      context.config.CANCEL_AHEAD_FRACTION
+    );
     const makerMult = Number(
       context.config.KALSHI_MAKER_FEE_MULTIPLIER ?? context.config.MAKER_FEE_MULTIPLIER
     );
@@ -410,7 +412,33 @@ class MakerQuoter extends BaseSkill {
    *   3) Reprice (quoteMarket) with post_only clamp so newly posted quotes
    *      cannot self-fill on this same book event
    */
-  async handleBookEvent({ ticker, quotes, ts } = {}) {
+  /**
+   * Prefer full-depth executable quotes for paper queue position.
+   * Live WS events carry `book`; dry-run getQuotes may be BBO-only.
+   */
+  _quotesWithDepth(ticker, quotes = null, book = null) {
+    if (book && (book.yes || book.no)) {
+      return executableQuotes(book);
+    }
+    if (quotes?.depth?.yesBids || quotes?.depth?.yesAsks) return quotes;
+    const kalshi = this.context?.registry?.get?.('kalshi-market-data');
+    const ws = kalshi?.getWs?.();
+    const state = ws?.getBook?.(ticker);
+    const raw = state?.book || (state?.yes || state?.no ? state : null);
+    if (raw && (raw.yes || raw.no)) return executableQuotes(raw);
+    return quotes || ws?.getQuotes?.(ticker) || null;
+  }
+
+  _bookMid(quotes) {
+    const bid = quotes?.yesBid?.price;
+    const ask = quotes?.yesAsk?.price;
+    if (Number.isFinite(bid) && Number.isFinite(ask)) return (bid + ask) / 2;
+    if (Number.isFinite(bid)) return bid;
+    if (Number.isFinite(ask)) return ask;
+    return null;
+  }
+
+  async handleBookEvent({ ticker, quotes, book, ts } = {}) {
     if (!ticker) return { fills: 0 };
     const now = Number.isFinite(ts) ? ts : Date.now();
     const prev = this._lastBookTs.get(ticker);
@@ -427,9 +455,10 @@ class MakerQuoter extends BaseSkill {
     // Fill-match first against resting quotes that survived gap invalidation.
     // Repricing before this step would post_only-clamp quotes away from the
     // incoming BBO and make BBO-cross virtual fills impossible.
+    const deepQuotes = this._quotesWithDepth(ticker, quotes, book);
     let fillResult = { fills: 0 };
-    if (quotes) {
-      fillResult = this.onBookUpdate({ ticker, quotes, ts: now });
+    if (deepQuotes) {
+      fillResult = this.onBookUpdate({ ticker, quotes: deepQuotes, ts: now });
     }
 
     try {
@@ -899,54 +928,51 @@ class MakerQuoter extends BaseSkill {
   }
 
   /**
-   * Shrink queue ahead when displayed BBO size at our resting price falls
-   * (cancels ahead of us). Trades are handled in onTrade.
+   * Shrink queue ahead when displayed size AT OUR resting price falls.
+   * Only cancel-residual after subtracting trade volume already applied in
+   * onTrade (never double-count a print as both trade and book decrease).
+   * Never compares sizes across different price levels.
    */
   _updateQueueFromBook(quote, quotes) {
     if (!quote || this._optimisticFills()) return;
-    const yesBid = quotes?.yesBid?.price;
-    const yesAsk = quotes?.yesAsk?.price;
-    const bidSize = Math.max(0, Math.floor(Number(quotes?.yesBid?.quantity) || 0));
-    const askSize = Math.max(0, Math.floor(Number(quotes?.yesAsk?.quantity) || 0));
 
-    if (
-      Number.isFinite(quote.bid)
-      && Number.isFinite(yesBid)
-      && pricesEqual(quote.bid, yesBid)
-      && quote.bidRemaining > 0
-    ) {
-      const prev = Number.isFinite(quote.bidDisplayedSize)
-        ? quote.bidDisplayedSize
-        : bidSize;
-      quote.bidQueue = applyDisplayedSizeDecrease(
-        quote.bidQueue || 0,
-        prev,
-        bidSize,
-        this.cancelAheadFraction
-      );
-      quote.bidDisplayedSize = bidSize;
-    } else if (Number.isFinite(quote.bid)) {
-      quote.bidDisplayedSize = bidSize;
+    if (Number.isFinite(quote.bid) && quote.bidRemaining > 0) {
+      const levelSize = levelSizeAtPrice(quotes, 'bid', quote.bid);
+      if (levelSize != null) {
+        const prev = Number.isFinite(quote.bidDisplayedSize)
+          ? quote.bidDisplayedSize
+          : levelSize;
+        const synced = syncQueueAfterBookSize({
+          queueAhead: quote.bidQueue || 0,
+          prevDisplayedSize: prev,
+          newDisplayedSize: levelSize,
+          pendingTradeVol: quote.bidPendingTradeVol || 0,
+          cancelAheadFraction: this.cancelAheadFraction,
+        });
+        quote.bidQueue = synced.queueAhead;
+        quote.bidDisplayedSize = synced.displayedSize;
+        quote.bidPendingTradeVol = synced.pendingTradeVol;
+      }
+      // If levelSize is null (behind BBO, no depth), leave queue/displayed alone.
     }
 
-    if (
-      Number.isFinite(quote.ask)
-      && Number.isFinite(yesAsk)
-      && pricesEqual(quote.ask, yesAsk)
-      && quote.askRemaining > 0
-    ) {
-      const prev = Number.isFinite(quote.askDisplayedSize)
-        ? quote.askDisplayedSize
-        : askSize;
-      quote.askQueue = applyDisplayedSizeDecrease(
-        quote.askQueue || 0,
-        prev,
-        askSize,
-        this.cancelAheadFraction
-      );
-      quote.askDisplayedSize = askSize;
-    } else if (Number.isFinite(quote.ask)) {
-      quote.askDisplayedSize = askSize;
+    if (Number.isFinite(quote.ask) && quote.askRemaining > 0) {
+      const levelSize = levelSizeAtPrice(quotes, 'ask', quote.ask);
+      if (levelSize != null) {
+        const prev = Number.isFinite(quote.askDisplayedSize)
+          ? quote.askDisplayedSize
+          : levelSize;
+        const synced = syncQueueAfterBookSize({
+          queueAhead: quote.askQueue || 0,
+          prevDisplayedSize: prev,
+          newDisplayedSize: levelSize,
+          pendingTradeVol: quote.askPendingTradeVol || 0,
+          cancelAheadFraction: this.cancelAheadFraction,
+        });
+        quote.askQueue = synced.queueAhead;
+        quote.askDisplayedSize = synced.displayedSize;
+        quote.askPendingTradeVol = synced.pendingTradeVol;
+      }
     }
   }
 
@@ -1089,7 +1115,7 @@ class MakerQuoter extends BaseSkill {
         action: 'buy',
         price: fillPx,
         size: fillSize,
-        reason: bboCrossReason('bid', cross.fillKind),
+        reason: bboCrossReason('bid', cross.fillKind, false, this._optimisticFills()),
         quoteId: q.id,
         markMid,
         fee,
@@ -1163,7 +1189,7 @@ class MakerQuoter extends BaseSkill {
           action: 'buy',
           price: roundTick(1 - fillPx, TICK),
           size: fillSize,
-          reason: bboCrossReason('ask', cross.fillKind, true),
+          reason: bboCrossReason('ask', cross.fillKind, true, this._optimisticFills()),
           quoteId: q.id,
           markMid,
           fee,
@@ -1175,7 +1201,7 @@ class MakerQuoter extends BaseSkill {
           action: 'sell',
           price: fillPx,
           size: fillSize,
-          reason: bboCrossReason('ask', cross.fillKind),
+          reason: bboCrossReason('ask', cross.fillKind, false, this._optimisticFills()),
           quoteId: q.id,
           markMid,
           fee,
@@ -1217,8 +1243,11 @@ class MakerQuoter extends BaseSkill {
     if (!q) return { fills: 0 };
 
     this._expireGhosts(q, now);
+    const bookQuotes = this._quotesWithDepth(ticker);
+    const markMid = this._bookMid(bookQuotes) ?? px;
     const fills = [];
     let tradeLeft = sz;
+    const optimistic = this._optimisticFills();
 
     // --- Active bid ---
     if (
@@ -1234,9 +1263,12 @@ class MakerQuoter extends BaseSkill {
         tradeSize: tradeLeft,
         ourPrice: q.bid,
         side: 'bid',
-        optimistic: this._optimisticFills(),
+        optimistic,
       });
       q.bidQueue = result.queueAhead;
+      if (result.levelHit > 0) {
+        q.bidPendingTradeVol = (q.bidPendingTradeVol || 0) + result.levelHit;
+      }
       tradeLeft = result.tradeRemaining;
       if (result.fillQty > 0) {
         const fillPx = this._clampFillPrice(q.bid);
@@ -1246,8 +1278,8 @@ class MakerQuoter extends BaseSkill {
           const fee = this._makerFeeFor(fillPx, fillSize);
           const fill = this._recordVirtualFill({
             ticker, side: 'yes', action: 'buy', price: fillPx, size: fillSize,
-            reason: tradeCrossReason('bid', result.fillKind),
-            quoteId: q.id, markMid: px, fee, fillKind: result.fillKind,
+            reason: tradeCrossReason('bid', result.fillKind, optimistic),
+            quoteId: q.id, markMid, fee, fillKind: result.fillKind,
           });
           if (fill) {
             fills.push(fill);
@@ -1275,7 +1307,7 @@ class MakerQuoter extends BaseSkill {
         tradeSize: tradeLeft,
         ourPrice: q.bidGhost.price,
         side: 'bid',
-        optimistic: this._optimisticFills(),
+        optimistic,
       });
       q.bidGhost.queueAhead = result.queueAhead;
       tradeLeft = result.tradeRemaining;
@@ -1287,8 +1319,8 @@ class MakerQuoter extends BaseSkill {
           const fee = this._makerFeeFor(fillPx, fillSize);
           const fill = this._recordVirtualFill({
             ticker, side: 'yes', action: 'buy', price: fillPx, size: fillSize,
-            reason: tradeCrossReason('bid', result.fillKind),
-            quoteId: q.id, markMid: px, fee, fillKind: result.fillKind,
+            reason: tradeCrossReason('bid', result.fillKind, optimistic),
+            quoteId: q.id, markMid, fee, fillKind: result.fillKind,
           });
           if (fill) {
             fills.push(fill);
@@ -1313,9 +1345,12 @@ class MakerQuoter extends BaseSkill {
         tradeSize: tradeLeft,
         ourPrice: q.ask,
         side: 'ask',
-        optimistic: this._optimisticFills(),
+        optimistic,
       });
       q.askQueue = result.queueAhead;
+      if (result.levelHit > 0) {
+        q.askPendingTradeVol = (q.askPendingTradeVol || 0) + result.levelHit;
+      }
       tradeLeft = result.tradeRemaining;
       if (result.fillQty > 0) {
         const fillPx = this._clampFillPrice(q.ask);
@@ -1327,17 +1362,18 @@ class MakerQuoter extends BaseSkill {
         const fillSize = Math.min(result.fillQty, room);
         if (fillPx != null && fillSize > 0) {
           const fee = this._makerFeeFor(fillPx, fillSize);
+          const askReason = tradeCrossReason('ask', result.fillKind, optimistic);
           const fill = asNoBuy
             ? this._recordVirtualFill({
               ticker, side: 'no', action: 'buy',
               price: roundTick(1 - fillPx, TICK), size: fillSize,
-              reason: `${tradeCrossReason('ask', result.fillKind)}_no`,
-              quoteId: q.id, markMid: px, fee, fillKind: result.fillKind,
+              reason: optimistic ? 'trade_cross_ask_no' : `${askReason}_no`,
+              quoteId: q.id, markMid, fee, fillKind: result.fillKind,
             })
             : this._recordVirtualFill({
               ticker, side: 'yes', action: 'sell', price: fillPx, size: fillSize,
-              reason: tradeCrossReason('ask', result.fillKind),
-              quoteId: q.id, markMid: px, fee, fillKind: result.fillKind,
+              reason: askReason,
+              quoteId: q.id, markMid, fee, fillKind: result.fillKind,
             });
           if (fill) {
             fills.push(fill);
@@ -1365,7 +1401,7 @@ class MakerQuoter extends BaseSkill {
         tradeSize: tradeLeft,
         ourPrice: q.askGhost.price,
         side: 'ask',
-        optimistic: this._optimisticFills(),
+        optimistic,
       });
       q.askGhost.queueAhead = result.queueAhead;
       if (result.fillQty > 0) {
@@ -1378,17 +1414,18 @@ class MakerQuoter extends BaseSkill {
         const fillSize = Math.min(result.fillQty, room);
         if (fillPx != null && fillSize > 0) {
           const fee = this._makerFeeFor(fillPx, fillSize);
+          const askReason = tradeCrossReason('ask', result.fillKind, optimistic);
           const fill = asNoBuy
             ? this._recordVirtualFill({
               ticker, side: 'no', action: 'buy',
               price: roundTick(1 - fillPx, TICK), size: fillSize,
-              reason: `${tradeCrossReason('ask', result.fillKind)}_no`,
-              quoteId: q.id, markMid: px, fee, fillKind: result.fillKind,
+              reason: optimistic ? 'trade_cross_ask_no' : `${askReason}_no`,
+              quoteId: q.id, markMid, fee, fillKind: result.fillKind,
             })
             : this._recordVirtualFill({
               ticker, side: 'yes', action: 'sell', price: fillPx, size: fillSize,
-              reason: tradeCrossReason('ask', result.fillKind),
-              quoteId: q.id, markMid: px, fee, fillKind: result.fillKind,
+              reason: askReason,
+              quoteId: q.id, markMid, fee, fillKind: result.fillKind,
             });
           if (fill) {
             fills.push(fill);
@@ -2050,7 +2087,10 @@ class MakerQuoter extends BaseSkill {
 
     const state = this.context.registry.get('state-manager').botState;
     const kalshi = this.context.registry.get('kalshi-market-data');
-    const bookQuotes = kalshi.getWs?.()?.getQuotes?.(ticker);
+    const bookQuotes = this._quotesWithDepth(
+      ticker,
+      kalshi.getWs?.()?.getQuotes?.(ticker)
+    );
     const invRow = this._inv(ticker);
     const inventory = this._liveInventory(ticker, state);
 
@@ -2554,6 +2594,8 @@ class MakerQuoter extends BaseSkill {
         askQueue: askRest.queueAhead,
         bidDisplayedSize: bidRest.displayedSize,
         askDisplayedSize: askRest.displayedSize,
+        bidPendingTradeVol: 0,
+        askPendingTradeVol: 0,
         bidRestingAt: (paperBidSize > 0 || bidSize > 0) ? placedAt : null,
         askRestingAt: (paperAskSize > 0 || askSize > 0) ? placedAt : null,
         bidEligibleAt: (paperBidSize > 0 || bidSize > 0) ? bidRest.eligibleAt : null,
@@ -2642,7 +2684,8 @@ class MakerQuoter extends BaseSkill {
       ? this._buyRoom(quote.ticker, price)
       : this._sellRoom(quote.ticker, price);
     if (room <= 0) return false;
-    this._repostSide(quote, side, price, null);
+    const bookQuotes = this._quotesWithDepth(quote.ticker);
+    this._repostSide(quote, side, price, bookQuotes);
     return true;
   }
 
@@ -2661,11 +2704,12 @@ class MakerQuoter extends BaseSkill {
     const size = Math.min(this._maxContractsForPrice(price), room);
     const restGen = this._marketEventGeneration;
     const tick = tickForPrice(price);
+    const deep = bookQuotes || this._quotesWithDepth(quote.ticker);
     const rest = restSideState({
       price,
       size,
       side,
-      bookQuotes,
+      bookQuotes: deep,
       now,
       orderAckLatencyMs: this.orderAckLatencyMs,
       optimistic: this._optimisticFills(),
@@ -2677,6 +2721,7 @@ class MakerQuoter extends BaseSkill {
       quote.bidRemaining = size;
       quote.bidQueue = rest.queueAhead;
       quote.bidDisplayedSize = rest.displayedSize;
+      quote.bidPendingTradeVol = 0;
       quote.bidRestingAt = size > 0 ? now : null;
       quote.bidEligibleAt = size > 0 ? rest.eligibleAt : null;
       quote.bidRestGeneration = restGen;
@@ -2688,6 +2733,7 @@ class MakerQuoter extends BaseSkill {
       quote.askRemaining = size;
       quote.askQueue = rest.queueAhead;
       quote.askDisplayedSize = rest.displayedSize;
+      quote.askPendingTradeVol = 0;
       quote.askRestingAt = size > 0 ? now : null;
       quote.askEligibleAt = size > 0 ? rest.eligibleAt : null;
       quote.askRestGeneration = restGen;

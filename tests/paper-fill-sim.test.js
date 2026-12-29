@@ -128,10 +128,12 @@ test('initialQueueAhead improve-by-tick is front of queue', () => {
   }), 0);
 });
 
-test('applyDisplayedSizeDecrease clears queue ahead (cancel-ahead)', () => {
+test('applyDisplayedSizeDecrease: fixed fraction and prorata', () => {
   assert.equal(applyDisplayedSizeDecrease(30, 50, 20, 1), 0); // reduction 30 clears all 30 ahead
   assert.equal(applyDisplayedSizeDecrease(30, 50, 40, 1), 20); // reduction 10
   assert.equal(applyDisplayedSizeDecrease(30, 50, 20, 0.5), 15); // half of 30
+  // prorata: clear floor(30 * 30/50) = 18 → queue 12
+  assert.equal(applyDisplayedSizeDecrease(30, 50, 20, 'prorata'), 12);
 });
 
 test('consumeTradeAgainstQueue: join behind, partial queue, then fill', () => {
@@ -361,8 +363,9 @@ test('maker fee with M=1 deducts from paper cash and ledger', () => {
   }
 });
 
-test('cancel-ahead shrinks queue on displayed size drop', () => {
+test('cancel-ahead shrinks queue on displayed size drop (fixed fraction=1)', () => {
   const mq = makeQuoter({ ORDER_ACK_LATENCY_MS: 0, CANCEL_AHEAD_FRACTION: 1 });
+  mq.cancelAheadFraction = 1;
   rest(mq, {
     bid: 0.48, bidRemaining: 5, bidQueue: 30, bidDisplayedSize: 50, askRemaining: 0,
   });
@@ -371,4 +374,26 @@ test('cancel-ahead shrinks queue on displayed size drop', () => {
     yesAsk: { price: 0.52, quantity: 10 },
   });
   assert.equal(mq.activeQuotes.get('T1').bidQueue, 0);
+});
+
+test('initialQueueAhead with depth joins behind non-BBO level', () => {
+  const rest = restSideState({
+    price: 0.46,
+    size: 5,
+    side: 'bid',
+    bookQuotes: {
+      yesBid: { price: 0.48, quantity: 40 },
+      yesAsk: { price: 0.52, quantity: 10 },
+      depth: {
+        yesBids: [
+          { price: 0.48, quantity: 40 },
+          { price: 0.46, quantity: 500 },
+        ],
+        yesAsks: [{ price: 0.52, quantity: 10 }],
+      },
+    },
+    now: 0,
+    orderAckLatencyMs: 0,
+  });
+  assert.equal(rest.queueAhead, 500);
 });

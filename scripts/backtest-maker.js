@@ -30,11 +30,11 @@ const { KalshiCaptureReplay } = require('../lib/kalshi-capture-replay');
 const MakerQuoter = require('../agents/skills/trading/maker-quoter');
 const {
   estimateTakerFeeDollars,
-  estimateMakerFeeDollars,
 } = require('../lib/kalshi-economics');
 const { normalizeWsTrade } = require('../lib/kalshi-v2');
 const {
   parseFillModel,
+  parseCancelAheadFraction,
   classifyFillReason,
   DEFAULT_ORDER_ACK_LATENCY_MS,
   DEFAULT_CANCEL_ACK_LATENCY_MS,
@@ -279,9 +279,11 @@ function parseArgs(argv) {
       if (!Number.isFinite(value)) throw new Error('--cancel-ack-latency-ms requires a number');
       cancelAckLatencyMs = value;
     } else if (arg === '--cancel-ahead-fraction') {
-      const value = Number(argv[++i]);
-      if (!Number.isFinite(value)) throw new Error('--cancel-ahead-fraction requires a number');
-      cancelAheadFraction = value;
+      const raw = argv[++i];
+      if (raw == null || String(raw).startsWith('--')) {
+        throw new Error('--cancel-ahead-fraction requires prorata|0..1');
+      }
+      cancelAheadFraction = parseCancelAheadFraction(raw);
     } else if (arg === '--maker-fee-multiplier') {
       const value = Number(argv[++i]);
       if (!Number.isFinite(value)) throw new Error('--maker-fee-multiplier requires a number');
@@ -461,9 +463,19 @@ class MarkoutTracker {
     this.samples15 = [];
     this.samples30 = [];
     this.samples60 = [];
+    /** @type {Map<string, {s5:number[], s15:number[], s30:number[], s60:number[]}>} */
+    this.byFillType = new Map();
     /** Last mid per ticker (and a global fallback) for resolve-at-horizon */
     this.lastMidByTicker = new Map();
     this.lastMid = null;
+  }
+
+  _bucket(fillType) {
+    const key = fillType || 'other';
+    if (!this.byFillType.has(key)) {
+      this.byFillType.set(key, { s5: [], s15: [], s30: [], s60: [] });
+    }
+    return this.byFillType.get(key);
   }
 
   onFill(fill) {
@@ -471,6 +483,7 @@ class MarkoutTracker {
     if (fill.action === 'settle') return;
     if (String(fill.reason || '').includes('flatten')) return;
     if (fill.action !== 'buy' && fill.action !== 'sell') return;
+    // Markouts are measured from book mid at fill (never trade print alone).
     const entryMid = fill.midAtFill;
     if (!Number.isFinite(entryMid) || !Number.isFinite(fill.ts)) return;
     const sign = (fill.action === 'buy' && fill.side === 'yes') ? 1
@@ -481,6 +494,7 @@ class MarkoutTracker {
       ticker: fill.ticker,
       entryMid,
       sign,
+      fillType: classifyFillReason(fill.reason),
       resolved5: false,
       resolved15: false,
       resolved30: false,
@@ -506,6 +520,22 @@ class MarkoutTracker {
     return p.resolved5 && p.resolved15 && p.resolved30 && p.resolved60;
   }
 
+  _push(bucket, horizon, signed) {
+    if (horizon === 5) {
+      this.samples5.push(signed);
+      bucket.s5.push(signed);
+    } else if (horizon === 15) {
+      this.samples15.push(signed);
+      bucket.s15.push(signed);
+    } else if (horizon === 30) {
+      this.samples30.push(signed);
+      bucket.s30.push(signed);
+    } else if (horizon === 60) {
+      this.samples60.push(signed);
+      bucket.s60.push(signed);
+    }
+  }
+
   _resolve(nowTs) {
     const still = [];
     for (const p of this.pending) {
@@ -517,20 +547,21 @@ class MarkoutTracker {
       const mid = this._midFor(p.ticker);
       if (Number.isFinite(mid)) {
         const signed = p.sign * (mid - p.entryMid);
+        const bucket = this._bucket(p.fillType);
         if (!p.resolved5 && nowTs >= p.ts + MARKOUT_HORIZONS_MS.m5) {
-          this.samples5.push(signed);
+          this._push(bucket, 5, signed);
           p.resolved5 = true;
         }
         if (!p.resolved15 && nowTs >= p.ts + MARKOUT_HORIZONS_MS.m15) {
-          this.samples15.push(signed);
+          this._push(bucket, 15, signed);
           p.resolved15 = true;
         }
         if (!p.resolved30 && nowTs >= p.ts + MARKOUT_HORIZONS_MS.m30) {
-          this.samples30.push(signed);
+          this._push(bucket, 30, signed);
           p.resolved30 = true;
         }
         if (!p.resolved60 && nowTs >= p.ts + MARKOUT_HORIZONS_MS.m60) {
-          this.samples60.push(signed);
+          this._push(bucket, 60, signed);
           p.resolved60 = true;
         }
       }
@@ -546,6 +577,19 @@ class MarkoutTracker {
   }
 
   summary() {
+    const byFillType = {};
+    for (const [k, v] of this.byFillType.entries()) {
+      byFillType[k] = {
+        markout5s: median(v.s5),
+        markout15s: median(v.s15),
+        markout30s: median(v.s30),
+        markout60s: median(v.s60),
+        samples5: v.s5.length,
+        samples15: v.s15.length,
+        samples30: v.s30.length,
+        samples60: v.s60.length,
+      };
+    }
     return {
       markout5s: median(this.samples5),
       markout15s: median(this.samples15),
@@ -556,6 +600,7 @@ class MarkoutTracker {
       samples15: this.samples15.length,
       samples30: this.samples30.length,
       samples60: this.samples60.length,
+      byFillType,
     };
   }
 }
@@ -632,9 +677,9 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
   const cancelAckLatencyMs = Number.isFinite(options.cancelAckLatencyMs)
     ? Math.max(0, options.cancelAckLatencyMs)
     : DEFAULT_CANCEL_ACK_LATENCY_MS;
-  const cancelAheadFraction = Number.isFinite(options.cancelAheadFraction)
-    ? Math.max(0, Math.min(1, options.cancelAheadFraction))
-    : DEFAULT_CANCEL_AHEAD_FRACTION;
+  const cancelAheadFraction = options.cancelAheadFraction == null
+    ? DEFAULT_CANCEL_AHEAD_FRACTION
+    : parseCancelAheadFraction(options.cancelAheadFraction);
   const makerFeeMultiplier = Number.isFinite(options.makerFeeMultiplier)
     ? Math.max(0, options.makerFeeMultiplier)
     : DEFAULT_MAKER_FEE_MULTIPLIER;
@@ -1079,8 +1124,8 @@ function summarize(harness, label) {
   const wins = [];
   const losses = [];
   const flats = [];
-  // Maker fees are already netted into realizedPnL / fill.pnl via _recordVirtualFill.
-  // Sum stamped fees for reporting (KXBTC15M default M=0 → $0).
+  // Fees are already netted into realizedPnL / fill.pnl via _recordVirtualFill.
+  // Report maker vs taker lines separately (never lump flatten taker into maker).
   let makerFees = 0;
   let takerFees = 0;
   const pnlByFillType = {
@@ -1099,22 +1144,25 @@ function summarize(harness, label) {
     pnlByFillType[bucket].count += 1;
     pnlByFillType[bucket].pnl += Number(f.pnl) || 0;
     pnlByFillType[bucket].fees += Number(f.fee) || 0;
+
+    const fee = Number(f.fee);
+    if (!(Number.isFinite(fee) && fee > 0)) continue;
+    if (bucket === 'flatten') {
+      takerFees += fee;
+    } else if (
+      bucket === 'trade_cross_at_price'
+      || bucket === 'trade_cross_through'
+      || bucket === 'bbo_cross'
+    ) {
+      makerFees += fee;
+    }
   }
 
-  for (const f of trades) {
-    const fee = Number.isFinite(f.fee)
-      ? f.fee
-      : estimateMakerFeeDollars(f.price, Math.abs(f.size), mq.makerFeeMultiplier || 0);
-    if (Number.isFinite(fee) && fee > 0) makerFees += fee;
-  }
-
+  // Informational fallback for unstamped flatten fees (already in PnL).
   for (const f of flattens) {
-    // Prefer fee stamped on the fill; else estimate (informational only —
-    // flatten fees are already netted into realizedPnL / fill.pnl).
-    const fee = Number.isFinite(f.fee)
-      ? f.fee
-      : estimateTakerFeeDollars(f.price, Math.abs(f.size), 0.07, 1);
-    if (Number.isFinite(fee)) takerFees += fee;
+    if (Number.isFinite(f.fee) && f.fee > 0) continue;
+    const est = estimateTakerFeeDollars(f.price, Math.abs(f.size), 0.07, 1);
+    if (Number.isFinite(est) && est > 0) takerFees += est;
   }
 
   const byTicker = new Map();
@@ -1217,6 +1265,7 @@ function summarize(harness, label) {
     markout15s: marks.markout15s,
     markout30s: marks.markout30s,
     markout60s: marks.markout60s,
+    markoutByFillType: marks.byFillType || {},
     markoutSamples: {
       s5: marks.samples5,
       s15: marks.samples15,
@@ -1262,6 +1311,11 @@ function printSummary(s) {
       .filter(([, v]) => v.count > 0)
       .map(([k, v]) => `${k}:${v.count}/$${fmt(v.pnl)}`);
     if (parts.length) console.log(`[backtest-maker] fillTypes ${parts.join(' ')}`);
+  }
+  if (s.markoutByFillType && Object.keys(s.markoutByFillType).length) {
+    const parts = Object.entries(s.markoutByFillType)
+      .map(([k, v]) => `${k}:5s=${fmt(v.markout5s)}/30s=${fmt(v.markout30s)}`);
+    if (parts.length) console.log(`[backtest-maker] markoutsByType ${parts.join(' ')}`);
   }
 }
 
@@ -1562,7 +1616,7 @@ async function main() {
       + '  --compare-fill-model    Side-by-side optimistic vs realistic (same strategy)\n'
       + '  --order-ack-latency-ms N  Default 200; 0 disables\n'
       + '  --cancel-ack-latency-ms N Default 50; prior price stays fillable briefly\n'
-      + '  --cancel-ahead-fraction N  0..1 (default 1 = cancels clear queue first)\n'
+      + '  --cancel-ahead-fraction N  prorata (default) or fixed 0..1\n'
       + '  --maker-fee-multiplier N  Kalshi M_maker (KXBTC15M default 0)\n'
       + '\nRe-score captures on a server (side-by-side):\n'
       + '  node scripts/backtest-maker.js --file-list /data/captures/list.txt '

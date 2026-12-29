@@ -52,11 +52,10 @@ const config = {
     const v = parseInt(process.env.CANCEL_ACK_LATENCY_MS, 10);
     return Number.isFinite(v) ? v : 50;
   })(),
-  CANCEL_AHEAD_FRACTION: (() => {
-    const v = parseFloat(process.env.CANCEL_AHEAD_FRACTION);
-    return Number.isFinite(v) ? v : 1;
-  })(),
+  // Pro-rata cancels by default (`prorata`); set 0..1 for a fixed fraction.
+  CANCEL_AHEAD_FRACTION: process.env.CANCEL_AHEAD_FRACTION || 'prorata',
   // KXBTC15M is NOT on Kalshi's maker-fee exception list → default M=0
+  // (PDF maker M default 0; fee-schedule exceptions omit KXBTC15M; fee_type=quadratic).
   KALSHI_MAKER_FEE_MULTIPLIER: (() => {
     const v = parseFloat(process.env.KALSHI_MAKER_FEE_MULTIPLIER);
     return Number.isFinite(v) ? v : 0;
