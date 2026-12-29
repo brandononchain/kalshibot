@@ -384,3 +384,66 @@ test('end-to-end: depth join → trade eats queue → cancel residual → fill',
   assert.equal(filled.details[0].size, 2);
   assert.equal(filled.details[0].reason, 'trade_cross_bid_at');
 });
+
+test('realistic BBO-through caps by opposite size (not full remaining)', () => {
+  const mq = makeQuoter({ PAPER_FILL_MODEL: 'realistic' });
+  restFromBook(mq, { bid: 0.50, bidSize: 15 }, bookFromLevels({
+    yesBids: [[0.50, 40]],
+    noBids: [[0.48, 30]],
+  }));
+  const through = bookFromLevels({
+    yesBids: [[0.40, 10]],
+    noBids: [[0.55, 2]], // yesAsk 0.45 size 2
+  });
+  const r = mq.onBookUpdate({ ticker: 'T1', quotes: quotesOf(through) });
+  assert.equal(r.fills, 1);
+  assert.equal(r.details[0].size, 2);
+});
+
+test('invariant: realistic contracts filled <= optimistic on same replay', () => {
+  function runModel(model) {
+    const mq = makeQuoter({ PAPER_FILL_MODEL: model });
+    // Join alone at 0.50 so both models start fill-eligible with same remaining.
+    restFromBook(mq, { bid: 0.50, bidSize: 15 }, bookFromLevels({
+      yesBids: [[0.50, 0]],
+      noBids: [[0.48, 30]],
+    }));
+    let contracts = 0;
+    const add = (r) => {
+      for (const d of r.details || []) {
+        assert.equal(Math.floor(d.size), d.size, 'fills must be integer contracts');
+        contracts += d.size;
+      }
+    };
+    // At-price trades
+    add(mq.onTrade({ ticker: 'T1', price: 0.50, count: 4 }));
+    // Through trade
+    add(mq.onTrade({ ticker: 'T1', price: 0.48, count: 3 }));
+    // Thin BBO through (the old realistic bug filled all remaining here)
+    const through = bookFromLevels({
+      yesBids: [[0.40, 5]],
+      noBids: [[0.55, 2]],
+    });
+    add(mq.onBookUpdate({ ticker: 'T1', quotes: quotesOf(through) }));
+    // Another at-price print against whatever remains
+    add(mq.onTrade({ ticker: 'T1', price: 0.50, count: 10 }));
+    return contracts;
+  }
+  const opt = runModel('optimistic');
+  const real = runModel('realistic');
+  assert.ok(real <= opt, `realistic ${real} contracts must be <= optimistic ${opt}`);
+  assert.ok(opt > 0);
+});
+
+test('opening size cap ramps down toward flatten', () => {
+  const mq = makeQuoter();
+  mq.inventoryRampDownSec = 300;
+  mq.flattenSecs = 90;
+  mq.context.config.MAX_POSITION_SIZE = 15;
+  assert.equal(mq._openingSizeCap(0.50, 400), 15);
+  assert.equal(mq._openingSizeCap(0.50, 300), 15);
+  // Midway between 300 and 90: t = (195-90)/(300-90) = 0.5 → floor(15*0.5)=7
+  assert.equal(mq._openingSizeCap(0.50, 195), 7);
+  assert.equal(mq._openingSizeCap(0.50, 90), 0);
+  assert.equal(mq._openingSizeCap(0.50, 30), 0);
+});

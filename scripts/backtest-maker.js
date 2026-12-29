@@ -246,6 +246,7 @@ function parseArgs(argv) {
   let baseHalfSpread = null;
   let maxInventory = null;
   let maxBookSpread = null;
+  let inventoryRampDownSec = null;
   let fillModel = null;
   let orderAckLatencyMs = null;
   let cancelAckLatencyMs = null;
@@ -324,10 +325,14 @@ function parseArgs(argv) {
       const value = Number(argv[++i]);
       if (!Number.isFinite(value)) throw new Error('--exit-urgency-sec requires a number');
       exitUrgencySec = value;
-    } else if (arg === '--base-half-spread') {
+    } else if (arg === '--base-half-spread' || arg === '--half-spread') {
       const value = Number(argv[++i]);
-      if (!Number.isFinite(value)) throw new Error('--base-half-spread requires a number');
+      if (!Number.isFinite(value)) throw new Error(`${arg} requires a number (e.g. 0.035)`);
       baseHalfSpread = value;
+    } else if (arg === '--inventory-ramp-down-sec') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--inventory-ramp-down-sec requires a number');
+      inventoryRampDownSec = value;
     } else if (arg === '--max-inventory') {
       const value = Number(argv[++i]);
       if (!Number.isFinite(value)) throw new Error('--max-inventory requires a number');
@@ -371,6 +376,7 @@ function parseArgs(argv) {
     baseHalfSpread,
     maxInventory,
     maxBookSpread,
+    inventoryRampDownSec,
     fillModel,
     orderAckLatencyMs,
     cancelAckLatencyMs,
@@ -663,6 +669,9 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
   const exitUrgencySec = Number.isFinite(options.exitUrgencySec)
     ? options.exitUrgencySec
     : MakerQuoter.DEFAULT_EXIT_URGENCY_START_SEC;
+  const inventoryRampDownSec = Number.isFinite(options.inventoryRampDownSec)
+    ? Math.max(0, options.inventoryRampDownSec)
+    : MakerQuoter.DEFAULT_INVENTORY_RAMP_DOWN_SEC;
   const baseHalfSpread = Number.isFinite(options.baseHalfSpread)
     ? options.baseHalfSpread
     : (legacy ? 0.02 : 0.025);
@@ -712,6 +721,7 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
   mq.inventorySkewCentsPerContract = Math.max(0, skewCentsPerContract);
   mq.maxInventorySkewCents = Math.max(0, maxSkewCents);
   mq.exitUrgencyStartSec = Math.max(0, exitUrgencySec);
+  mq.inventoryRampDownSec = Math.max(0, inventoryRampDownSec);
   mq.maxQuoteBookSpread = Math.max(0, maxBookSpread);
   mq.staleBookGapMs = staleBookGapMs;
   mq.paperFillModel = fillModel;
@@ -753,6 +763,7 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
       INVENTORY_SKEW_CENTS_PER_CONTRACT: mq.inventorySkewCentsPerContract,
       MAX_INVENTORY_SKEW_CENTS: mq.maxInventorySkewCents,
       EXIT_URGENCY_START_SEC: mq.exitUrgencyStartSec,
+      INVENTORY_RAMP_DOWN_SEC: mq.inventoryRampDownSec,
       MAX_QUOTE_BOOK_SPREAD: mq.maxQuoteBookSpread,
       POST_FILL_COOLDOWN_MS: mq.fillsCooldownMs,
       PAPER_SUMMARY_LOG_MS: 1e12,
@@ -1605,7 +1616,9 @@ async function main() {
       + '  --skew-cents-per-contract N  INVENTORY_SKEW_CENTS_PER_CONTRACT (default 0; 0 → pure AS_GAMMA)\n'
       + '  --max-skew-cents N       MAX_INVENTORY_SKEW_CENTS (default 5)\n'
       + '  --exit-urgency-sec N     EXIT_URGENCY_START_SEC (default 180)\n'
+      + '  --inventory-ramp-down-sec N  Shrink opening size from N→flatten (0=off)\n'
       + '  --base-half-spread N     BASE_HALF_SPREAD (default 0.025)\n'
+      + '  --half-spread N          Alias for --base-half-spread (e.g. 0.035)\n'
       + '  --max-inventory N        MAX_POSITION_SIZE (default 15)\n'
       + '  --max-book-spread N      MAX_QUOTE_BOOK_SPREAD (default 0.25)\n'
       + '  --two-sided             TWO_SIDED_FLAT_QUOTING=true (default)\n'
@@ -1636,6 +1649,7 @@ async function main() {
     skewCentsPerContract: args.skewCentsPerContract,
     maxSkewCents: args.maxSkewCents,
     exitUrgencySec: args.exitUrgencySec,
+    inventoryRampDownSec: args.inventoryRampDownSec,
     baseHalfSpread: args.baseHalfSpread,
     maxInventory: args.maxInventory,
     maxBookSpread: args.maxBookSpread,

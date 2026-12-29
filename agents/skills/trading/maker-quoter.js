@@ -72,6 +72,11 @@ const DEFAULT_INVENTORY_SKEW_CENTS_PER_CONTRACT = 0;
 const DEFAULT_MAX_INVENTORY_SKEW_CENTS = 5;
 /** Seconds-to-close when one-sided exit urgency ramp begins. */
 const DEFAULT_EXIT_URGENCY_START_SEC = 180;
+/**
+ * Seconds-to-close at which opening max-position begins linear ramp-down to 0
+ * at flatten. 0 disables (PR #23 behaviour).
+ */
+const DEFAULT_INVENTORY_RAMP_DOWN_SEC = 0;
 /** Reject quoting when live book spread exceeds this (dollars). */
 const DEFAULT_MAX_QUOTE_BOOK_SPREAD = 0.25;
 /** Cancel resting quotes after book silence of this many ms (0 disables). */
@@ -175,6 +180,7 @@ class MakerQuoter extends BaseSkill {
     this.inventorySkewCentsPerContract = DEFAULT_INVENTORY_SKEW_CENTS_PER_CONTRACT;
     this.maxInventorySkewCents = DEFAULT_MAX_INVENTORY_SKEW_CENTS;
     this.exitUrgencyStartSec = DEFAULT_EXIT_URGENCY_START_SEC;
+    this.inventoryRampDownSec = DEFAULT_INVENTORY_RAMP_DOWN_SEC;
     this.maxQuoteBookSpread = DEFAULT_MAX_QUOTE_BOOK_SPREAD;
     this.staleBookGapMs = DEFAULT_STALE_BOOK_GAP_MS;
     /**
@@ -339,6 +345,12 @@ class MakerQuoter extends BaseSkill {
     this.exitUrgencyStartSec = Number.isFinite(exitUrgency)
       ? Math.max(0, exitUrgency)
       : DEFAULT_EXIT_URGENCY_START_SEC;
+    const rampDown = Number(
+      context.config.INVENTORY_RAMP_DOWN_SEC ?? context.config.INVENTORY_DECAY_START_SEC
+    );
+    this.inventoryRampDownSec = Number.isFinite(rampDown)
+      ? Math.max(0, rampDown)
+      : DEFAULT_INVENTORY_RAMP_DOWN_SEC;
     const maxBookSpread = Number(context.config.MAX_QUOTE_BOOK_SPREAD);
     this.maxQuoteBookSpread = Number.isFinite(maxBookSpread)
       ? Math.max(0, maxBookSpread)
@@ -595,6 +607,23 @@ class MakerQuoter extends BaseSkill {
     const byNotional = Math.max(1, Math.floor(maxPos / px));
     const byContracts = Math.max(1, Math.floor(maxPos));
     return Math.min(byNotional, byContracts);
+  }
+
+  /**
+   * Opening-size cap that linearly ramps max position down between
+   * INVENTORY_RAMP_DOWN_SEC and PRE_CLOSE_FLATTEN_SEC. Does not affect fill
+   * matching of already-resting quotes (_buyRoom / _maxContractsForPrice).
+   */
+  _openingSizeCap(price, secondsUntilClose) {
+    const base = this._maxContractsForPrice(price);
+    const ramp = this.inventoryRampDownSec || 0;
+    if (!(ramp > 0) || !Number.isFinite(secondsUntilClose) || secondsUntilClose >= ramp) {
+      return base;
+    }
+    const flatten = Math.max(0, this.flattenSecs || 0);
+    if (secondsUntilClose <= flatten) return 0;
+    const t = (secondsUntilClose - flatten) / Math.max(1e-9, ramp - flatten);
+    return Math.max(0, Math.floor(base * Math.min(1, Math.max(0, t))));
   }
 
   /**
@@ -2480,25 +2509,38 @@ class MakerQuoter extends BaseSkill {
 
     const liveBid = quotes.bid;
     const liveAsk = quotes.ask;
+    // Ramp only limits inventory-increasing size; exits use full held inventory.
+    const bidOpeningCap = liveBid != null
+      ? (inventory >= 0
+        ? this._openingSizeCap(liveBid, secondsUntilClose)
+        : this._maxContractsForPrice(liveBid))
+      : 0;
+    const askOpeningCap = liveAsk != null
+      ? (inventory <= 0
+        ? this._openingSizeCap(liveAsk, secondsUntilClose)
+        : this._maxContractsForPrice(liveAsk))
+      : 0;
     const bidSize = liveBid != null
       ? Math.min(
-        this._maxContractsForPrice(liveBid),
-        this._buyRoom(ticker, liveBid) || this._maxContractsForPrice(liveBid)
+        bidOpeningCap,
+        this._buyRoom(ticker, liveBid) || bidOpeningCap
       )
       : 0;
     const askSize = liveAsk != null
       ? Math.min(
-        this._maxContractsForPrice(liveAsk),
+        askOpeningCap,
         Math.max(this._longOnlyFlat() ? 0 : 1, this._sellRoom(ticker, liveAsk))
       )
       : 0;
     // Two-sided when flat: paper ask size uses short-YES / NO-buy room
     const paperAskSize = this.dryRun
-      ? (liveAsk != null ? this._sellRoom(ticker, liveAsk) : 0)
+      ? (liveAsk != null
+        ? Math.min(askOpeningCap, Math.max(0, this._sellRoom(ticker, liveAsk)))
+        : 0)
       : askSize;
     const paperBidSize = this.dryRun
       ? (liveBid != null
-        ? Math.min(this._maxContractsForPrice(liveBid), Math.max(0, this._buyRoom(ticker, liveBid)))
+        ? Math.min(bidOpeningCap, Math.max(0, this._buyRoom(ticker, liveBid)))
         : 0)
       : bidSize;
 
@@ -2701,7 +2743,15 @@ class MakerQuoter extends BaseSkill {
     const room = isBid
       ? this._buyRoom(quote.ticker, price)
       : this._sellRoom(quote.ticker, price);
-    const size = Math.min(this._maxContractsForPrice(price), room);
+    const invQty = this._inv(quote.ticker).qty;
+    const opening = (isBid && invQty >= 0) || (!isBid && invQty <= 0);
+    let sizeCap = this._maxContractsForPrice(price);
+    if (opening && (this.inventoryRampDownSec || 0) > 0) {
+      const closeTime = quote.closeTime ?? this._inv(quote.ticker).closeTime;
+      const secs = Number.isFinite(closeTime) ? (closeTime - now) / 1000 : Infinity;
+      sizeCap = this._openingSizeCap(price, secs);
+    }
+    const size = Math.min(sizeCap, room);
     const restGen = this._marketEventGeneration;
     const tick = tickForPrice(price);
     const deep = bookQuotes || this._quotesWithDepth(quote.ticker);
@@ -2786,6 +2836,7 @@ module.exports.DEFAULT_FLATTEN_SECS = DEFAULT_FLATTEN_SECS;
 module.exports.DEFAULT_INVENTORY_SKEW_CENTS_PER_CONTRACT = DEFAULT_INVENTORY_SKEW_CENTS_PER_CONTRACT;
 module.exports.DEFAULT_MAX_INVENTORY_SKEW_CENTS = DEFAULT_MAX_INVENTORY_SKEW_CENTS;
 module.exports.DEFAULT_EXIT_URGENCY_START_SEC = DEFAULT_EXIT_URGENCY_START_SEC;
+module.exports.DEFAULT_INVENTORY_RAMP_DOWN_SEC = DEFAULT_INVENTORY_RAMP_DOWN_SEC;
 module.exports.DEFAULT_MAX_QUOTE_BOOK_SPREAD = DEFAULT_MAX_QUOTE_BOOK_SPREAD;
 module.exports.DEFAULT_STALE_BOOK_GAP_MS = DEFAULT_STALE_BOOK_GAP_MS;
 module.exports.DEFAULT_ORDER_ACK_LATENCY_MS = DEFAULT_ORDER_ACK_LATENCY_MS;

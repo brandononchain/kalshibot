@@ -97,6 +97,14 @@ const config = {
     const v = parseInt(process.env.EXIT_URGENCY_START_SEC, 10);
     return Number.isFinite(v) ? v : 180;
   })(),
+  // 0 = disabled. Proposed wind-down: 300 (ramp opening size from 5m→flatten).
+  INVENTORY_RAMP_DOWN_SEC: (() => {
+    const v = parseInt(
+      process.env.INVENTORY_RAMP_DOWN_SEC || process.env.INVENTORY_DECAY_START_SEC,
+      10
+    );
+    return Number.isFinite(v) ? Math.max(0, v) : 0;
+  })(),
   MAX_QUOTE_BOOK_SPREAD: (() => {
     const v = parseFloat(process.env.MAX_QUOTE_BOOK_SPREAD);
     return Number.isFinite(v) ? v : 0.25;

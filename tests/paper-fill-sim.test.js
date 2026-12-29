@@ -190,7 +190,18 @@ test('consumeBboCross through vs touch', () => {
     queueAhead: 50, remaining: 5, ourPrice: 0.50, crossPrice: 0.49, crossSize: 10, side: 'bid',
   });
   assert.equal(through.fillKind, 'through');
-  assert.equal(through.fillQty, 5);
+  assert.equal(through.fillQty, 5); // min(5, floor(10 - 50*0.1))
+
+  const thin = consumeBboCross({
+    queueAhead: 0, remaining: 15, ourPrice: 0.50, crossPrice: 0.49, crossSize: 2, side: 'bid',
+  });
+  assert.equal(thin.fillKind, 'through');
+  assert.equal(thin.fillQty, 2, 'realistic must not dump full remaining into thin through-book');
+
+  const empty = consumeBboCross({
+    queueAhead: 0, remaining: 15, ourPrice: 0.50, crossPrice: 0.49, crossSize: 0, side: 'bid',
+  });
+  assert.equal(empty.fillQty, 0);
 
   const blocked = consumeBboCross({
     queueAhead: 50, remaining: 5, ourPrice: 0.50, crossPrice: 0.50, crossSize: 40, side: 'bid',
