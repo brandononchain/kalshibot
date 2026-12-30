@@ -54,6 +54,10 @@ const {
   DEFAULT_VOL_REF_BPS: DEFAULT_REGIME_VOL_REF_BPS,
   DEFAULT_MOM_REF_BPS: DEFAULT_REGIME_MOM_REF_BPS,
 } = require('../../../lib/regime-adaptive');
+const {
+  DailyLossGuard,
+  DEFAULT_TZ: DEFAULT_DAILY_RISK_TZ,
+} = require('../../../lib/daily-loss-guard');
 
 const TICK = 0.01;
 const DEFAULT_SUMMARY_LOG_MS = 30000;
@@ -247,6 +251,13 @@ class MakerQuoter extends BaseSkill {
     this.regimeMomentumRefBps = DEFAULT_REGIME_MOM_REF_BPS;
     /** @type {number|null} Override MAX_POSITION_SIZE for current quote cycle */
     this._adaptiveMaxInventory = null;
+    /** Per-shadow daily loss guard (primary uses RiskManager.dailyGuard). */
+    this._dailyGuard = null;
+    this.dailyRiskTz = DEFAULT_DAILY_RISK_TZ;
+    this.dailyStopFlattenSlippage = 0.03;
+    this.dailyStopFlattenRetries = 3;
+    /** Hard cap on contracts per resting quote / order (null = uncapped). */
+    this.maxContractsPerOrder = null;
     /** @type {number} Markets settled via expiry reconciler this process */
     this.settledMarkets = 0;
     /** @type {number} Global toxic-cancel cooldown until (ms epoch) */
@@ -482,10 +493,282 @@ class MakerQuoter extends BaseSkill {
     this.regimeMomentumRefBps = Number.isFinite(rMomRef) && rMomRef > 0
       ? rMomRef
       : DEFAULT_REGIME_MOM_REF_BPS;
+
+    this.dailyRiskTz = context.config.DAILY_RISK_TZ || DEFAULT_DAILY_RISK_TZ;
+    const slip = Number(context.config.DAILY_STOP_FLATTEN_SLIPPAGE);
+    this.dailyStopFlattenSlippage = Number.isFinite(slip) && slip >= 0 ? slip : 0.03;
+    const retries = Number(context.config.DAILY_STOP_FLATTEN_RETRIES);
+    this.dailyStopFlattenRetries = Number.isFinite(retries)
+      ? Math.max(1, Math.floor(retries))
+      : 3;
+    const maxCpo = Number(context.config.MAX_CONTRACTS_PER_ORDER);
+    this.maxContractsPerOrder = Number.isFinite(maxCpo) && maxCpo > 0
+      ? Math.floor(maxCpo)
+      : null;
+
+    // Shadow configs get an isolated daily-loss guard on their own TradingStore.
+    if (this.shadowConfigName && this.tradingStore) {
+      this._dailyGuard = new DailyLossGuard({
+        tradingStore: this.tradingStore,
+        dailyLossLimit: Number(context.config.DAILY_LOSS_LIMIT) || 24,
+        timeZone: this.dailyRiskTz,
+        label: this.shadowConfigName,
+      });
+    }
   }
 
   _paperMode() {
     return this.paperLedgerMode || 'DRY_RUN';
+  }
+
+  _shadowDailyGuard() {
+    if (!this.shadowConfigName) return null;
+    if (this._dailyGuard) return this._dailyGuard;
+    if (!this.tradingStore) return null;
+    this._dailyGuard = new DailyLossGuard({
+      tradingStore: this.tradingStore,
+      dailyLossLimit: Number(this.context?.config?.DAILY_LOSS_LIMIT) || 24,
+      timeZone: this.dailyRiskTz || DEFAULT_DAILY_RISK_TZ,
+      label: this.shadowConfigName,
+    });
+    return this._dailyGuard;
+  }
+
+  /**
+   * Record maker realized PnL (fills/flattens/settlements; fees already netted)
+   * into the primary RiskManager or this shadow's DailyLossGuard.
+   */
+  _recordDailyRealized(pnl) {
+    const delta = Number(pnl);
+    if (!Number.isFinite(delta) || delta === 0) return { recorded: false };
+    const state = this.context?.registry?.get?.('state-manager')?.botState;
+    if (this.shadowConfigName) {
+      const guard = this._shadowDailyGuard();
+      if (!guard) return { recorded: false };
+      return guard.recordRealized(delta, {
+        peakEquityHint: this.paperCash + this._totalUnrealized(),
+      });
+    }
+    const risk = this.context?.registry?.get?.('risk-manager');
+    if (!risk?.recordPnL) return { recorded: false };
+    return risk.recordPnL(delta, state || {});
+  }
+
+  _dailyLossStatus() {
+    const unrealized = this._totalUnrealized();
+    if (this.shadowConfigName) {
+      const guard = this._shadowDailyGuard();
+      return guard
+        ? guard.getStatus({ unrealizedPnL: unrealized })
+        : { tripped: false, quotesPaused: false, unrealizedPnL: unrealized };
+    }
+    const risk = this.context?.registry?.get?.('risk-manager');
+    return risk?.getDailyLossStatus?.({ unrealizedPnL: unrealized }) || {
+      tripped: false,
+      quotesPaused: false,
+      unrealizedPnL: unrealized,
+    };
+  }
+
+  /**
+   * Hard daily stop: cancel quotes, flatten inventory, block new quotes until
+   * the next risk-day reset.
+   */
+  async _enforceDailyLossStop({ now = Date.now() } = {}) {
+    const unrealized = this._totalUnrealized();
+    let ev;
+    if (this.shadowConfigName) {
+      const guard = this._shadowDailyGuard();
+      ev = guard
+        ? guard.evaluate({ unrealizedPnL: unrealized, now })
+        : { ok: true, tripped: false };
+    } else {
+      const risk = this.context?.registry?.get?.('risk-manager');
+      if (!risk) return null;
+      const gate = risk.isTradingAllowed();
+      const breakers = risk._checkCircuitBreakers
+        ? risk._checkCircuitBreakers(
+          this.context.registry.get('state-manager')?.botState || {},
+          { extraUnrealized: unrealized }
+        )
+        : { ok: true };
+      const status = risk.getDailyLossStatus?.({ unrealizedPnL: unrealized }) || {};
+      const tripped = !gate.allowed && gate.reason === 'daily_loss_stop'
+        || breakers.reason === 'daily_loss_stop'
+        || status.tripped
+        || status.quotesPaused;
+      if (!tripped && breakers.ok !== false) return null;
+      if (!tripped && breakers.reason && breakers.reason !== 'daily_loss_stop') {
+        // Stale / drawdown: cancel only (flatten on drawdown too)
+        await this.cancelQuotes();
+        let flattened = null;
+        if (breakers.shouldFlatten) {
+          flattened = await this._flattenAllForDailyStop({ reason: breakers.reason });
+          risk.clearFlattenRequest?.();
+        }
+        return {
+          quoted: 0,
+          cancelled: true,
+          reason: breakers.reason || gate.reason || 'circuit_breaker',
+          shouldLog: true,
+          flattened,
+        };
+      }
+      ev = {
+        ok: false,
+        tripped: true,
+        shouldCancel: true,
+        shouldFlatten: true,
+        reason: 'daily_loss_stop',
+        ...status,
+      };
+    }
+
+    if (ev.ok && !ev.tripped && !ev.paused) return null;
+
+    const label = this.shadowConfigName || 'primary';
+    console.error(
+      `[DAILY_LOSS_STOP] HARD STOP config=${label} day=${ev.day || '?'} `
+      + `realized=$${Number(ev.realizedPnL || 0).toFixed(2)} `
+      + `unrealized=$${Number(ev.unrealizedPnL || unrealized).toFixed(2)} `
+      + `total=$${Number(ev.totalPnL || 0).toFixed(2)} `
+      + `limit=-$${Number(ev.dailyLossLimit || this.context?.config?.DAILY_LOSS_LIMIT || 24)}`
+    );
+
+    await this.cancelQuotes();
+    const flattened = await this._flattenAllForDailyStop({ reason: 'daily_loss_stop' });
+    if (this.shadowConfigName) this._shadowDailyGuard()?.clearFlattenRequest();
+    else this.context?.registry?.get?.('risk-manager')?.clearFlattenRequest?.();
+
+    return {
+      quoted: 0,
+      cancelled: true,
+      reason: 'daily_loss_stop',
+      shouldLog: true,
+      dailyLoss: ev,
+      flattened,
+    };
+  }
+
+  async _flattenAllForDailyStop({ reason = 'daily_loss_stop' } = {}) {
+    const results = [];
+    const tickers = new Set([
+      ...this.inventory.keys(),
+      ...this.activeQuotes.keys(),
+    ]);
+    for (const ticker of tickers) {
+      const inv = this._inv(ticker);
+      if (!inv || inv.qty === 0) {
+        await this.cancelQuotes(ticker);
+        continue;
+      }
+      const mid = this._markMid(ticker);
+      const state = this.context?.registry?.get?.('state-manager')?.botState;
+      const market = (state?.activeMarkets || []).find((m) => m.ticker === ticker);
+      let bestBid = Number(market?.yesBid);
+      let bestAsk = Number(market?.yesAsk);
+      if (!Number.isFinite(bestBid) && Number.isFinite(mid)) {
+        bestBid = Math.max(MIN_TAPERED_PRICE, mid - this.dailyStopFlattenSlippage);
+      }
+      if (!Number.isFinite(bestAsk) && Number.isFinite(mid)) {
+        bestAsk = Math.min(MAX_TAPERED_PRICE, mid + this.dailyStopFlattenSlippage);
+      }
+
+      let last = null;
+      for (let attempt = 0; attempt < this.dailyStopFlattenRetries; attempt += 1) {
+        if (this.dryRun) {
+          last = await this._flattenPaperInventory(ticker, {
+            bestBid,
+            bestAsk,
+            reason,
+          });
+        } else {
+          last = await this._flattenLiveInventory(ticker, {
+            bestBid,
+            bestAsk,
+            reason,
+            attempt,
+          });
+        }
+        if (last?.flattened && this._inv(ticker).qty === 0) break;
+        // Widen slippage on retry
+        if (Number.isFinite(bestBid)) {
+          bestBid = Math.max(MIN_TAPERED_PRICE, bestBid - this.dailyStopFlattenSlippage);
+        }
+        if (Number.isFinite(bestAsk)) {
+          bestAsk = Math.min(MAX_TAPERED_PRICE, bestAsk + this.dailyStopFlattenSlippage);
+        }
+      }
+      results.push({ ticker, ...last });
+    }
+    return results;
+  }
+
+  /**
+   * Live flatten via marketable limit (IOC-style). No-op when not live.
+   * Bounded by dailyStopFlattenSlippage; does not bypass DRY_RUN/ACK gates.
+   */
+  async _flattenLiveInventory(ticker, {
+    bestBid,
+    bestAsk,
+    reason = 'daily_loss_stop',
+    attempt = 0,
+  } = {}) {
+    const orderExecutor = this.context?.registry?.get?.('order-executor');
+    if (!orderExecutor?.canSubmitLive?.()) {
+      // Safety: never invent a live path when gates are closed — paper flatten.
+      return this._flattenPaperInventory(ticker, { bestBid, bestAsk, reason });
+    }
+    const inv = this._inv(ticker);
+    if (inv.qty === 0) return { flattened: true, qty: 0, reason: 'already_flat' };
+
+    const client = this.context.registry.get('kalshi-market-data').getClient();
+    const slip = this.dailyStopFlattenSlippage * (1 + attempt);
+    const absQ = Math.abs(inv.qty);
+    const maxCpo = this.maxContractsPerOrder;
+    const size = maxCpo != null ? Math.min(absQ, maxCpo) : absQ;
+
+    try {
+      if (inv.qty > 0) {
+        const px = Math.max(
+          MIN_TAPERED_PRICE,
+          (Number.isFinite(bestBid) ? bestBid : 0.01) - slip
+        );
+        const orderData = buildCreateOrderV2({
+          ticker,
+          outcomeSide: 'yes',
+          action: 'sell',
+          priceDecimal: px,
+          count: size,
+          clientOrderId: `maker-dailystop-sell-${Date.now()}`,
+          postOnly: false,
+          timeInForce: 'immediate_or_cancel',
+          selfTradePreventionType: 'taker_at_cross',
+        });
+        await client.placeOrder(orderData);
+      } else {
+        const px = Math.min(
+          MAX_TAPERED_PRICE,
+          (Number.isFinite(bestAsk) ? bestAsk : 0.99) + slip
+        );
+        const orderData = buildCreateOrderV2({
+          ticker,
+          outcomeSide: 'yes',
+          action: 'buy',
+          priceDecimal: px,
+          count: size,
+          clientOrderId: `maker-dailystop-buy-${Date.now()}`,
+          postOnly: false,
+          timeInForce: 'immediate_or_cancel',
+          selfTradePreventionType: 'taker_at_cross',
+        });
+        await client.placeOrder(orderData);
+      }
+      await this.cancelQuotes(ticker);
+      return { flattened: true, qty: inv.qty, reason, live: true, size };
+    } catch (err) {
+      return { flattened: false, qty: inv.qty, reason: err.message, live: true };
+    }
   }
 
   _optimisticFills() {
@@ -710,7 +993,11 @@ class MakerQuoter extends BaseSkill {
     // so a 12¢ bid cannot open 125 contracts on a $15 pilot limit.
     const byNotional = Math.max(1, Math.floor(maxPos / px));
     const byContracts = Math.max(1, Math.floor(maxPos));
-    return Math.min(byNotional, byContracts);
+    let cap = Math.min(byNotional, byContracts);
+    if (this.maxContractsPerOrder != null) {
+      cap = Math.min(cap, this.maxContractsPerOrder);
+    }
+    return cap;
   }
 
   /**
@@ -840,6 +1127,7 @@ class MakerQuoter extends BaseSkill {
       momentumFilter: this.momentumFilterEnabled,
       regimeAdaptive: this.regimeAdaptiveEnabled,
       lastRegimeAdaptive: this._lastRegimeAdaptive || null,
+      dailyLoss: this._dailyLossStatus(),
       activeQuotes: active,
       quoteCycles: this.metrics.quoteCycles,
       quotesPlaced: this.metrics.quotesPlaced,
@@ -973,17 +1261,39 @@ class MakerQuoter extends BaseSkill {
       };
     }
 
-    const risk = this.context.registry.get('risk-manager');
-    const gate = risk.isTradingAllowed();
-    if (!gate.allowed) {
-      await this.cancelQuotes();
-      return { quoted: 0, cancelled: true, reason: gate.reason, shouldLog: true };
-    }
+    // Hard daily stop (realized + MTM) — cancel, flatten, block until risk-day reset.
+    // Shadow configs use an isolated DailyLossGuard; primary uses RiskManager.
+    const dailyStop = await this._enforceDailyLossStop();
+    if (dailyStop) return dailyStop;
 
-    const breakers = await risk.execute({ action: 'check-circuit-breakers' });
-    if (breakers.success === false || breakers.ok === false) {
-      await this.cancelQuotes();
-      return { quoted: 0, cancelled: true, reason: breakers.reason || 'circuit_breaker' };
+    if (!this.shadowConfigName) {
+      const risk = this.context.registry.get('risk-manager');
+      const gate = risk.isTradingAllowed();
+      if (!gate.allowed) {
+        await this.cancelQuotes();
+        return { quoted: 0, cancelled: true, reason: gate.reason, shouldLog: true };
+      }
+      const breakers = await risk.execute({
+        action: 'check-circuit-breakers',
+        params: { extraUnrealized: this._totalUnrealized() },
+      });
+      if (breakers.success === false || breakers.ok === false) {
+        await this.cancelQuotes();
+        if (breakers.shouldFlatten) {
+          const flattened = await this._flattenAllForDailyStop({
+            reason: breakers.reason || 'circuit_breaker',
+          });
+          risk.clearFlattenRequest?.();
+          return {
+            quoted: 0,
+            cancelled: true,
+            reason: breakers.reason || 'circuit_breaker',
+            shouldLog: true,
+            flattened,
+          };
+        }
+        return { quoted: 0, cancelled: true, reason: breakers.reason || 'circuit_breaker' };
+      }
     }
 
     const state = this.context.registry.get('state-manager').botState;
@@ -1834,6 +2144,10 @@ class MakerQuoter extends BaseSkill {
     // Persist AFTER fee is already reflected in fill.pnl (ledger == realizedPnL)
     if (this.tradingStore) this.tradingStore.recordPaperFill(fill);
 
+    // Feed daily risk ledger (paper + live maker path share _emitFill for paper;
+    // live maker fills that go through virtual paper ledger also land here).
+    this._recordDailyRealized(fill.pnl);
+
     // Rate-limit individual fill chatter; fold counts into summary
     const now = Date.now();
     if (now - this.metrics.lastFillLogAt >= this.fillLogMs) {
@@ -1930,6 +2244,7 @@ class MakerQuoter extends BaseSkill {
         filledAt: Date.now(),
       });
     }
+    this._recordDailyRealized(pnl);
     this.settledMarkets += 1;
     this.metrics.lastChangeAt = Date.now();
     this._maybeSummaryLog('settlement');
@@ -2760,8 +3075,30 @@ class MakerQuoter extends BaseSkill {
     let askOrder = null;
     try {
       if (orderExecutor.canSubmitLive()) {
-        if (bidIntent && bidSize > 0) bidOrder = await client.placeOrder(bidIntent);
-        if (askIntent && askSize > 0) askOrder = await client.placeOrder(askIntent);
+        const stateForCaps = this.context.registry.get('state-manager')?.botState;
+        if (bidIntent && bidSize > 0) {
+          const cap = orderExecutor.enforceLiveOrderCaps?.({
+            count: bidSize,
+            priceDecimal: liveBid,
+            state: stateForCaps,
+          });
+          if (cap?.blocked) {
+            return { quoted: false, reason: cap.reason, shield, cap };
+          }
+          bidOrder = await client.placeOrder(bidIntent);
+        }
+        if (askIntent && askSize > 0) {
+          const askPx = askIsNoBid ? roundTick(1 - liveAsk, tick) : liveAsk;
+          const cap = orderExecutor.enforceLiveOrderCaps?.({
+            count: askSize,
+            priceDecimal: askPx,
+            state: stateForCaps,
+          });
+          if (cap?.blocked) {
+            return { quoted: false, reason: cap.reason, shield, cap };
+          }
+          askOrder = await client.placeOrder(askIntent);
+        }
       } else {
         bidOrder = paperBidSize > 0 && bidIntent
           ? { orderId: `dry-${bidIntent.client_order_id}`, status: 'resting' }
