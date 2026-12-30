@@ -44,7 +44,7 @@ Fair value uses:
 
 ## Maker quoting
 
-On `KXBTC15M`, maker fee is **$0** by schedule (`fee_type` quadratic; series is **not** on Kalshi’s maker-fee exception list, so `KALSHI_MAKER_FEE_MULTIPLIER` defaults to `0`). Formula when M>0: `round_up(M × 0.0175 × C × P × (1−P))`. See `docs/kalshi-paper-fill-model.md`. The `maker-quoter` skill:
+On `KXBTC15M`, maker fee is **$0** by schedule (PDF maker M defaults to 0; series absent from fee-schedule exceptions; `fee_type` quadratic) — `KALSHI_MAKER_FEE_MULTIPLIER` defaults to `0`. Formula when M>0: `round_up(M × 0.0175 × C × P × (1−P))`. See `docs/kalshi-paper-fill-model.md`. The `maker-quoter` skill:
 
 1. Computes fair YES prob from floor_strike + spot
 2. Quotes both sides with Avellaneda–Stoikov reservation  

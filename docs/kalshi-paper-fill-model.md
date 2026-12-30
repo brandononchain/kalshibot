@@ -7,83 +7,82 @@ Shared logic lives in `lib/paper-fill-sim.js` and is used by:
 
 ## Why
 
-A 24h optimistic paper run (PR #24 / commit `3702f3f`) showed +$136 realized from ~1,047 fills. Audit found ~89% of `trade_cross` fills were public prints **at** the bot’s resting price that ignored FIFO size already queued ahead. Those at-price fills alone accounted for more than the whole profit.
+A 24h optimistic paper run (PR #24 / commit `3702f3f`) showed +$136 realized from ~1,047 fills. Audit found ~89% of `trade_cross` fills were public prints **at** the bot’s resting price that ignored FIFO size already queued ahead.
+
+PR #25–#26 added queue awareness. A follow-up found realistic was still **more** generous than optimistic on BBO-through: it filled the entire resting quote when the opposite book was thin/empty, while optimistic (PR #24) capped by displayed opposite size. That is fixed — both modes share that ceiling.
 
 ## Models
 
 | Mode | Flag | Behavior |
 |------|------|----------|
-| **realistic** (default) | `PAPER_FILL_MODEL=realistic` | Queue-aware fills, order/cancel ack latency, maker fees |
-| **optimistic** | `PAPER_FILL_MODEL=optimistic` | Legacy immediate at-price fills, no queue/latency, $0 maker fees |
+| **realistic** (default) | `PAPER_FILL_MODEL=realistic` | Queue-aware fills (full depth), order/cancel ack latency, maker fees |
+| **optimistic** | `PAPER_FILL_MODEL=optimistic` | Exact PR #24 fill logic (immediate at/through; BBO capped by displayed opposite size; no queue/latency/fees) |
+
+**Invariant:** on the same resting quote + event tape, realistic contracts filled ≤ optimistic (regression in `tests/paper-fill-queue-regression.test.js`).
 
 ## Queue position
 
-1. On post/repost at a price, join **behind** displayed size at that level (`bidQueue` / `askQueue`).
+1. On post/repost at a price, join **behind displayed size at that level** from full book depth (`quotes.depth.yesBids` / `yesAsks`), including when behind the best price.
 2. Improving the BBO by ≥1 tick → front of queue (`queueAhead = 0`).
-3. Public trades **at** our price first consume queue ahead; only residual volume fills us.
-4. Trades **through** our price (and BBO moving through us) fill regardless of queue.
-5. Displayed-size decreases at our level shrink queue ahead by `CANCEL_AHEAD_FRACTION` (default `1.0` = cancels clear ahead first).
-6. Reprice to a new level resets queue; optional cancel-ack ghost keeps the prior price fillable briefly.
+3. A replenish/repost at the **same** price after a fill re-joins behind the current displayed size.
+4. Public trades **at** our price first consume queue ahead; only residual volume fills us. That trade volume is remembered so the matching book size decrease is **not** applied again as a cancel.
+5. Trades **through** our price fill via the trade print (size-capped).
+6. **BBO-through** fills at most the displayed opposite size (same ceiling as optimistic). Empty opposite book → no BBO fill.
+7. Displayed-size decreases at **our** price only shrink queue via cancel policy (default **pro-rata**).
+8. Reprice resets queue; optional cancel-ack ghost keeps the prior price fillable briefly.
 
 ## Latency
 
-- `ORDER_ACK_LATENCY_MS` (default **200**): new/repriced quotes are not fill-eligible until this elapses.
-- `CANCEL_ACK_LATENCY_MS` (default **50**): after a reprice, the prior price remains fillable as a ghost until cancel latency elapses (conservative).
+- `ORDER_ACK_LATENCY_MS` (default **200**)
+- `CANCEL_ACK_LATENCY_MS` (default **50**)
 
-## Maker fees
+## Maker fees (KXBTC15M)
 
-From [Kalshi fee schedule PDF](https://kalshi.com/docs/kalshi-fee-schedule.pdf) and [fee-schedule page](https://kalshi.com/fee-schedule):
+**Confidence: high that M = 0** (PDF default; absent from all fee-schedule exception pages; `fee_type=quadratic`). Override with `KALSHI_MAKER_FEE_MULTIPLIER`.
 
-```text
-fees = round_up(M × 0.0175 × C × P × (1 − P))   # to $0.0001 (centicent)
-```
+## Near-close inventory controls (end-of-market losses)
 
-- Most markets (including **KXBTC15M**) are **not** on the maker-fee exception list → **M = 0** (no maker fee).
-- Listed exceptions use **M = 1**.
-- Series metadata: `fee_type=quadratic` on KXBTC15M; no maker multiplier override observed.
-- Override with `KALSHI_MAKER_FEE_MULTIPLIER` (also CLI `--maker-fee-multiplier`).
+Configurable knobs (PR #23 defaults remain unless you opt in):
 
-Fees are deducted inside `_recordVirtualFill` so `paper_fills.pnl` and `realizedPnL` stay cash-ledger consistent. `totalNetPnL` does **not** subtract fees again.
+| Variable / CLI | Default | Proposed for less expiry/flatten bleed |
+|----------------|---------|----------------------------------------|
+| `NEW_ENTRY_CUTOFF_SEC` / `--entry-cutoff-sec` | 180 | **240** |
+| `EXIT_URGENCY_START_SEC` / `--exit-urgency-sec` | 180 | **300** |
+| `PRE_CLOSE_FLATTEN_SEC` / `--flatten-sec` | 90 | 90 |
+| `INVENTORY_RAMP_DOWN_SEC` / `--inventory-ramp-down-sec` | 0 (off) | **300** |
+| `BASE_HALF_SPREAD` / `--half-spread` | 0.025 | try **0.035** |
 
-## Config (env / server.js)
+`INVENTORY_RAMP_DOWN_SEC`: linearly shrinks **opening** quote size from that many seconds-to-close down to 0 at flatten. Exit quoting (ask-only / cover) is not capped by the ramp.
 
-| Variable | Default | Meaning |
-|----------|---------|---------|
-| `PAPER_FILL_MODEL` | `realistic` | `realistic` \| `optimistic` |
-| `ORDER_ACK_LATENCY_MS` | `200` | Post/reprice eligibility delay |
-| `CANCEL_ACK_LATENCY_MS` | `50` | Ghost prior price after reprice |
-| `CANCEL_AHEAD_FRACTION` | `1` | Fraction of size decrease attributed to cancels ahead |
-| `KALSHI_MAKER_FEE_MULTIPLIER` | `0` | M for maker fee formula |
-
-Strategy defaults from PR #23 are unchanged (`DRY_RUN=true`, `LIVE_TRADING_ACK=false`, inventory stop-loss 0, skew 0, exit urgency 180s, stale gap 2s, half-spread 0.025, max inventory 15, no directional/poly-arb takers).
-
-## Side-by-side re-score (server captures)
-
-Captures are often on the host under `/data/captures/` and are not in git. Build a file list, then:
+## Side-by-side re-score
 
 ```bash
-# One path per line
 ls /data/captures/kalshi-KXBTC15M-*.jsonl.gz > /tmp/captures.txt
 
-# Optimistic vs realistic (queue + latency + fees), same strategy
+# Fill-model A/B (after BBO-through fix)
 npm run backtest:maker -- --file-list /tmp/captures.txt --compare-fill-model --json \
   > /tmp/fill-model-compare.json
 
-# Or separately:
-npm run backtest:maker -- --file-list /tmp/captures.txt --optimistic --json
-npm run backtest:maker -- --file-list /tmp/captures.txt --realistic --json
+# Current defaults vs proposed wind-down (realistic)
+npm run backtest:maker -- --file-list /tmp/captures.txt --realistic --json \
+  > /tmp/realistic-current.json
 
-# Stress maker fees even on KXBTC15M (what-if M=1):
 npm run backtest:maker -- --file-list /tmp/captures.txt --realistic \
-  --maker-fee-multiplier 1 --json
+  --entry-cutoff-sec 240 --exit-urgency-sec 300 --inventory-ramp-down-sec 300 --json \
+  > /tmp/realistic-winddown.json
+
+# Same wind-down + 3.5¢ half-spread
+npm run backtest:maker -- --file-list /tmp/captures.txt --realistic \
+  --entry-cutoff-sec 240 --exit-urgency-sec 300 --inventory-ramp-down-sec 300 \
+  --half-spread 0.035 --json \
+  > /tmp/realistic-winddown-3p5.json
 ```
 
-Summary JSON includes `pnlByFillType` (trade_cross at-price vs through, bbo_cross, flatten, expiry) and markouts at **5s / 15s / 30s / 60s**.
+Compare `totalNetPnL`, `flattenPnl`, `settlementPnl` / expiry buckets in `pnlByFillType`, and `fills`.
 
 ## Tests
 
 ```bash
 npm test
-# focused:
-node --test tests/paper-fill-sim.test.js tests/kalshi-economics.test.js
+node --test tests/paper-fill-sim.test.js tests/paper-fill-queue-regression.test.js
 ```

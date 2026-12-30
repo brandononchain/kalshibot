@@ -52,11 +52,10 @@ const config = {
     const v = parseInt(process.env.CANCEL_ACK_LATENCY_MS, 10);
     return Number.isFinite(v) ? v : 50;
   })(),
-  CANCEL_AHEAD_FRACTION: (() => {
-    const v = parseFloat(process.env.CANCEL_AHEAD_FRACTION);
-    return Number.isFinite(v) ? v : 1;
-  })(),
+  // Pro-rata cancels by default (`prorata`); set 0..1 for a fixed fraction.
+  CANCEL_AHEAD_FRACTION: process.env.CANCEL_AHEAD_FRACTION || 'prorata',
   // KXBTC15M is NOT on Kalshi's maker-fee exception list → default M=0
+  // (PDF maker M default 0; fee-schedule exceptions omit KXBTC15M; fee_type=quadratic).
   KALSHI_MAKER_FEE_MULTIPLIER: (() => {
     const v = parseFloat(process.env.KALSHI_MAKER_FEE_MULTIPLIER);
     return Number.isFinite(v) ? v : 0;
@@ -97,6 +96,14 @@ const config = {
   EXIT_URGENCY_START_SEC: (() => {
     const v = parseInt(process.env.EXIT_URGENCY_START_SEC, 10);
     return Number.isFinite(v) ? v : 180;
+  })(),
+  // 0 = disabled. Proposed wind-down: 300 (ramp opening size from 5m→flatten).
+  INVENTORY_RAMP_DOWN_SEC: (() => {
+    const v = parseInt(
+      process.env.INVENTORY_RAMP_DOWN_SEC || process.env.INVENTORY_DECAY_START_SEC,
+      10
+    );
+    return Number.isFinite(v) ? Math.max(0, v) : 0;
   })(),
   MAX_QUOTE_BOOK_SPREAD: (() => {
     const v = parseFloat(process.env.MAX_QUOTE_BOOK_SPREAD);
