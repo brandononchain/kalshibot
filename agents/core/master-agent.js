@@ -22,6 +22,7 @@ const RiskManager = require('../skills/trading/risk-manager');
 const OrderExecutor = require('../skills/trading/order-executor');
 const PositionManager = require('../skills/trading/position-manager');
 const MakerQuoter = require('../skills/trading/maker-quoter');
+const ShadowPaperManager = require('../skills/trading/shadow-paper-manager');
 
 const StateManager = require('../skills/infrastructure/state-manager');
 const AnalyticsRecorder = require('../skills/infrastructure/analytics-recorder');
@@ -75,6 +76,7 @@ class MasterAgent extends EventEmitter {
     this.registry.register(new OrderExecutor());
     this.registry.register(new PositionManager());
     this.registry.register(new MakerQuoter());
+    this.registry.register(new ShadowPaperManager());
   }
 
   _configureRoutes() {
@@ -301,6 +303,7 @@ class MasterAgent extends EventEmitter {
     const kalshi = this.registry.get('kalshi-market-data');
     const coinbase = this.registry.get('coinbase-price-feed');
     const maker = this.registry.get('maker-quoter');
+    const shadow = this.registry.get('shadow-paper-manager');
     // Claim book-event ownership so kalshi-market-data skips its fill fallback
     if (maker) maker._bookEventOwnedByMaster = true;
 
@@ -324,6 +327,9 @@ class MasterAgent extends EventEmitter {
               Promise.resolve(maker.quoteMarket({ ticker })).catch(() => {});
             }
           }
+          if (shadow?.enabled) {
+            Promise.resolve(shadow.handleBookEvent(evt)).catch(() => {});
+          }
           this._scheduleToxicCheck();
         });
         ws.on('trade', (trade) => {
@@ -331,6 +337,7 @@ class MasterAgent extends EventEmitter {
           const ticker = trade?.market_ticker || trade?.ticker;
           // Pass raw WS trade (yes_price_dollars / count_fp); onTrade normalizes.
           if (maker?.onTrade) maker.onTrade({ ticker, ...trade });
+          if (shadow?.enabled) shadow.onTrade({ ticker, ...trade });
           this._scheduleMakerEval('trade');
         });
       }
@@ -501,6 +508,10 @@ class MasterAgent extends EventEmitter {
       if (result?.cancelled && result?.shouldLog !== false) {
         this.log(`Maker quotes cancelled: ${result.reason}`, 'WARN');
       }
+      const shadow = this.registry.get('shadow-paper-manager');
+      if (shadow?.enabled) {
+        await shadow.quoteAll({});
+      }
     } catch (err) {
       this.log(`Maker quote error: ${err.message}`, 'WARN');
     }
@@ -518,6 +529,10 @@ class MasterAgent extends EventEmitter {
       await this.orchestrator.dispatch({ action: 'reconcile-paper-settlements', params: {} });
     } catch (err) {
       this.log(`Paper settlement reconcile error: ${err.message}`, 'WARN');
+    }
+    const shadow = this.registry.get('shadow-paper-manager');
+    if (shadow?.enabled) {
+      try { await shadow.reconcileAll(); } catch (_) { /* ignore */ }
     }
   }
 
@@ -559,6 +574,10 @@ class MasterAgent extends EventEmitter {
     try {
       const maker = this.registry.get('maker-quoter');
       if (maker) maker.cancelQuotes();
+    } catch (_) { /* ignore */ }
+    try {
+      const shadow = this.registry.get('shadow-paper-manager');
+      if (shadow?.enabled) shadow.cancelAll();
     } catch (_) { /* ignore */ }
 
     const initOrder = this.registry.getInitOrder();
