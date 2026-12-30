@@ -3,15 +3,22 @@
  */
 
 const BaseSkill = require('../../core/base-skill');
+const {
+  DailyLossGuard,
+  riskDayKey,
+  DEFAULT_DAILY_LOSS_LIMIT,
+  DEFAULT_TZ,
+} = require('../../../lib/daily-loss-guard');
 
 const PILOT_DEFAULTS = {
   MAX_POSITION_SIZE: 15,
   MAX_NET_INVENTORY: 45,
-  DAILY_LOSS_LIMIT: 24,
+  DAILY_LOSS_LIMIT: DEFAULT_DAILY_LOSS_LIMIT,
   DRAWDOWN_PCT: 0.15,
   MAX_TOTAL_OPEN_POSITIONS: 10,
   MAX_POSITIONS_PER_CONTRACT: 1,
   STALE_FEED_MS: 15000,
+  DAILY_RISK_TZ: DEFAULT_TZ,
 };
 
 class RiskManager extends BaseSkill {
@@ -22,7 +29,7 @@ class RiskManager extends BaseSkill {
       domain: 'trading',
       capabilities: [
         'check-risk', 'evaluate-signals', 'check-position-limits', 'check-balance',
-        'check-circuit-breakers', 'record-pnl', 'is-halted',
+        'check-circuit-breakers', 'record-pnl', 'is-halted', 'daily-loss-status',
       ],
       dependencies: ['state-manager', 'analytics-recorder'],
     });
@@ -34,10 +41,14 @@ class RiskManager extends BaseSkill {
     this.dailyLossLimit = PILOT_DEFAULTS.DAILY_LOSS_LIMIT;
     this.drawdownPct = PILOT_DEFAULTS.DRAWDOWN_PCT;
     this.staleFeedMs = PILOT_DEFAULTS.STALE_FEED_MS;
+    this.dailyRiskTz = PILOT_DEFAULTS.DAILY_RISK_TZ;
     this.halted = false;
     this.haltReason = null;
+    /** @deprecated use dailyGuard.quotesPausedUntilDay */
     this.quotesPausedUntilUtcDay = null;
     this.tradingStore = null;
+    /** @type {DailyLossGuard|null} */
+    this.dailyGuard = null;
   }
 
   async initialize(context) {
@@ -50,12 +61,21 @@ class RiskManager extends BaseSkill {
     this.dailyLossLimit = c.DAILY_LOSS_LIMIT || PILOT_DEFAULTS.DAILY_LOSS_LIMIT;
     this.drawdownPct = c.DRAWDOWN_PCT || PILOT_DEFAULTS.DRAWDOWN_PCT;
     this.staleFeedMs = c.STALE_FEED_MS || PILOT_DEFAULTS.STALE_FEED_MS;
+    this.dailyRiskTz = c.DAILY_RISK_TZ || PILOT_DEFAULTS.DAILY_RISK_TZ;
     this.tradingStore = context.tradingStore || null;
+    this.dailyGuard = new DailyLossGuard({
+      tradingStore: this.tradingStore,
+      dailyLossLimit: this.dailyLossLimit,
+      timeZone: this.dailyRiskTz,
+      label: 'primary',
+    });
+    this.quotesPausedUntilUtcDay = this.dailyGuard.quotesPausedUntilDay;
     this._restoreDailyState();
   }
 
   _utcDay(ts = Date.now()) {
-    return new Date(ts).toISOString().slice(0, 10);
+    // Kept for callers; now timezone-aware via DAILY_RISK_TZ.
+    return riskDayKey(ts, this.dailyRiskTz || DEFAULT_TZ);
   }
 
   _restoreDailyState() {
@@ -66,8 +86,11 @@ class RiskManager extends BaseSkill {
       this.halted = true;
       this.haltReason = row.halt_reason || 'restored_halt';
     }
-    if (row.realized_pnl <= -this.dailyLossLimit) {
+    if (this.dailyGuard?.isPaused()) {
+      this.quotesPausedUntilUtcDay = this.dailyGuard.quotesPausedUntilDay;
+    } else if ((row.realized_pnl || 0) <= -this.dailyLossLimit) {
       this.quotesPausedUntilUtcDay = day;
+      if (this.dailyGuard) this.dailyGuard.quotesPausedUntilDay = day;
     }
   }
 
@@ -79,7 +102,7 @@ class RiskManager extends BaseSkill {
     const peak = Math.max(existing.peak_equity || 0, equity, state.startingBalance || 0);
     this.tradingStore.saveDailyRisk({
       day_utc: day,
-      realized_pnl: existing.realized_pnl || state.stats?.totalPnL || 0,
+      realized_pnl: existing.realized_pnl || 0,
       peak_equity: peak,
       halted: this.halted ? 1 : 0,
       halt_reason: this.haltReason,
@@ -121,7 +144,9 @@ class RiskManager extends BaseSkill {
         };
 
       case 'check-circuit-breakers':
-        return this._checkCircuitBreakers(state);
+        return this._checkCircuitBreakers(state, {
+          extraUnrealized: Number(task.params?.extraUnrealized) || 0,
+        });
 
       case 'record-pnl': {
         const pnl = Number(task.params?.pnl) || 0;
@@ -131,9 +156,15 @@ class RiskManager extends BaseSkill {
       case 'is-halted':
         return {
           halted: this.halted || this._dailyLossPaused(),
-          reason: this.haltReason,
+          reason: this.haltReason || (this._dailyLossPaused() ? 'daily_loss_stop' : null),
           quotesPaused: this._dailyLossPaused(),
+          shouldFlatten: Boolean(this.dailyGuard?.flattenRequested),
         };
+
+      case 'daily-loss-status':
+        return this.getDailyLossStatus({
+          unrealizedPnL: Number(task.params?.unrealizedPnL) || 0,
+        });
 
       default:
         throw new Error(`Unknown action: ${task.action}`);
@@ -141,18 +172,27 @@ class RiskManager extends BaseSkill {
   }
 
   _dailyLossPaused() {
+    if (this.dailyGuard) return this.dailyGuard.isPaused();
     return this.quotesPausedUntilUtcDay === this._utcDay();
   }
 
   isTradingAllowed() {
     if (this.halted) return { allowed: false, reason: this.haltReason || 'halted' };
     if (this._dailyLossPaused()) {
-      return { allowed: false, reason: 'daily_loss_stop' };
+      return {
+        allowed: false,
+        reason: 'daily_loss_stop',
+        shouldFlatten: Boolean(this.dailyGuard?.flattenRequested),
+      };
     }
     return { allowed: true };
   }
 
-  _checkCircuitBreakers(state) {
+  /**
+   * @param {object} state
+   * @param {{ extraUnrealized?: number }} [opts] maker paper unrealized to fold into daily MTM
+   */
+  _checkCircuitBreakers(state, { extraUnrealized = 0 } = {}) {
     const feedAge = state.btcPrice?.lastUpdate
       ? Date.now() - state.btcPrice.lastUpdate
       : Infinity;
@@ -162,25 +202,35 @@ class RiskManager extends BaseSkill {
         reason: 'stale_feed',
         feedAgeMs: feedAge,
         shouldCancelQuotes: true,
+        shouldFlatten: false,
+      };
+    }
+
+    const positionUnreal = Number(state.stats?.unrealizedPnL) || 0;
+    const unrealized = positionUnreal + (Number(extraUnrealized) || 0);
+    const dailyEval = this.dailyGuard
+      ? this.dailyGuard.evaluate({ unrealizedPnL: unrealized })
+      : null;
+
+    if (dailyEval?.tripped || this._dailyLossPaused()) {
+      this.quotesPausedUntilUtcDay = dailyEval?.day || this._utcDay();
+      return {
+        ok: false,
+        reason: 'daily_loss_stop',
+        dailyPnL: dailyEval?.realizedPnL,
+        unrealizedPnL: unrealized,
+        totalPnL: dailyEval?.totalPnL,
+        shouldCancelQuotes: true,
+        shouldFlatten: true,
       };
     }
 
     const day = this._utcDay();
     const daily = this.tradingStore
       ? this.tradingStore.getDailyRisk(day)
-      : { realized_pnl: state.stats.totalPnL, peak_equity: state.startingBalance };
+      : { realized_pnl: state.stats?.totalPnL || 0, peak_equity: state.startingBalance };
 
-    if ((daily.realized_pnl || 0) <= -this.dailyLossLimit) {
-      this.quotesPausedUntilUtcDay = day;
-      return {
-        ok: false,
-        reason: 'daily_loss_stop',
-        dailyPnL: daily.realized_pnl,
-        shouldCancelQuotes: true,
-      };
-    }
-
-    const equity = (state.balance?.total || 0) + (state.stats?.unrealizedPnL || 0);
+    const equity = (state.balance?.total || 0) + positionUnreal + (Number(extraUnrealized) || 0);
     const peak = Math.max(daily.peak_equity || 0, state.startingBalance || 0, equity);
     if (peak > 0 && (peak - equity) / peak >= this.drawdownPct) {
       this.halted = true;
@@ -192,6 +242,7 @@ class RiskManager extends BaseSkill {
         equity,
         peak,
         shouldCancelQuotes: true,
+        shouldFlatten: true,
         haltUntilManualReview: true,
       };
     }
@@ -200,14 +251,26 @@ class RiskManager extends BaseSkill {
   }
 
   recordPnL(pnl, state) {
-    if (!this.tradingStore) {
-      return { recorded: false };
+    const equity = (state?.balance?.total || 0) + (state?.stats?.unrealizedPnL || 0);
+    if (this.dailyGuard) {
+      const out = this.dailyGuard.recordRealized(pnl, {
+        peakEquityHint: Math.max(equity, state?.startingBalance || 0),
+      });
+      this.quotesPausedUntilUtcDay = this.dailyGuard.quotesPausedUntilDay;
+      if (out.tripped) {
+        console.error(
+          `[RiskManager] DAILY_LOSS_STOP tripped label=${this.dailyGuard.label} `
+          + `day=${out.day} dailyPnL=$${Number(out.dailyPnL).toFixed(2)} `
+          + `limit=-$${this.dailyLossLimit}`
+        );
+      }
+      return out;
     }
+    if (!this.tradingStore) return { recorded: false };
     const day = this._utcDay();
     const row = this.tradingStore.getDailyRisk(day);
-    row.realized_pnl = (row.realized_pnl || 0) + pnl;
-    const equity = (state.balance?.total || 0) + (state.stats?.unrealizedPnL || 0);
-    row.peak_equity = Math.max(row.peak_equity || 0, equity, state.startingBalance || 0);
+    row.realized_pnl = (row.realized_pnl || 0) + (Number(pnl) || 0);
+    row.peak_equity = Math.max(row.peak_equity || 0, equity, state?.startingBalance || 0);
     if (row.realized_pnl <= -this.dailyLossLimit) {
       this.quotesPausedUntilUtcDay = day;
     }
@@ -215,6 +278,35 @@ class RiskManager extends BaseSkill {
     row.halt_reason = this.haltReason;
     this.tradingStore.saveDailyRisk(row);
     return { recorded: true, dailyPnL: row.realized_pnl };
+  }
+
+  getDailyLossStatus({ unrealizedPnL = 0 } = {}) {
+    if (this.dailyGuard) {
+      const st = this.dailyGuard.getStatus({ unrealizedPnL });
+      return {
+        ...st,
+        halted: this.halted,
+        haltReason: this.haltReason,
+        shouldFlatten: Boolean(this.dailyGuard.flattenRequested) || st.tripped,
+      };
+    }
+    return {
+      label: 'primary',
+      day: this._utcDay(),
+      dailyLossLimit: this.dailyLossLimit,
+      realizedPnL: 0,
+      unrealizedPnL,
+      totalPnL: unrealizedPnL,
+      quotesPaused: false,
+      tripped: false,
+      halted: this.halted,
+      haltReason: this.haltReason,
+      shouldFlatten: false,
+    };
+  }
+
+  clearFlattenRequest() {
+    this.dailyGuard?.clearFlattenRequest();
   }
 
   _netInventoryDollars(state) {
@@ -274,6 +366,9 @@ class RiskManager extends BaseSkill {
 
   _getPositionLimits(state) {
     const totalExposure = state.openPositions.length + state.pendingOrders.length;
+    const daily = this.getDailyLossStatus({
+      unrealizedPnL: Number(state.stats?.unrealizedPnL) || 0,
+    });
     return {
       currentOpen: state.openPositions.length,
       currentPending: state.pendingOrders.length,
@@ -283,9 +378,13 @@ class RiskManager extends BaseSkill {
       maxPositionSize: this.maxPositionSize,
       maxNetInventory: this.maxNetInventory,
       dailyLossLimit: this.dailyLossLimit,
+      dailyRiskTz: this.dailyRiskTz,
       drawdownPct: this.drawdownPct,
       halted: this.halted,
       quotesPaused: this._dailyLossPaused(),
+      dailyPnL: daily.realizedPnL,
+      dailyTotalPnL: daily.totalPnL,
+      shouldFlatten: daily.shouldFlatten,
       slotsAvailable: Math.max(0, this.maxOpenPositions - totalExposure),
       netInventory: this._netInventoryDollars(state),
     };

@@ -216,6 +216,30 @@ const config = {
   MAX_POSITION_SIZE: parseFloat(process.env.MAX_POSITION_SIZE) || 15,
   MAX_NET_INVENTORY: parseFloat(process.env.MAX_NET_INVENTORY) || 45,
   DAILY_LOSS_LIMIT: parseFloat(process.env.DAILY_LOSS_LIMIT) || 24,
+  // Risk calendar day timezone (IANA). UTC default; pilot docs use America/Chicago.
+  DAILY_RISK_TZ: process.env.DAILY_RISK_TZ || 'UTC',
+  DAILY_STOP_FLATTEN_SLIPPAGE: (() => {
+    const v = parseFloat(process.env.DAILY_STOP_FLATTEN_SLIPPAGE);
+    return Number.isFinite(v) ? Math.max(0, v) : 0.03;
+  })(),
+  DAILY_STOP_FLATTEN_RETRIES: (() => {
+    const v = parseInt(process.env.DAILY_STOP_FLATTEN_RETRIES, 10);
+    return Number.isFinite(v) ? Math.max(1, v) : 3;
+  })(),
+  // Hard live-order caps — REQUIRED (must be set) before live trading is allowed.
+  // Unset → OrderExecutor forces DRY_RUN even with LIVE_TRADING_ACK.
+  MAX_CONTRACTS_PER_ORDER: (() => {
+    const raw = process.env.MAX_CONTRACTS_PER_ORDER;
+    if (raw === undefined || raw === '') return null;
+    const v = parseInt(raw, 10);
+    return Number.isFinite(v) && v > 0 ? v : null;
+  })(),
+  MAX_TOTAL_EXPOSURE_USD: (() => {
+    const raw = process.env.MAX_TOTAL_EXPOSURE_USD;
+    if (raw === undefined || raw === '') return null;
+    const v = parseFloat(raw);
+    return Number.isFinite(v) && v > 0 ? v : null;
+  })(),
   DRAWDOWN_PCT: parseFloat(process.env.DRAWDOWN_PCT) || 0.15,
   STALE_FEED_MS: parseInt(process.env.STALE_FEED_MS, 10) || 15000,
   MAX_POSITIONS_PER_CONTRACT: parseInt(process.env.MAX_POSITIONS_PER_CONTRACT, 10) || 1,
@@ -302,6 +326,25 @@ app.get('/api/status', (req, res) => {
     polyStrike: null,
     arbSpread: null,
   };
+  const riskMgr = agent.registry.get('risk-manager');
+  const makerUnreal = Number(paper?.unrealizedPnL) || 0;
+  const dailyLoss = riskMgr?.getDailyLossStatus?.({ unrealizedPnL: makerUnreal }) || null;
+  const riskStatus = riskMgr
+    ? {
+      halted: Boolean(riskMgr.halted || dailyLoss?.quotesPaused || dailyLoss?.tripped),
+      haltReason: riskMgr.haltReason || dailyLoss?.reason || null,
+      quotesPaused: Boolean(dailyLoss?.quotesPaused || dailyLoss?.tripped),
+      shouldFlatten: Boolean(dailyLoss?.shouldFlatten || dailyLoss?.flattenRequested),
+      dailyLossLimit: riskMgr.dailyLossLimit,
+      dailyRiskTz: riskMgr.dailyRiskTz || config.DAILY_RISK_TZ,
+      day: dailyLoss?.day || null,
+      realizedPnL: dailyLoss?.realizedPnL ?? null,
+      unrealizedPnL: dailyLoss?.unrealizedPnL ?? makerUnreal,
+      totalPnL: dailyLoss?.totalPnL ?? null,
+      maxContractsPerOrder: config.MAX_CONTRACTS_PER_ORDER,
+      maxTotalExposureUsd: config.MAX_TOTAL_EXPOSURE_USD,
+    }
+    : null;
   res.json({
     status: 'ok',
     uptime: process.uptime(),
@@ -314,6 +357,8 @@ app.get('/api/status', (req, res) => {
     polymarket,
     paper,
     shadow,
+    risk: riskStatus,
+    dailyLoss,
     momentumFilter: Boolean(config.MOMENTUM_FILTER),
     regimeAdaptive: Boolean(config.REGIME_ADAPTIVE),
   });

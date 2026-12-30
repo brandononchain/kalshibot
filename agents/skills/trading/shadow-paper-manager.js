@@ -128,6 +128,15 @@ class ShadowPaperManager extends BaseSkill {
       applyShadowOptions(mq, entry.options, baseConfig);
       mq.summaryLogMs = 1e12;
       mq.metrics.lastSummaryAt = Number.MAX_SAFE_INTEGER;
+      // Isolated daily-loss guard (never shares primary RiskManager ledger)
+      const { DailyLossGuard } = require('../../../lib/daily-loss-guard');
+      mq._dailyGuard = new DailyLossGuard({
+        tradingStore: store,
+        dailyLossLimit: Number(baseConfig.DAILY_LOSS_LIMIT) || 24,
+        timeZone: baseConfig.DAILY_RISK_TZ || 'UTC',
+        label: entry.name,
+      });
+      mq.dailyRiskTz = baseConfig.DAILY_RISK_TZ || 'UTC';
 
       this.runners.push({
         name: entry.name,
@@ -156,12 +165,16 @@ class ShadowPaperManager extends BaseSkill {
       configPath: this.configPath,
       configs: this.runners.map((r) => {
         const paper = r.mq.getPaperStatus?.() || null;
+        const dailyLoss = r.mq._dailyLossStatus?.() || r.mq._dailyGuard?.getStatus?.({
+          unrealizedPnL: Number(paper?.unrealizedPnL) || 0,
+        }) || null;
         return {
           name: r.name,
           label: r.label,
           ledgerMode: r.mq.paperLedgerMode,
           options: r.options,
           paper,
+          dailyLoss,
         };
       }),
     };

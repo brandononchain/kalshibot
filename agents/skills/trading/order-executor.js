@@ -21,6 +21,10 @@ class OrderExecutor extends BaseSkill {
     this.dryRun = true;
     this.liveAck = false;
     this.tradingStore = null;
+    /** @type {number|null} */
+    this.maxContractsPerOrder = null;
+    /** @type {number|null} */
+    this.maxTotalExposureUsd = null;
   }
 
   async initialize(context) {
@@ -45,16 +49,93 @@ class OrderExecutor extends BaseSkill {
       || process.env.LIVE_TRADING_ACK === 'true';
     this.tradingStore = context.tradingStore || null;
 
+    const maxCpo = Number(context.config.MAX_CONTRACTS_PER_ORDER);
+    this.maxContractsPerOrder = Number.isFinite(maxCpo) && maxCpo > 0
+      ? Math.floor(maxCpo)
+      : null;
+    const maxExp = Number(context.config.MAX_TOTAL_EXPOSURE_USD);
+    this.maxTotalExposureUsd = Number.isFinite(maxExp) && maxExp > 0
+      ? maxExp
+      : null;
+
     if (!this.dryRun && !this.liveAck) {
       console.warn('[OrderExecutor] LIVE mode requested without LIVE_TRADING_ACK — forcing DRY_RUN');
       this.dryRun = true;
     }
 
-    console.log(`[OrderExecutor] Mode: ${this.dryRun ? 'DRY_RUN (paper)' : 'LIVE'} | ACK=${this.liveAck}`);
+    // Refuse live mode unless hard pilot caps are explicitly set.
+    if (!this.dryRun && this.liveAck) {
+      if (this.maxContractsPerOrder == null || this.maxTotalExposureUsd == null) {
+        console.error(
+          '[OrderExecutor] LIVE mode refused: set MAX_CONTRACTS_PER_ORDER and '
+          + 'MAX_TOTAL_EXPOSURE_USD before enabling live trading — forcing DRY_RUN'
+        );
+        this.dryRun = true;
+      }
+    }
+
+    console.log(
+      `[OrderExecutor] Mode: ${this.dryRun ? 'DRY_RUN (paper)' : 'LIVE'} | ACK=${this.liveAck}`
+      + ` | maxContractsPerOrder=${this.maxContractsPerOrder ?? 'unset'}`
+      + ` | maxTotalExposureUsd=${this.maxTotalExposureUsd ?? 'unset'}`
+    );
   }
 
   canSubmitLive() {
-    return !this.dryRun && this.liveAck;
+    return !this.dryRun && this.liveAck
+      && this.maxContractsPerOrder != null
+      && this.maxTotalExposureUsd != null;
+  }
+
+  /**
+   * Gross cost-basis exposure across open positions + pending reserved cost.
+   */
+  _grossExposureUsd(state) {
+    let gross = 0;
+    for (const p of state?.openPositions || []) {
+      gross += Number(p.totalCost)
+        || (Number(p.priceDecimal) || 0) * (Number(p.filledContracts || p.contracts) || 0);
+    }
+    for (const o of state?.pendingOrders || []) {
+      gross += Number(o.reservedCost) || 0;
+    }
+    return gross;
+  }
+
+  /**
+   * Hard caps before any live order. Returns null if ok, else { blocked, reason }.
+   */
+  enforceLiveOrderCaps({ count, priceDecimal, state, additionalCost = null } = {}) {
+    const contracts = Number(count);
+    if (this.maxContractsPerOrder != null) {
+      if (!Number.isFinite(contracts) || contracts <= 0) {
+        return { blocked: true, reason: 'invalid_contract_count' };
+      }
+      if (contracts > this.maxContractsPerOrder) {
+        return {
+          blocked: true,
+          reason: 'max_contracts_per_order',
+          max: this.maxContractsPerOrder,
+          requested: contracts,
+        };
+      }
+    }
+    if (this.maxTotalExposureUsd != null && state) {
+      const px = Number(priceDecimal) || 0;
+      const add = Number.isFinite(additionalCost)
+        ? additionalCost
+        : px * (Number.isFinite(contracts) ? contracts : 0);
+      const gross = this._grossExposureUsd(state) + (Number(add) || 0);
+      if (gross > this.maxTotalExposureUsd + 1e-9) {
+        return {
+          blocked: true,
+          reason: 'max_total_exposure_usd',
+          max: this.maxTotalExposureUsd,
+          gross,
+        };
+      }
+    }
+    return null;
   }
 
   async start() {
@@ -108,7 +189,23 @@ class OrderExecutor extends BaseSkill {
         if (!this.canSubmitLive()) {
           return { order: this._paperOrder(task.params?.orderData), dryRun: true };
         }
-        const order = await kalshiSkill.getClient().placeOrder(task.params?.orderData);
+        const orderData = task.params?.orderData || {};
+        const count = Number(
+          orderData.count
+          ?? orderData.count_fp
+          ?? orderData.contracts
+        );
+        const priceDecimal = Number(
+          orderData.yes_price_dollars
+          ?? orderData.no_price_dollars
+          ?? orderData.price
+          ?? orderData.priceDecimal
+        );
+        const cap = this.enforceLiveOrderCaps({ count, priceDecimal, state });
+        if (cap?.blocked) {
+          return { blocked: true, ...cap };
+        }
+        const order = await kalshiSkill.getClient().placeOrder(orderData);
         return { order };
       }
 
@@ -222,6 +319,21 @@ class OrderExecutor extends BaseSkill {
         `[OrderExecutor] ${this.dryRun ? 'DRY ' : ''}Executing: ${signal.type} ${signal.ticker} ${signal.side} ` +
         `x${signal.contracts} @ ${(signal.priceDecimal * 100).toFixed(1)}c | Edge: ${signal.edge.toFixed(1)}% | post_only=${postOnly}`
       );
+
+      const cap = this.enforceLiveOrderCaps({
+        count: signal.contracts,
+        priceDecimal: signal.priceDecimal,
+        state,
+        additionalCost: cost,
+      });
+      if (cap?.blocked && this.canSubmitLive()) {
+        return {
+          signal: signal.ticker,
+          status: 'blocked',
+          reason: cap.reason,
+          ...cap,
+        };
+      }
 
       let order;
       if (!this.canSubmitLive()) {
