@@ -80,9 +80,49 @@ npm run backtest:maker -- --file-list /tmp/captures.txt --realistic \
 
 Compare `totalNetPnL`, `flattenPnl`, `settlementPnl` / expiry buckets in `pnlByFillType`, and `fills`.
 
+## Why session fill totals can still show realistic > optimistic
+
+**Not a per-event sizing bug** (after the BBO-through opposite-size cap).
+
+On a *fixed* resting quote + the *same* trade/book event, realistic contracts filled
+are ≤ optimistic (`tests/paper-fill-queue-regression.test.js`).
+
+Across a full session, totals can diverge the other way because fills change
+inventory, cooldowns, cancel-ack ghosts, and subsequent quote placement
+(**path dependence**):
+
+| Mechanism | Effect |
+|-----------|--------|
+| Inventory / net caps | An early optimistic fill can pin max inventory and block later quotes; realistic may stay smaller longer and keep quoting |
+| Post-fill cooldown | Different fill times → different sides suppressed |
+| Cancel-ack ghost | Realistic may still fill a canceling price briefly; that changes the next reprice |
+| Order-ack latency | Realistic misses some immediate crosses; later path differs |
+
+Diagnostics: re-run with `--cancel-ack-latency-ms 0 --order-ack-latency-ms 0` and a large
+`--max-inventory` — totals converge closer when path effects are reduced.
+
+## Momentum filter / regime adaptive / shadow paper
+
+See `.env.example` and `configs/shadow-configs.sample.json`. Defaults **OFF** in live
+config. Shadow paper requires `DRY_RUN=true` (`SHADOW_CONFIGS` refuses otherwise).
+
+```bash
+# Baseline vs filter vs adaptive on one capture set
+npm run backtest:maker -- --file-list /tmp/captures.txt --realistic --json > /tmp/base.json
+npm run backtest:maker -- --file-list /tmp/captures.txt --realistic --momentum-filter --json > /tmp/mom.json
+npm run backtest:maker -- --file-list /tmp/captures.txt --realistic --regime-adaptive --json > /tmp/adapt.json
+
+# All sample shadow configs
+npm run backtest:maker -- --file-list /tmp/captures.txt --compare-configs \
+  --shadow-configs configs/shadow-configs.sample.json --json
+```
+
 ## Tests
 
 ```bash
 npm test
-node --test tests/paper-fill-sim.test.js tests/paper-fill-queue-regression.test.js
+node --test tests/paper-fill-sim.test.js tests/paper-fill-queue-regression.test.js \
+  tests/momentum-filter.test.js tests/regime-adaptive.test.js tests/shadow-paper.test.js \
+  tests/maker-momentum-adaptive.test.js
 ```
+

@@ -252,6 +252,20 @@ function parseArgs(argv) {
   let cancelAckLatencyMs = null;
   let cancelAheadFraction = null;
   let makerFeeMultiplier = null;
+  let momentumFilter = null;
+  let momentumFilterBps = null;
+  let momentumFilterMidDrift = null;
+  let momentumFilterStrikePct = null;
+  let momentumFilterWidenTicks = null;
+  let momentumFilterMinSec = null;
+  let regimeAdaptive = null;
+  let regimeMinHalfSpread = null;
+  let regimeMaxHalfSpread = null;
+  let regimeMinMaxInventory = null;
+  let regimeVolRefBps = null;
+  let regimeMomentumRefBps = null;
+  let shadowConfigs = null;
+  let compareConfigs = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') return { help: true };
@@ -263,6 +277,11 @@ function parseArgs(argv) {
     else if (arg === '--yes-only') twoSidedFlatQuoting = false;
     else if (arg === '--optimistic') fillModel = 'optimistic';
     else if (arg === '--realistic') fillModel = 'realistic';
+    else if (arg === '--momentum-filter') momentumFilter = true;
+    else if (arg === '--no-momentum-filter') momentumFilter = false;
+    else if (arg === '--regime-adaptive') regimeAdaptive = true;
+    else if (arg === '--no-regime-adaptive') regimeAdaptive = false;
+    else if (arg === '--compare-configs') compareConfigs = true;
     else if (arg === '--file-list') {
       const value = argv[++i];
       if (!value || value.startsWith('--')) throw new Error('--file-list requires a path');
@@ -341,6 +360,50 @@ function parseArgs(argv) {
       const value = Number(argv[++i]);
       if (!Number.isFinite(value)) throw new Error('--max-book-spread requires a number');
       maxBookSpread = value;
+    } else if (arg === '--momentum-filter-bps') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--momentum-filter-bps requires a number');
+      momentumFilterBps = value;
+    } else if (arg === '--momentum-filter-mid-drift') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--momentum-filter-mid-drift requires a number');
+      momentumFilterMidDrift = value;
+    } else if (arg === '--momentum-filter-strike-pct') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--momentum-filter-strike-pct requires a number');
+      momentumFilterStrikePct = value;
+    } else if (arg === '--momentum-filter-widen-ticks') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--momentum-filter-widen-ticks requires a number');
+      momentumFilterWidenTicks = value;
+    } else if (arg === '--momentum-filter-min-sec') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--momentum-filter-min-sec requires a number');
+      momentumFilterMinSec = value;
+    } else if (arg === '--regime-min-half-spread') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--regime-min-half-spread requires a number');
+      regimeMinHalfSpread = value;
+    } else if (arg === '--regime-max-half-spread') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--regime-max-half-spread requires a number');
+      regimeMaxHalfSpread = value;
+    } else if (arg === '--regime-min-max-inventory') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--regime-min-max-inventory requires a number');
+      regimeMinMaxInventory = value;
+    } else if (arg === '--regime-vol-ref-bps') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--regime-vol-ref-bps requires a number');
+      regimeVolRefBps = value;
+    } else if (arg === '--regime-momentum-ref-bps') {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value)) throw new Error('--regime-momentum-ref-bps requires a number');
+      regimeMomentumRefBps = value;
+    } else if (arg === '--shadow-configs') {
+      const value = argv[++i];
+      if (!value || value.startsWith('--')) throw new Error('--shadow-configs requires a path');
+      shadowConfigs = path.resolve(value);
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown option: ${arg}`);
     } else {
@@ -382,6 +445,20 @@ function parseArgs(argv) {
     cancelAckLatencyMs,
     cancelAheadFraction,
     makerFeeMultiplier,
+    momentumFilter,
+    momentumFilterBps,
+    momentumFilterMidDrift,
+    momentumFilterStrikePct,
+    momentumFilterWidenTicks,
+    momentumFilterMinSec,
+    regimeAdaptive,
+    regimeMinHalfSpread,
+    regimeMaxHalfSpread,
+    regimeMinMaxInventory,
+    regimeVolRefBps,
+    regimeMomentumRefBps,
+    shadowConfigs,
+    compareConfigs,
   };
 }
 
@@ -692,6 +769,38 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
   const makerFeeMultiplier = Number.isFinite(options.makerFeeMultiplier)
     ? Math.max(0, options.makerFeeMultiplier)
     : DEFAULT_MAKER_FEE_MULTIPLIER;
+  const momentumFilter = options.momentumFilter === true;
+  const momentumFilterBps = Number.isFinite(options.momentumFilterBps)
+    ? Math.max(0, options.momentumFilterBps)
+    : MakerQuoter.DEFAULT_MOMENTUM_FILTER_BPS;
+  const momentumFilterMidDrift = Number.isFinite(options.momentumFilterMidDrift)
+    ? Math.max(0, options.momentumFilterMidDrift)
+    : 0.01;
+  const momentumFilterStrikePct = Number.isFinite(options.momentumFilterStrikePct)
+    ? Math.max(0, options.momentumFilterStrikePct)
+    : 0.0015;
+  const momentumFilterWidenTicks = Number.isFinite(options.momentumFilterWidenTicks)
+    ? Math.max(0, Math.floor(options.momentumFilterWidenTicks))
+    : 1;
+  const momentumFilterMinSec = Number.isFinite(options.momentumFilterMinSec)
+    ? Math.max(0, options.momentumFilterMinSec)
+    : 45;
+  const regimeAdaptive = options.regimeAdaptive === true;
+  const regimeMinHalfSpread = Number.isFinite(options.regimeMinHalfSpread)
+    ? options.regimeMinHalfSpread
+    : MakerQuoter.DEFAULT_REGIME_MIN_HALF;
+  const regimeMaxHalfSpread = Number.isFinite(options.regimeMaxHalfSpread)
+    ? options.regimeMaxHalfSpread
+    : MakerQuoter.DEFAULT_REGIME_MAX_HALF;
+  const regimeMinMaxInventory = Number.isFinite(options.regimeMinMaxInventory)
+    ? Math.max(1, Math.floor(options.regimeMinMaxInventory))
+    : 5;
+  const regimeVolRefBps = Number.isFinite(options.regimeVolRefBps)
+    ? options.regimeVolRefBps
+    : 8;
+  const regimeMomentumRefBps = Number.isFinite(options.regimeMomentumRefBps)
+    ? options.regimeMomentumRefBps
+    : 10;
 
   const nowFn = () => (clock ? clock.get() : Date.now());
 
@@ -729,6 +838,18 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
   mq.cancelAckLatencyMs = cancelAckLatencyMs;
   mq.cancelAheadFraction = cancelAheadFraction;
   mq.makerFeeMultiplier = makerFeeMultiplier;
+  mq.momentumFilterEnabled = momentumFilter;
+  mq.momentumFilterBps = momentumFilterBps;
+  mq.momentumFilterMidDrift = momentumFilterMidDrift;
+  mq.momentumFilterStrikePct = momentumFilterStrikePct;
+  mq.momentumFilterWidenTicks = momentumFilterWidenTicks;
+  mq.momentumFilterMinSec = momentumFilterMinSec;
+  mq.regimeAdaptiveEnabled = regimeAdaptive;
+  mq.regimeMinHalfSpread = regimeMinHalfSpread;
+  mq.regimeMaxHalfSpread = regimeMaxHalfSpread;
+  mq.regimeMinMaxInventory = regimeMinMaxInventory;
+  mq.regimeVolRefBps = regimeVolRefBps;
+  mq.regimeMomentumRefBps = regimeMomentumRefBps;
   mq.summaryLogMs = 1e12; // silence summary spam in replay
   // Prevent the first _maybeSummaryLog (lastSummaryAt=0) from printing to stdout
   // and corrupting --json output.
@@ -781,6 +902,18 @@ function createHarness({ legacy = false, clock = null, options = {} } = {}) {
       CANCEL_ACK_LATENCY_MS: cancelAckLatencyMs,
       CANCEL_AHEAD_FRACTION: cancelAheadFraction,
       KALSHI_MAKER_FEE_MULTIPLIER: makerFeeMultiplier,
+      MOMENTUM_FILTER: momentumFilter,
+      MOMENTUM_FILTER_BPS: momentumFilterBps,
+      MOMENTUM_FILTER_MID_DRIFT: momentumFilterMidDrift,
+      MOMENTUM_FILTER_STRIKE_PCT: momentumFilterStrikePct,
+      MOMENTUM_FILTER_WIDEN_TICKS: momentumFilterWidenTicks,
+      MOMENTUM_FILTER_MIN_SEC: momentumFilterMinSec,
+      REGIME_ADAPTIVE: regimeAdaptive,
+      REGIME_MIN_HALF_SPREAD: regimeMinHalfSpread,
+      REGIME_MAX_HALF_SPREAD: regimeMaxHalfSpread,
+      REGIME_MIN_MAX_INVENTORY: regimeMinMaxInventory,
+      REGIME_VOL_REF_BPS: regimeVolRefBps,
+      REGIME_MOMENTUM_REF_BPS: regimeMomentumRefBps,
     },
     registry: {
       get: (name) => {
@@ -1287,6 +1420,17 @@ function summarize(harness, label) {
     netInventory: status.netInventory,
     virtualFills: status.virtualFills,
     shield: { ...shieldStats },
+    momentumFilter: Boolean(mq.momentumFilterEnabled),
+    regimeAdaptive: Boolean(mq.regimeAdaptiveEnabled),
+    /**
+     * Session totals can have realistic fills > optimistic even when the
+     * per-event contract cap holds. Root cause: path divergence (inventory
+     * caps, post-fill cooldown, cancel-ack ghosts, latency eligibility) —
+     * not a per-event sizing bug. See docs/kalshi-paper-fill-model.md.
+     */
+    fillCountNote:
+      'Session fill totals may diverge across models due to path dependence; '
+      + 'per-event realistic contracts ≤ optimistic (BBO-through capped).',
   };
 }
 
@@ -1631,6 +1775,17 @@ async function main() {
       + '  --cancel-ack-latency-ms N Default 50; prior price stays fillable briefly\n'
       + '  --cancel-ahead-fraction N  prorata (default) or fixed 0..1\n'
       + '  --maker-fee-multiplier N  Kalshi M_maker (KXBTC15M default 0)\n'
+      + '  --momentum-filter         Enable BTC-momentum adverse-selection filter\n'
+      + '  --momentum-filter-bps N   Spot return threshold (default 8)\n'
+      + '  --momentum-filter-mid-drift N  Kalshi mid drift threshold (default 0.01)\n'
+      + '  --momentum-filter-strike-pct N  Strike proximity pct (default 0.0015)\n'
+      + '  --momentum-filter-widen-ticks N  Widen adverse side (default 1)\n'
+      + '  --regime-adaptive         Enable regime-adaptive spread/size\n'
+      + '  --regime-min-half-spread N  default 0.025\n'
+      + '  --regime-max-half-spread N  default 0.035\n'
+      + '  --regime-min-max-inventory N  default 5\n'
+      + '  --shadow-configs PATH     JSON multi-config set (with --compare-configs)\n'
+      + '  --compare-configs         Run each SHADOW_CONFIGS entry as a separate harness\n'
       + '\nRe-score captures on a server (side-by-side):\n'
       + '  node scripts/backtest-maker.js --file-list /data/captures/list.txt '
       + '--compare-fill-model --json > /tmp/fill-model-compare.json'
@@ -1658,9 +1813,84 @@ async function main() {
     cancelAckLatencyMs: args.cancelAckLatencyMs,
     cancelAheadFraction: args.cancelAheadFraction,
     makerFeeMultiplier: args.makerFeeMultiplier,
+    momentumFilter: args.momentumFilter,
+    momentumFilterBps: args.momentumFilterBps,
+    momentumFilterMidDrift: args.momentumFilterMidDrift,
+    momentumFilterStrikePct: args.momentumFilterStrikePct,
+    momentumFilterWidenTicks: args.momentumFilterWidenTicks,
+    momentumFilterMinSec: args.momentumFilterMinSec,
+    regimeAdaptive: args.regimeAdaptive,
+    regimeMinHalfSpread: args.regimeMinHalfSpread,
+    regimeMaxHalfSpread: args.regimeMaxHalfSpread,
+    regimeMinMaxInventory: args.regimeMinMaxInventory,
+    regimeVolRefBps: args.regimeVolRefBps,
+    regimeMomentumRefBps: args.regimeMomentumRefBps,
   };
 
   // Stream files — never load the full capture set into RAM.
+  // --compare-configs: each entry in --shadow-configs JSON as its own harness.
+  if (args.compareConfigs || args.shadowConfigs) {
+    const { loadShadowConfigs, applyShadowOptions } = require('../lib/shadow-paper');
+    const cfgPath = args.shadowConfigs
+      || path.resolve(__dirname, '../configs/shadow-configs.sample.json');
+    const configs = loadShadowConfigs(cfgPath);
+    const rows = [];
+    for (const entry of configs) {
+      const opts = { ...btOptions };
+      // Map shadow JSON keys onto harness options
+      const o = entry.options || {};
+      if (o.baseHalfSpread != null || o.halfSpread != null) {
+        opts.baseHalfSpread = Number(o.baseHalfSpread ?? o.halfSpread);
+      }
+      if (o.maxInventory != null || o.maxPositionSize != null) {
+        opts.maxInventory = Number(o.maxInventory ?? o.maxPositionSize);
+      }
+      if (o.entryCutoffSec != null) opts.entryCutoffSec = Number(o.entryCutoffSec);
+      if (o.exitUrgencySec != null) opts.exitUrgencySec = Number(o.exitUrgencySec);
+      if (o.inventoryRampDownSec != null) {
+        opts.inventoryRampDownSec = Number(o.inventoryRampDownSec);
+      }
+      if (o.flattenSec != null) opts.flattenSec = Number(o.flattenSec);
+      if (o.momentumFilter != null) {
+        opts.momentumFilter = o.momentumFilter === true || o.momentumFilter === 'true';
+      }
+      if (o.momentumFilterBps != null) opts.momentumFilterBps = Number(o.momentumFilterBps);
+      if (o.momentumFilterMidDrift != null) {
+        opts.momentumFilterMidDrift = Number(o.momentumFilterMidDrift);
+      }
+      if (o.momentumFilterStrikePct != null) {
+        opts.momentumFilterStrikePct = Number(o.momentumFilterStrikePct);
+      }
+      if (o.momentumFilterWidenTicks != null) {
+        opts.momentumFilterWidenTicks = Number(o.momentumFilterWidenTicks);
+      }
+      if (o.regimeAdaptive != null) {
+        opts.regimeAdaptive = o.regimeAdaptive === true || o.regimeAdaptive === 'true';
+      }
+      if (o.regimeMinHalfSpread != null) opts.regimeMinHalfSpread = Number(o.regimeMinHalfSpread);
+      if (o.regimeMaxHalfSpread != null) opts.regimeMaxHalfSpread = Number(o.regimeMaxHalfSpread);
+      if (o.regimeMinMaxInventory != null) {
+        opts.regimeMinMaxInventory = Number(o.regimeMinMaxInventory);
+      }
+      if (o.fillModel != null) opts.fillModel = o.fillModel;
+      const summary = await runBacktest({
+        filePaths: args.inputs,
+        legacy: args.legacy,
+        options: opts,
+      });
+      summary.configName = entry.name;
+      summary.configLabel = entry.label;
+      // applyShadowOptions unused at harness level — opts already mapped; keep require live
+      void applyShadowOptions;
+      rows.push(summary);
+      if (!args.json) printSummary(summary);
+    }
+    if (args.json) {
+      console.log(JSON.stringify({ compareConfigs: true, configPath: cfgPath, rows }, null, 2));
+    }
+    return;
+  }
+
   // --compare-fill-model: optimistic vs realistic (same two-sided strategy).
   if (args.compareFillModel) {
     const optimistic = await runBacktest({

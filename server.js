@@ -110,6 +110,55 @@ const config = {
     return Number.isFinite(v) ? v : 0.25;
   })(),
 
+  // BTC-momentum adverse-selection filter (default OFF)
+  MOMENTUM_FILTER: process.env.MOMENTUM_FILTER === 'true',
+  MOMENTUM_FILTER_BPS: (() => {
+    const v = parseFloat(process.env.MOMENTUM_FILTER_BPS);
+    return Number.isFinite(v) ? Math.max(0, v) : 8;
+  })(),
+  MOMENTUM_FILTER_MID_DRIFT: (() => {
+    const v = parseFloat(process.env.MOMENTUM_FILTER_MID_DRIFT);
+    return Number.isFinite(v) ? Math.max(0, v) : 0.01;
+  })(),
+  MOMENTUM_FILTER_STRIKE_PCT: (() => {
+    const v = parseFloat(process.env.MOMENTUM_FILTER_STRIKE_PCT);
+    return Number.isFinite(v) ? Math.max(0, v) : 0.0015;
+  })(),
+  MOMENTUM_FILTER_WIDEN_TICKS: (() => {
+    const v = parseInt(process.env.MOMENTUM_FILTER_WIDEN_TICKS, 10);
+    return Number.isFinite(v) ? Math.max(0, v) : 1;
+  })(),
+  MOMENTUM_FILTER_MIN_SEC: (() => {
+    const v = parseInt(process.env.MOMENTUM_FILTER_MIN_SEC, 10);
+    return Number.isFinite(v) ? Math.max(0, v) : 45;
+  })(),
+
+  // Regime-adaptive half-spread / max inventory (default OFF)
+  REGIME_ADAPTIVE: process.env.REGIME_ADAPTIVE === 'true',
+  REGIME_MIN_HALF_SPREAD: (() => {
+    const v = parseFloat(process.env.REGIME_MIN_HALF_SPREAD);
+    return Number.isFinite(v) ? v : 0.025;
+  })(),
+  REGIME_MAX_HALF_SPREAD: (() => {
+    const v = parseFloat(process.env.REGIME_MAX_HALF_SPREAD);
+    return Number.isFinite(v) ? v : 0.035;
+  })(),
+  REGIME_MIN_MAX_INVENTORY: (() => {
+    const v = parseInt(process.env.REGIME_MIN_MAX_INVENTORY, 10);
+    return Number.isFinite(v) ? Math.max(1, v) : 5;
+  })(),
+  REGIME_VOL_REF_BPS: (() => {
+    const v = parseFloat(process.env.REGIME_VOL_REF_BPS);
+    return Number.isFinite(v) ? v : 8;
+  })(),
+  REGIME_MOMENTUM_REF_BPS: (() => {
+    const v = parseFloat(process.env.REGIME_MOMENTUM_REF_BPS);
+    return Number.isFinite(v) ? v : 10;
+  })(),
+
+  // Multi-config shadow paper (JSON file path). Requires DRY_RUN=true.
+  SHADOW_CONFIGS: process.env.SHADOW_CONFIGS || '',
+
   // Two-sided maker + toxic shield + exit protect
   BASE_HALF_SPREAD: parseFloat(process.env.BASE_HALF_SPREAD)
     || parseFloat(process.env.AS_DELTA)
@@ -204,6 +253,12 @@ const io = new Server(server, {
 
 app.use(express.static(path.join(__dirname, 'public')));
 
+// Shadow paper is paper-only — refuse boot when DRY_RUN is false and SHADOW_CONFIGS is set.
+if (config.SHADOW_CONFIGS && !config.DRY_RUN) {
+  console.error('FATAL: SHADOW_CONFIGS requires DRY_RUN=true (no live-order shadow paths)');
+  process.exit(1);
+}
+
 const agent = new MasterAgent(config);
 
 app.get('/api/health', (req, res) => {
@@ -220,6 +275,8 @@ app.get('/api/health', (req, res) => {
 app.get('/api/status', (req, res) => {
   const maker = agent.registry.get('maker-quoter');
   const paper = maker?.getPaperStatus?.() || null;
+  const shadowMgr = agent.registry.get('shadow-paper-manager');
+  const shadow = shadowMgr?.getStatus?.() || { enabled: false, configs: [] };
   const kalshi = agent.registry.get('kalshi-market-data');
   const poly = agent.registry.get('polymarket-price-feed');
   const state = agent.state;
@@ -256,7 +313,32 @@ app.get('/api/status', (req, res) => {
     wsHealthy: Boolean(kalshi?.getWs?.()?.isHealthy?.()),
     polymarket,
     paper,
+    shadow,
+    momentumFilter: Boolean(config.MOMENTUM_FILTER),
+    regimeAdaptive: Boolean(config.REGIME_ADAPTIVE),
   });
+});
+
+app.get('/api/shadow', (req, res) => {
+  const shadowMgr = agent.registry.get('shadow-paper-manager');
+  const shadow = shadowMgr?.getStatus?.() || { enabled: false, configs: [] };
+  res.json({
+    status: 'ok',
+    dryRun: config.DRY_RUN,
+    ...shadow,
+  });
+});
+
+app.get('/api/shadow/:name', (req, res) => {
+  const shadowMgr = agent.registry.get('shadow-paper-manager');
+  const shadow = shadowMgr?.getStatus?.() || { enabled: false, configs: [] };
+  const row = (shadow.configs || []).find(
+    (c) => c.name === req.params.name || c.label === req.params.name
+  );
+  if (!row) {
+    return res.status(404).json({ status: 'error', error: 'shadow config not found' });
+  }
+  res.json({ status: 'ok', dryRun: config.DRY_RUN, config: row });
 });
 
 app.post('/api/bot/start', auth.requireAuth, (req, res) => {

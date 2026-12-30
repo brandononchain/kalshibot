@@ -1,0 +1,66 @@
+{
+  "description": "Sample multi-config shadow paper set (PR momentum/adaptive/shadow). Paper only — requires DRY_RUN=true.",
+  "configs": [
+    {
+      "name": "defaults",
+      "label": "Defaults (hs0.025, entry180, exit180, ramp0)",
+      "baseHalfSpread": 0.025,
+      "entryCutoffSec": 180,
+      "exitUrgencySec": 180,
+      "inventoryRampDownSec": 0,
+      "maxInventory": 15,
+      "momentumFilter": false,
+      "regimeAdaptive": false
+    },
+    {
+      "name": "hs035",
+      "label": "Half-spread 0.035",
+      "baseHalfSpread": 0.035,
+      "entryCutoffSec": 180,
+      "exitUrgencySec": 180,
+      "inventoryRampDownSec": 0,
+      "maxInventory": 15
+    },
+    {
+      "name": "winddown",
+      "label": "Wind-down entry240 exit300 ramp300",
+      "baseHalfSpread": 0.025,
+      "entryCutoffSec": 240,
+      "exitUrgencySec": 300,
+      "inventoryRampDownSec": 300,
+      "maxInventory": 15
+    },
+    {
+      "name": "winddown_hs035",
+      "label": "Wind-down + hs0.035",
+      "baseHalfSpread": 0.035,
+      "entryCutoffSec": 240,
+      "exitUrgencySec": 300,
+      "inventoryRampDownSec": 300,
+      "maxInventory": 15
+    },
+    {
+      "name": "winddown_hs035_inv5",
+      "label": "Wind-down + hs0.035 + maxInv5",
+      "baseHalfSpread": 0.035,
+      "entryCutoffSec": 240,
+      "exitUrgencySec": 300,
+      "inventoryRampDownSec": 300,
+      "maxInventory": 5
+    },
+    {
+      "name": "momentum_filter",
+      "label": "Defaults + BTC momentum adverse-selection filter",
+      "baseHalfSpread": 0.025,
+      "entryCutoffSec": 180,
+      "exitUrgencySec": 180,
+      "inventoryRampDownSec": 0,
+      "maxInventory": 15,
+      "momentumFilter": true,
+      "momentumFilterBps": 8,
+      "momentumFilterMidDrift": 0.01,
+      "momentumFilterStrikePct": 0.0015,
+      "momentumFilterWidenTicks": 1
+    }
+  ]
+}

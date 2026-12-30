@@ -35,6 +35,25 @@ const {
   DEFAULT_CANCEL_AHEAD_FRACTION,
   DEFAULT_MAKER_FEE_MULTIPLIER,
 } = require('../../../lib/paper-fill-sim');
+const {
+  BookMidTracker,
+  evaluateAdverseSelection,
+  applyAdverseSelectionToQuotes,
+  parseEnabled: parseFeatureEnabled,
+  DEFAULT_MOMENTUM_FILTER_BPS,
+  DEFAULT_MID_DRIFT,
+  DEFAULT_STRIKE_PCT,
+  DEFAULT_WIDEN_TICKS,
+  DEFAULT_MIN_SEC,
+} = require('../../../lib/momentum-filter');
+const {
+  adaptiveQuoteParams,
+  DEFAULT_MIN_HALF: DEFAULT_REGIME_MIN_HALF,
+  DEFAULT_MAX_HALF: DEFAULT_REGIME_MAX_HALF,
+  DEFAULT_MIN_MAX_INV: DEFAULT_REGIME_MIN_MAX_INV,
+  DEFAULT_VOL_REF_BPS: DEFAULT_REGIME_VOL_REF_BPS,
+  DEFAULT_MOM_REF_BPS: DEFAULT_REGIME_MOM_REF_BPS,
+} = require('../../../lib/regime-adaptive');
 
 const TICK = 0.01;
 const DEFAULT_SUMMARY_LOG_MS = 30000;
@@ -205,6 +224,29 @@ class MakerQuoter extends BaseSkill {
      * YES-only flat quoting via TWO_SIDED_FLAT_QUOTING=false.
      */
     this.twoSidedFlatQuoting = true;
+    /**
+     * Paper ledger mode tag for TradingStore (`DRY_RUN` or `SHADOW:<name>`).
+     * Never used for live order submission.
+     */
+    this.paperLedgerMode = 'DRY_RUN';
+    this.shadowConfigName = null;
+    /** BTC-momentum adverse-selection filter (default OFF). */
+    this.momentumFilterEnabled = false;
+    this.momentumFilterBps = DEFAULT_MOMENTUM_FILTER_BPS;
+    this.momentumFilterMidDrift = DEFAULT_MID_DRIFT;
+    this.momentumFilterStrikePct = DEFAULT_STRIKE_PCT;
+    this.momentumFilterWidenTicks = DEFAULT_WIDEN_TICKS;
+    this.momentumFilterMinSec = DEFAULT_MIN_SEC;
+    this._bookMidTracker = new BookMidTracker({ lookbackMs: DEFAULT_TOXIC_MOMENTUM_MS });
+    /** Regime-adaptive spread/size (default OFF). */
+    this.regimeAdaptiveEnabled = false;
+    this.regimeMinHalfSpread = DEFAULT_REGIME_MIN_HALF;
+    this.regimeMaxHalfSpread = DEFAULT_REGIME_MAX_HALF;
+    this.regimeMinMaxInventory = DEFAULT_REGIME_MIN_MAX_INV;
+    this.regimeVolRefBps = DEFAULT_REGIME_VOL_REF_BPS;
+    this.regimeMomentumRefBps = DEFAULT_REGIME_MOM_REF_BPS;
+    /** @type {number|null} Override MAX_POSITION_SIZE for current quote cycle */
+    this._adaptiveMaxInventory = null;
     /** @type {number} Markets settled via expiry reconciler this process */
     this.settledMarkets = 0;
     /** @type {number} Global toxic-cancel cooldown until (ms epoch) */
@@ -391,10 +433,69 @@ class MakerQuoter extends BaseSkill {
     }
     const startCash = Number(context.config.PAPER_STARTING_CASH);
     this.paperCash = Number.isFinite(startCash) ? startCash : 300;
+
+    // Paper ledger mode (shadow runners set SHADOW:<name> before/after init)
+    if (context.config.PAPER_LEDGER_MODE) {
+      this.paperLedgerMode = String(context.config.PAPER_LEDGER_MODE);
+    }
+    this.momentumFilterEnabled = parseFeatureEnabled(context.config.MOMENTUM_FILTER);
+    const mfBps = Number(context.config.MOMENTUM_FILTER_BPS);
+    this.momentumFilterBps = Number.isFinite(mfBps)
+      ? Math.max(0, mfBps)
+      : DEFAULT_MOMENTUM_FILTER_BPS;
+    const mfMid = Number(context.config.MOMENTUM_FILTER_MID_DRIFT);
+    this.momentumFilterMidDrift = Number.isFinite(mfMid)
+      ? Math.max(0, mfMid)
+      : DEFAULT_MID_DRIFT;
+    const mfStrike = Number(context.config.MOMENTUM_FILTER_STRIKE_PCT);
+    this.momentumFilterStrikePct = Number.isFinite(mfStrike)
+      ? Math.max(0, mfStrike)
+      : DEFAULT_STRIKE_PCT;
+    const mfWiden = Number(context.config.MOMENTUM_FILTER_WIDEN_TICKS);
+    this.momentumFilterWidenTicks = Number.isFinite(mfWiden)
+      ? Math.max(0, Math.floor(mfWiden))
+      : DEFAULT_WIDEN_TICKS;
+    const mfMinSec = Number(context.config.MOMENTUM_FILTER_MIN_SEC);
+    this.momentumFilterMinSec = Number.isFinite(mfMinSec)
+      ? Math.max(0, mfMinSec)
+      : DEFAULT_MIN_SEC;
+    this._bookMidTracker = new BookMidTracker({ lookbackMs: this.toxicMomentumMs });
+
+    this.regimeAdaptiveEnabled = parseFeatureEnabled(context.config.REGIME_ADAPTIVE);
+    const rMinHalf = Number(context.config.REGIME_MIN_HALF_SPREAD);
+    this.regimeMinHalfSpread = Number.isFinite(rMinHalf) && rMinHalf > 0
+      ? rMinHalf
+      : DEFAULT_REGIME_MIN_HALF;
+    const rMaxHalf = Number(context.config.REGIME_MAX_HALF_SPREAD);
+    this.regimeMaxHalfSpread = Number.isFinite(rMaxHalf) && rMaxHalf > 0
+      ? rMaxHalf
+      : DEFAULT_REGIME_MAX_HALF;
+    const rMinInv = Number(context.config.REGIME_MIN_MAX_INVENTORY);
+    this.regimeMinMaxInventory = Number.isFinite(rMinInv)
+      ? Math.max(1, Math.floor(rMinInv))
+      : DEFAULT_REGIME_MIN_MAX_INV;
+    const rVolRef = Number(context.config.REGIME_VOL_REF_BPS);
+    this.regimeVolRefBps = Number.isFinite(rVolRef) && rVolRef > 0
+      ? rVolRef
+      : DEFAULT_REGIME_VOL_REF_BPS;
+    const rMomRef = Number(context.config.REGIME_MOMENTUM_REF_BPS);
+    this.regimeMomentumRefBps = Number.isFinite(rMomRef) && rMomRef > 0
+      ? rMomRef
+      : DEFAULT_REGIME_MOM_REF_BPS;
+  }
+
+  _paperMode() {
+    return this.paperLedgerMode || 'DRY_RUN';
   }
 
   _optimisticFills() {
     return this.paperFillModel === 'optimistic';
+  }
+
+  _trackBookMid(ticker, bestBid, bestAsk, now = Date.now()) {
+    if (!ticker) return;
+    if (!(Number.isFinite(bestBid) && Number.isFinite(bestAsk) && bestBid < bestAsk)) return;
+    this._bookMidTracker.update(ticker, (bestBid + bestAsk) / 2, now);
   }
 
   _makerFeeFor(price, size) {
@@ -600,7 +701,10 @@ class MakerQuoter extends BaseSkill {
   }
 
   _maxContractsForPrice(price) {
-    const maxPos = Number(this.context?.config?.MAX_POSITION_SIZE) || 15;
+    const configured = Number(this.context?.config?.MAX_POSITION_SIZE) || 15;
+    const maxPos = Number.isFinite(this._adaptiveMaxInventory)
+      ? Math.max(0, this._adaptiveMaxInventory)
+      : configured;
     const px = Math.max(Number(price) || TICK, TICK);
     // Cap contracts by dollar notional AND by a hard contract ceiling of maxPos
     // so a 12¢ bid cannot open 125 contracts on a $15 pilot limit.
@@ -724,13 +828,18 @@ class MakerQuoter extends BaseSkill {
       inventory: this._inv(ticker).qty,
       closeTime: q.closeTime ?? this._inv(ticker).closeTime ?? null,
       updatedAt: q.updatedAt,
-      mode: 'DRY_RUN',
+      mode: this._paperMode(),
     }));
     const realizedPnL = this._totalRealized();
     const unrealizedPnL = this._totalUnrealized();
-    const storeStats = this.tradingStore?.paperFillStats?.('DRY_RUN') || { fills: 0, pnl: 0 };
+    const storeStats = this.tradingStore?.paperFillStats?.(this._paperMode()) || { fills: 0, pnl: 0 };
     return {
       mode: this.dryRun ? 'DRY_RUN' : 'LIVE',
+      ledgerMode: this._paperMode(),
+      shadowConfigName: this.shadowConfigName || null,
+      momentumFilter: this.momentumFilterEnabled,
+      regimeAdaptive: this.regimeAdaptiveEnabled,
+      lastRegimeAdaptive: this._lastRegimeAdaptive || null,
       activeQuotes: active,
       quoteCycles: this.metrics.quoteCycles,
       quotesPlaced: this.metrics.quotesPlaced,
@@ -1078,6 +1187,9 @@ class MakerQuoter extends BaseSkill {
 
     const eventGen = this._nextMarketEvent();
     const q = this.activeQuotes.get(ticker);
+    const yesAskEarly = quotes.yesAsk?.price;
+    const yesBidEarly = quotes.yesBid?.price;
+    this._trackBookMid(ticker, yesBidEarly, yesAskEarly, now);
     if (!q) return { fills: 0 };
 
     this._expireGhosts(q, now);
@@ -1485,7 +1597,7 @@ class MakerQuoter extends BaseSkill {
         askSize: q.askRemaining,
         inventory: this._inv(q.ticker).qty,
         status: 'resting',
-        mode: 'DRY_RUN',
+        mode: this._paperMode(),
       });
     }
   }
@@ -1704,7 +1816,7 @@ class MakerQuoter extends BaseSkill {
     this.metrics.pendingFillLogs += 1;
 
     const fill = {
-      mode: 'DRY_RUN',
+      mode: this._paperMode(),
       ticker,
       side,
       action,
@@ -1807,7 +1919,7 @@ class MakerQuoter extends BaseSkill {
     const reason = resultSide === 'yes' ? 'expiry_settlement_yes' : 'expiry_settlement_no';
     if (this.tradingStore) {
       this.tradingStore.recordPaperFill({
-        mode: 'DRY_RUN',
+        mode: this._paperMode(),
         ticker,
         side: qty > 0 ? 'yes' : 'no',
         action: 'settle',
@@ -2027,11 +2139,39 @@ class MakerQuoter extends BaseSkill {
 
   /**
    * Volatility-scaled half-spread: widen when short-term BTC vol is elevated.
+   * When REGIME_ADAPTIVE is on, delegates to adaptiveQuoteParams (also sets
+   * this._adaptiveMaxInventory for the current quote cycle).
    */
-  _scaledHalfSpread(now = Date.now()) {
+  _scaledHalfSpread(now = Date.now(), { secondsUntilClose = null } = {}) {
     const base = this.baseHalfSpread || this.delta || DEFAULT_BASE_HALF_SPREAD;
     const maxSpread = this.maxHalfSpread || DEFAULT_MAX_HALF_SPREAD;
     const volBps = this.toxic?.realizedVolBps?.(this.toxicMomentumMs, now) || 0;
+    const spotBps = this.toxic?.spotReturnBps?.(this.toxicMomentumMs, now) || 0;
+
+    if (this.regimeAdaptiveEnabled) {
+      const configuredMax = Number(this.context?.config?.MAX_POSITION_SIZE) || 15;
+      const adapt = adaptiveQuoteParams({
+        enabled: true,
+        realizedVolBps: volBps,
+        spotReturnBps: spotBps,
+        secondsUntilClose,
+        baseHalfSpread: base,
+        minHalfSpread: this.regimeMinHalfSpread,
+        maxHalfSpread: Math.min(maxSpread, this.regimeMaxHalfSpread),
+        baseMaxInventory: configuredMax,
+        minMaxInventory: this.regimeMinMaxInventory,
+        volRefBps: this.regimeVolRefBps,
+        momentumRefBps: this.regimeMomentumRefBps,
+        exitUrgencyStartSec: this.exitUrgencyStartSec,
+        flattenSecs: this.flattenSecs,
+      });
+      this._adaptiveMaxInventory = adapt.maxInventory;
+      this._lastRegimeAdaptive = adapt;
+      return adapt.halfSpread;
+    }
+
+    this._adaptiveMaxInventory = null;
+    this._lastRegimeAdaptive = null;
     const ref = this.volScaleRefBps || DEFAULT_VOL_SCALE_REF_BPS;
     const scale = 1 + Math.max(0, volBps / ref);
     return Math.min(maxSpread, Math.max(base, base * scale));
@@ -2275,7 +2415,8 @@ class MakerQuoter extends BaseSkill {
     const structure = market.priceLevelStructure || 'tapered_deci_cent';
     const bounds = priceBounds(structure);
     const tick = tickForPrice(fair.probUp, structure);
-    const halfSpread = this._scaledHalfSpread(now);
+    this._trackBookMid(ticker, bestBid, bestAsk, now);
+    const halfSpread = this._scaledHalfSpread(now, { secondsUntilClose });
 
     const preCloseSkew = askOnly || bidOnly;
     // Additive cents/contract skew (0 → pure AS_GAMMA). Shifts pFair so reservation
@@ -2353,6 +2494,40 @@ class MakerQuoter extends BaseSkill {
       rawQuotes.bid = roundTick(Math.min(1 - tick, rawQuotes.bid + tick), tick);
     }
 
+    // BTC-momentum adverse-selection filter (default OFF) — after toxic shield,
+    // before exit-protect so exits still get floor/cap treatment.
+    const momFilter = evaluateAdverseSelection({
+      enabled: this.momentumFilterEnabled,
+      spotReturnBps: shield.spotReturnBps
+        ?? this.toxic?.spotReturnBps?.(this.toxicMomentumMs, now)
+        ?? 0,
+      bookMidDrift: this._bookMidTracker.drift(ticker, this.toxicMomentumMs, now),
+      spot,
+      floorStrike,
+      secondsUntilClose,
+      slotDurationSec: (Number.isFinite(totalDurationMs) ? totalDurationMs : DEFAULT_SLOT_DURATION_MS) / 1000,
+      momentumBps: this.momentumFilterBps,
+      midDriftThreshold: this.momentumFilterMidDrift,
+      strikeProximityPct: this.momentumFilterStrikePct,
+      widenTicks: this.momentumFilterWidenTicks,
+      minSecondsToClose: this.momentumFilterMinSec,
+      inventory,
+    });
+    this._lastMomentumFilter = momFilter;
+    if (momFilter.active && momFilter.reason !== 'idle') {
+      const filtered = applyAdverseSelectionToQuotes({
+        bid: askOnly ? null : rawQuotes.bid,
+        ask: bidOnly ? null : rawQuotes.ask,
+        inventory,
+        tick,
+        filter: momFilter,
+        roundFn: roundTick,
+      });
+      // Respect one-sided pre-close windows: never reintroduce a blocked side.
+      if (!askOnly) rawQuotes.bid = filtered.bid;
+      if (!bidOnly) rawQuotes.ask = filtered.ask;
+    }
+
     // Anti-panic-dump exit guard (before post_only clamp)
     const protectedQuotes = this._applyExitProtect({
       bid: rawQuotes.bid,
@@ -2399,6 +2574,8 @@ class MakerQuoter extends BaseSkill {
       postOnlyReason: clamped.reason,
       halfSpread,
       shield,
+      momentumFilter: momFilter,
+      regimeAdaptive: this._lastRegimeAdaptive || null,
       exitProtect: protectedQuotes.protectedSide,
     };
 
@@ -2412,7 +2589,7 @@ class MakerQuoter extends BaseSkill {
       existing.askOnly = true;
       existing.bidOnly = false;
       existing.closeTime = market.closeTime;
-      if (this.tradingStore) this.tradingStore.savePaperQuote({ ...existing, mode: 'DRY_RUN' });
+      if (this.tradingStore) this.tradingStore.savePaperQuote({ ...existing, mode: this._paperMode() });
     }
     if (this.dryRun && existing && bidOnly && (existing.ask != null || existing.askRemaining > 0)) {
       existing.ask = null;
@@ -2422,7 +2599,7 @@ class MakerQuoter extends BaseSkill {
       existing.bidOnly = true;
       existing.askOnly = false;
       existing.closeTime = market.closeTime;
-      if (this.tradingStore) this.tradingStore.savePaperQuote({ ...existing, mode: 'DRY_RUN' });
+      if (this.tradingStore) this.tradingStore.savePaperQuote({ ...existing, mode: this._paperMode() });
     }
     const bidUnchanged = existing
       && ((quotes.bid == null && existing.bid == null)
@@ -2488,7 +2665,7 @@ class MakerQuoter extends BaseSkill {
       if (changed) {
         this.metrics.quotesPlaced += 1;
         this.metrics.lastChangeAt = Date.now();
-        if (this.tradingStore) this.tradingStore.savePaperQuote({ ...existing, mode: 'DRY_RUN' });
+        if (this.tradingStore) this.tradingStore.savePaperQuote({ ...existing, mode: this._paperMode() });
       }
       this._maybeSummaryLog('quote_amend');
       return {
@@ -2652,7 +2829,7 @@ class MakerQuoter extends BaseSkill {
         inventory,
         updatedAt: placedAt,
         quoteCycle: this.metrics.quoteCycles,
-        mode: 'DRY_RUN',
+        mode: this._paperMode(),
         status: 'resting',
         askOnly: Boolean(askOnly),
         bidOnly: Boolean(bidOnly),
@@ -2675,7 +2852,7 @@ class MakerQuoter extends BaseSkill {
             contracts: paperBidSize,
             status: 'resting',
             postOnly: true,
-            mode: 'DRY_RUN',
+            mode: this._paperMode(),
             signalType: 'maker_bid',
             closeTime: market.closeTime,
           });
@@ -2691,7 +2868,7 @@ class MakerQuoter extends BaseSkill {
             contracts: paperAskSize,
             status: 'resting',
             postOnly: true,
-            mode: 'DRY_RUN',
+            mode: this._paperMode(),
             signalType: askIsNoBid ? 'maker_no_bid' : 'maker_ask',
             closeTime: market.closeTime,
           });
@@ -2843,5 +3020,8 @@ module.exports.DEFAULT_ORDER_ACK_LATENCY_MS = DEFAULT_ORDER_ACK_LATENCY_MS;
 module.exports.DEFAULT_CANCEL_ACK_LATENCY_MS = DEFAULT_CANCEL_ACK_LATENCY_MS;
 module.exports.DEFAULT_CANCEL_AHEAD_FRACTION = DEFAULT_CANCEL_AHEAD_FRACTION;
 module.exports.DEFAULT_MAKER_FEE_MULTIPLIER = DEFAULT_MAKER_FEE_MULTIPLIER;
+module.exports.DEFAULT_MOMENTUM_FILTER_BPS = DEFAULT_MOMENTUM_FILTER_BPS;
+module.exports.DEFAULT_REGIME_MIN_HALF = DEFAULT_REGIME_MIN_HALF;
+module.exports.DEFAULT_REGIME_MAX_HALF = DEFAULT_REGIME_MAX_HALF;
 module.exports.MIN_TAPERED_PRICE = MIN_TAPERED_PRICE;
 module.exports.MAX_TAPERED_PRICE = MAX_TAPERED_PRICE;
