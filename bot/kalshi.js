@@ -230,6 +230,27 @@ class KalshiClient {
   }
 
   /**
+   * Recent portfolio fills (REST backstop for WS fill channel).
+   * GET /trade-api/v2/portfolio/fills
+   */
+  async fetchFills({ ticker, limit = 100, cursor = null } = {}) {
+    try {
+      const params = new URLSearchParams({ limit: String(limit) });
+      if (ticker) params.set('ticker', ticker);
+      if (cursor) params.set('cursor', cursor);
+      const resp = await this.get(`/trade-api/v2/portfolio/fills?${params.toString()}`);
+      const fills = resp.data.fills || resp.data.fill_data || [];
+      return {
+        fills: Array.isArray(fills) ? fills : [],
+        cursor: resp.data.cursor || null,
+      };
+    } catch (error) {
+      console.error('[Kalshi] Failed to fetch fills:', error.message);
+      return { fills: [], cursor: null, error: error.message };
+    }
+  }
+
+  /**
    * Sell existing position (take-profit). Uses V2 ask/bid with YES-leg price.
    */
   async sellPosition(ticker, side, count, priceCentsOrDecimal, options = {}) {

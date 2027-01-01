@@ -59,6 +59,11 @@ const {
   nextRiskDayStartMs,
   DEFAULT_TZ: DEFAULT_DAILY_RISK_TZ,
 } = require('../../../lib/daily-loss-guard');
+const {
+  isLiveKillActive,
+  liveExposureUsd,
+  signedContractsFromPositions,
+} = require('../../../lib/live-maker-safety');
 
 const TICK = 0.01;
 const DEFAULT_SUMMARY_LOG_MS = 30000;
@@ -284,6 +289,15 @@ class MakerQuoter extends BaseSkill {
      * never on the same tick they were posted/repriced (no immediate self-fill).
      */
     this._marketEventGeneration = 0;
+    /** @type {Map<string, number>} last live reconcile ms per ticker */
+    this._lastLiveReconcileAt = new Map();
+    /** @type {Map<string, object>} last reconcile result */
+    this._lastLiveReconcile = new Map();
+    /** Block adding inventory until exchange/local agree */
+    this._liveInventoryBlockedUntil = 0;
+    this.liveReconcileMs = 5000;
+    this.cancelAckTimeoutMs = 3000;
+    this._killLatched = false;
   }
 
   async initialize(context) {
@@ -520,6 +534,19 @@ class MakerQuoter extends BaseSkill {
     // Rebuild cumulative paper cash / inventory / realized from ledger DB.
     if (this.dryRun && this.tradingStore) {
       this.restorePaperStateFromStore();
+    }
+
+    const reconMs = Number(context.config.LIVE_RECONCILE_MS);
+    this.liveReconcileMs = Number.isFinite(reconMs) && reconMs >= 0 ? reconMs : 5000;
+    const cancelAck = Number(context.config.CANCEL_ACK_TIMEOUT_MS);
+    this.cancelAckTimeoutMs = Number.isFinite(cancelAck) && cancelAck > 0
+      ? cancelAck
+      : 3000;
+
+    // Ensure OrderManager can push live fills into maker inventory
+    const om = context.registry?.get?.('order-executor')?.orderManager;
+    if (om) {
+      om.onMakerFill = (evt) => this.onLiveMakerFill(evt);
     }
   }
 
@@ -984,11 +1011,26 @@ class MakerQuoter extends BaseSkill {
 
   async _flattenAllForDailyStop({ reason = 'daily_loss_stop' } = {}) {
     const results = [];
+    // Live: pull exchange positions into inventory before flattening
+    if (!this.dryRun) {
+      const state = this.context?.registry?.get?.('state-manager')?.botState;
+      if (state?.openPositions?.length) {
+        this.adoptLivePositions(
+          state.openPositions.filter((p) => !p.dryRun),
+          { clear: true }
+        );
+      }
+    }
     const tickers = new Set([
       ...this.inventory.keys(),
       ...this.activeQuotes.keys(),
+      ...((this.context?.registry?.get?.('state-manager')?.botState?.openPositions || [])
+        .map((p) => p.ticker)),
     ]);
     for (const ticker of tickers) {
+      if (!this.dryRun) {
+        try { await this.reconcileTickerLive(ticker, { force: true }); } catch (_) { /* ignore */ }
+      }
       const inv = this._inv(ticker);
       if (!inv || inv.qty === 0) {
         await this.cancelQuotes(ticker);
@@ -1038,7 +1080,7 @@ class MakerQuoter extends BaseSkill {
 
   /**
    * Live flatten via marketable limit (IOC-style). No-op when not live.
-   * Bounded by dailyStopFlattenSlippage; does not bypass DRY_RUN/ACK gates.
+   * Bounded by dailyStopFlattenSlippage; size-capped; verifies exchange flat.
    */
   async _flattenLiveInventory(ticker, {
     bestBid,
@@ -1051,22 +1093,27 @@ class MakerQuoter extends BaseSkill {
       // Safety: never invent a live path when gates are closed — paper flatten.
       return this._flattenPaperInventory(ticker, { bestBid, bestAsk, reason });
     }
-    const inv = this._inv(ticker);
-    if (inv.qty === 0) return { flattened: true, qty: 0, reason: 'already_flat' };
+    await this._cancelLiveQuotesConfirmed(ticker);
+    const state = this.context?.registry?.get?.('state-manager')?.botState;
+    let qty = this._liveInventory(ticker, state);
+    this._inv(ticker).qty = qty;
+    if (qty === 0) return { flattened: true, qty: 0, reason: 'already_flat' };
 
     const client = this.context.registry.get('kalshi-market-data').getClient();
     const slip = this.dailyStopFlattenSlippage * (1 + attempt);
-    const absQ = Math.abs(inv.qty);
+    const absQ = Math.abs(qty);
     const maxCpo = this.maxContractsPerOrder;
     const size = maxCpo != null ? Math.min(absQ, maxCpo) : absQ;
 
     try {
-      if (inv.qty > 0) {
+      let order = null;
+      let intent = null;
+      if (qty > 0) {
         const px = Math.max(
           MIN_TAPERED_PRICE,
           (Number.isFinite(bestBid) ? bestBid : 0.01) - slip
         );
-        const orderData = buildCreateOrderV2({
+        intent = buildCreateOrderV2({
           ticker,
           outcomeSide: 'yes',
           action: 'sell',
@@ -1077,13 +1124,24 @@ class MakerQuoter extends BaseSkill {
           timeInForce: 'immediate_or_cancel',
           selfTradePreventionType: 'taker_at_cross',
         });
-        await client.placeOrder(orderData);
+        order = await client.placeOrder(intent);
+        this._registerLiveMakerOrder({
+          order,
+          intent,
+          ticker,
+          side: 'yes',
+          action: 'sell',
+          priceDecimal: px,
+          contracts: size,
+          signalType: 'maker_dailystop',
+          closeTime: this._inv(ticker).closeTime,
+        });
       } else {
         const px = Math.min(
           MAX_TAPERED_PRICE,
           (Number.isFinite(bestAsk) ? bestAsk : 0.99) + slip
         );
-        const orderData = buildCreateOrderV2({
+        intent = buildCreateOrderV2({
           ticker,
           outcomeSide: 'yes',
           action: 'buy',
@@ -1094,12 +1152,36 @@ class MakerQuoter extends BaseSkill {
           timeInForce: 'immediate_or_cancel',
           selfTradePreventionType: 'taker_at_cross',
         });
-        await client.placeOrder(orderData);
+        order = await client.placeOrder(intent);
+        this._registerLiveMakerOrder({
+          order,
+          intent,
+          ticker,
+          side: 'yes',
+          action: 'buy',
+          priceDecimal: px,
+          contracts: size,
+          signalType: 'maker_dailystop',
+          closeTime: this._inv(ticker).closeTime,
+        });
       }
-      await this.cancelQuotes(ticker);
-      return { flattened: true, qty: inv.qty, reason, live: true, size };
+
+      // Verify against exchange
+      await this._sleep(200);
+      const recon = await this.reconcileTickerLive(ticker, { force: true });
+      qty = this._inv(ticker).qty;
+      const flat = qty === 0;
+      return {
+        flattened: flat,
+        qty,
+        reason,
+        live: true,
+        size,
+        orderId: order?.orderId || order?.order_id || null,
+        recon,
+      };
     } catch (err) {
-      return { flattened: false, qty: inv.qty, reason: err.message, live: true };
+      return { flattened: false, qty: this._inv(ticker).qty, reason: err.message, live: true };
     }
   }
 
@@ -1187,6 +1269,10 @@ class MakerQuoter extends BaseSkill {
       && prev != null
       && gapMs > this.staleBookGapMs
     ) {
+      // Live: cancel on exchange before dropping local ids (avoid orphans)
+      if (!this.dryRun) {
+        try { await this._cancelLiveQuotesConfirmed(ticker); } catch (_) { /* ignore */ }
+      }
       this.invalidateRestingQuotes(ticker, 'stale_book_gap');
     }
     this._lastBookTs.set(ticker, now);
@@ -1319,6 +1405,20 @@ class MakerQuoter extends BaseSkill {
    * so positions waiting on Kalshi `finalized` never block the next 15m window.
    */
   _netInventoryContracts({ includeExpired = false, now = Date.now() } = {}) {
+    if (!this.dryRun) {
+      const state = this.context?.registry?.get?.('state-manager')?.botState;
+      let net = 0;
+      for (const p of state?.openPositions || []) {
+        if (p.dryRun) continue;
+        const c = Number(p.remainingContracts ?? p.filledContracts ?? p.contracts) || 0;
+        if (!(c > 0)) continue;
+        if (!includeExpired && Number.isFinite(p.closeTime) && p.closeTime > 0 && p.closeTime <= now) {
+          continue;
+        }
+        net += Math.abs(c);
+      }
+      return net;
+    }
     let net = 0;
     for (const row of this.inventory.values()) {
       if (row.qty === 0) continue;
@@ -1374,15 +1474,24 @@ class MakerQuoter extends BaseSkill {
    * Room to buy YES (increase signed inventory toward +maxPosition).
    * Closing a short also counts as YES-buy room.
    */
+  _signedQty(ticker) {
+    if (this.dryRun) return this._inv(ticker).qty;
+    const state = this.context?.registry?.get?.('state-manager')?.botState;
+    if (state?.openPositions) return this._liveInventory(ticker, state);
+    return this._inv(ticker).qty;
+  }
+
   _buyRoom(ticker, price) {
-    const inv = this._inv(ticker);
+    const qty = this._signedQty(ticker);
+    // Keep paper ledger qty in sync for live so flatten/daily-stop see it
+    if (!this.dryRun) this._inv(ticker).qty = qty;
     const maxPos = this._maxContractsForPrice(price);
-    const perMarketRoom = Math.max(0, maxPos - inv.qty);
+    const perMarketRoom = Math.max(0, maxPos - qty);
     const maxNet = Number(this.context?.config?.MAX_NET_INVENTORY) || 45;
     // When covering a short, abs exposure falls — don't burn net room on closes.
-    if (inv.qty < 0) {
-      const coverRoom = Math.min(perMarketRoom, -inv.qty);
-      const openLongRoom = Math.max(0, perMarketRoom + inv.qty); // = maxPos after flat
+    if (qty < 0) {
+      const coverRoom = Math.min(perMarketRoom, -qty);
+      const openLongRoom = Math.max(0, perMarketRoom + qty); // = maxPos after flat
       const netRoom = Math.max(0, maxNet - this._netInventoryContracts());
       return coverRoom + Math.min(openLongRoom, netRoom);
     }
@@ -1397,16 +1506,17 @@ class MakerQuoter extends BaseSkill {
    *  - legacyLongOnly: long-only — cannot sell without inventory
    */
   _sellRoom(ticker, yesPrice = null) {
-    const inv = this._inv(ticker);
+    const qty = this._signedQty(ticker);
+    if (!this.dryRun) this._inv(ticker).qty = qty;
     if (this._longOnlyFlat()) {
-      return Math.max(0, inv.qty);
+      return Math.max(0, qty);
     }
-    if (inv.qty > 0) {
-      return inv.qty;
+    if (qty > 0) {
+      return qty;
     }
     const px = Number.isFinite(yesPrice) ? yesPrice : (1 - TICK);
     const maxPos = this._maxContractsForPrice(Math.max(TICK, Math.min(1 - TICK, px)));
-    const perMarketRoom = Math.max(0, maxPos - Math.abs(inv.qty));
+    const perMarketRoom = Math.max(0, maxPos - Math.abs(qty));
     const maxNet = Number(this.context?.config?.MAX_NET_INVENTORY) || 45;
     const netRoom = Math.max(0, maxNet - this._netInventoryContracts());
     return Math.min(perMarketRoom, netRoom);
@@ -1590,6 +1700,12 @@ class MakerQuoter extends BaseSkill {
     this.metrics.quoteCycles += 1;
 
     const now = Date.now();
+    const kill = this._checkLiveKill();
+    if (kill.killed) {
+      await this.cancelQuotes();
+      console.error(`[MakerQuoter] LIVE_KILL active (${kill.source}) — refresh halted`);
+      return { quoted: 0, cancelled: true, reason: 'live_kill', source: kill.source };
+    }
     if (this.isToxicCooldownActive(null, now)) {
       return {
         quoted: 0,
@@ -2920,9 +3036,384 @@ class MakerQuoter extends BaseSkill {
     return { bid: outBid, ask: outAsk, protectedSide };
   }
 
+  _checkLiveKill() {
+    const kill = isLiveKillActive({
+      env: this.context?.config?.env || process.env,
+      killFile: this.context?.config?.LIVE_KILL_FILE || null,
+    });
+    if (kill.killed) {
+      this._killLatched = true;
+      return kill;
+    }
+    return kill;
+  }
+
+  /**
+   * Apply a live maker fill into local inventory + activeQuotes remaining.
+   * Called from OrderManager.onMakerFill (WS or REST).
+   */
+  onLiveMakerFill({ pendingOrder, newFills, currentFills, source } = {}) {
+    if (!pendingOrder || !(newFills > 0)) return;
+    const ticker = pendingOrder.ticker;
+    const side = String(pendingOrder.side || 'yes').toLowerCase();
+    const action = String(pendingOrder.action || 'buy').toLowerCase();
+    const px = Number(pendingOrder.priceDecimal) || 0;
+    const inv = this._inv(ticker);
+    let deltaQty = 0;
+    if (action === 'buy' && side === 'yes') deltaQty = newFills;
+    else if (action === 'buy' && side === 'no') deltaQty = -newFills;
+    else if (action === 'sell' && side === 'yes') deltaQty = -newFills;
+    else if (action === 'sell' && side === 'no') deltaQty = newFills;
+
+    // Average-cost update (simplified; exchange is source of truth on reconcile)
+    const absOld = Math.abs(inv.qty);
+    const next = inv.qty + deltaQty;
+    if (inv.qty === 0 || Math.sign(inv.qty) === Math.sign(deltaQty) || Math.sign(next) === Math.sign(deltaQty)) {
+      const absAdd = Math.abs(deltaQty);
+      const yesPx = side === 'no' ? (1 - px) : px;
+      const absNew = Math.abs(next);
+      if (absNew > 0 && absAdd > 0 && Math.sign(next) !== 0) {
+        if (Math.sign(inv.qty) === Math.sign(next) || inv.qty === 0) {
+          inv.avgEntry = absOld + absAdd > 0
+            ? ((inv.avgEntry * absOld) + (yesPx * absAdd)) / (absOld + absAdd)
+            : yesPx;
+        }
+      }
+    }
+    if (next === 0) inv.avgEntry = 0;
+    inv.qty = next;
+    this._markPositionOpened(inv);
+
+    const q = this.activeQuotes.get(ticker);
+    if (q) {
+      const isBid = action === 'buy' && side === 'yes';
+      const isNoBid = action === 'buy' && side === 'no';
+      const isAskSell = action === 'sell' && side === 'yes';
+      if (isBid && q.bidOrderId === pendingOrder.orderId) {
+        q.bidRemaining = Math.max(0, (q.bidRemaining || 0) - newFills);
+      } else if ((isNoBid || isAskSell) && q.askOrderId === pendingOrder.orderId) {
+        q.askRemaining = Math.max(0, (q.askRemaining || 0) - newFills);
+      }
+    }
+
+    // Force next quote cycle to reconcile with exchange
+    this._lastLiveReconcileAt.delete(ticker);
+    console.log(
+      `[MakerQuoter] LIVE fill source=${source || '?'} ${ticker} ${side}/${action} `
+      + `x${newFills} → qty=${inv.qty} order=${pendingOrder.orderId}`
+    );
+  }
+
+  _registerLiveMakerOrder({
+    order,
+    intent,
+    ticker,
+    side,
+    action,
+    priceDecimal,
+    contracts,
+    signalType,
+    closeTime,
+  }) {
+    const orderExecutor = this.context?.registry?.get?.('order-executor');
+    const om = orderExecutor?.orderManager;
+    if (!om || !order) return null;
+    const orderId = order.orderId || order.order_id;
+    if (!orderId) return null;
+    const pending = {
+      orderId,
+      clientOrderId: intent?.client_order_id || intent?.clientOrderId || null,
+      ticker,
+      signalType,
+      side,
+      action,
+      contracts,
+      fillCount: 0,
+      priceCents: Math.round(Number(priceDecimal) * 100),
+      priceDecimal: Number(priceDecimal),
+      reservedCost: String(action).toLowerCase() === 'sell'
+        ? 0
+        : Number(priceDecimal) * Number(contracts),
+      edge: 0,
+      modelProb: 0,
+      reason: 'maker_quote',
+      placedAt: Date.now(),
+      closeTime: closeTime || 0,
+      orderStatus: order.status || 'resting',
+      postOnly: true,
+      dryRun: false,
+    };
+    om.addPendingOrder(pending);
+    if (this.tradingStore) {
+      this.tradingStore.saveOrder({
+        ...pending,
+        status: pending.orderStatus,
+        mode: 'LIVE',
+      });
+    }
+    return pending;
+  }
+
+  async _sleep(ms) {
+    await new Promise((r) => setTimeout(r, ms));
+  }
+
+  /**
+   * Cancel live resting quotes and wait until confirmed gone/filled.
+   * Returns { ok:false } if any order remains resting — caller must NOT place.
+   */
+  async _cancelLiveQuotesConfirmed(ticker, {
+    timeoutMs = this.cancelAckTimeoutMs,
+  } = {}) {
+    const orderExecutor = this.context?.registry?.get?.('order-executor');
+    const kalshi = this.context?.registry?.get?.('kalshi-market-data');
+    const client = kalshi?.getClient?.();
+    const q = this.activeQuotes.get(ticker);
+    const ids = q
+      ? [q.bidOrderId, q.askOrderId].filter((id) => id && !String(id).startsWith('dry-'))
+      : [];
+
+    // Also cancel any pending maker orders for this ticker registered with OM
+    const state = this.context?.registry?.get?.('state-manager')?.botState;
+    const pendingIds = (state?.pendingOrders || [])
+      .filter((o) => o.ticker === ticker
+        && String(o.signalType || '').startsWith('maker')
+        && !String(o.signalType || '').includes('dailystop'))
+      .map((o) => o.orderId)
+      .filter(Boolean);
+    for (const id of pendingIds) {
+      if (!ids.includes(id)) ids.push(id);
+    }
+
+    if (!ids.length) {
+      this.activeQuotes.delete(ticker);
+      return { ok: true, cancelled: 0, gone: true };
+    }
+
+    if (!orderExecutor?.canSubmitLive?.() || !client) {
+      this.activeQuotes.delete(ticker);
+      return { ok: true, cancelled: 0, dry: true };
+    }
+
+    for (const orderId of ids) {
+      try {
+        await client.cancelOrder(orderId, { marketTicker: ticker });
+      } catch (_) { /* may already be gone/filled */ }
+    }
+
+    const deadline = Date.now() + Math.max(250, Number(timeoutMs) || 3000);
+    const remaining = new Set(ids);
+    while (remaining.size && Date.now() < deadline) {
+      for (const orderId of [...remaining]) {
+        try {
+          const o = await client.getOrder(orderId);
+          const st = String(o?.status || '').toLowerCase();
+          if (!o || st === 'canceled' || st === 'cancelled' || st === 'executed') {
+            remaining.delete(orderId);
+            // Drop from pendingOrders when fully done
+            if (state && (st === 'canceled' || st === 'cancelled' || !o)) {
+              state.pendingOrders = (state.pendingOrders || [])
+                .filter((p) => p.orderId !== orderId);
+            }
+          }
+        } catch (_) {
+          remaining.delete(orderId);
+        }
+      }
+      if (remaining.size) await this._sleep(120);
+    }
+
+    if (remaining.size) {
+      // Re-query open orders — trust exchange
+      try {
+        const open = await client.fetchOpenOrders({ ticker, limit: 50 });
+        const still = open.filter((o) => remaining.has(o.orderId));
+        if (still.length) {
+          console.error(
+            `[MakerQuoter] CANCEL UNCONFIRMED ticker=${ticker} stillResting=`
+            + still.map((o) => o.orderId).join(',')
+          );
+          return {
+            ok: false,
+            reason: 'cancel_unconfirmed',
+            remaining: still.map((o) => o.orderId),
+          };
+        }
+      } catch (err) {
+        console.error(`[MakerQuoter] cancel confirm re-query failed: ${err.message}`);
+        return { ok: false, reason: 'cancel_requery_failed', error: err.message };
+      }
+    }
+
+    this.activeQuotes.delete(ticker);
+    if (this.tradingStore) {
+      try { this.tradingStore.removePaperQuote(`paper-${ticker}`); } catch (_) { /* ignore */ }
+    }
+    return { ok: true, cancelled: ids.length };
+  }
+
+  /**
+   * Reconcile local maker state with Kalshi position + resting orders for ticker.
+   * On mismatch: adopt exchange, log loudly, block new inventory until consistent.
+   */
+  async reconcileTickerLive(ticker, { force = false, now = Date.now() } = {}) {
+    if (this.dryRun || !ticker) return { ok: true, skipped: true };
+    const last = this._lastLiveReconcileAt.get(ticker) || 0;
+    if (!force && this.liveReconcileMs > 0 && (now - last) < this.liveReconcileMs) {
+      return this._lastLiveReconcile.get(ticker) || { ok: true, skipped: true };
+    }
+    this._lastLiveReconcileAt.set(ticker, now);
+
+    const kalshi = this.context?.registry?.get?.('kalshi-market-data');
+    const client = kalshi?.getClient?.();
+    const state = this.context?.registry?.get?.('state-manager')?.botState;
+    if (!client || !state) {
+      const out = { ok: false, reason: 'no_client' };
+      this._lastLiveReconcile.set(ticker, out);
+      return out;
+    }
+
+    let positions = [];
+    let openOrders = [];
+    try {
+      const allPos = await client.fetchPositions(
+        this.context?.config?.SERIES_TICKER || undefined
+      );
+      positions = (allPos || []).filter((p) => p.ticker === ticker);
+      openOrders = await client.fetchOpenOrders({ ticker, limit: 50 });
+    } catch (err) {
+      const out = { ok: false, reason: 'fetch_failed', error: err.message };
+      this._lastLiveReconcile.set(ticker, out);
+      this._liveInventoryBlockedUntil = now + this.liveReconcileMs;
+      console.error(`[MakerQuoter] LIVE RECONCILE FETCH FAILED ${ticker}: ${err.message}`);
+      return out;
+    }
+
+    const exchQty = signedContractsFromPositions(
+      positions.map((p) => ({
+        ticker: p.ticker,
+        side: p.side,
+        contracts: p.contracts,
+        remainingContracts: p.contracts,
+        dryRun: false,
+      })),
+      ticker
+    );
+    const localQty = this._liveInventory(ticker, state);
+    const makerOrders = (openOrders || []).filter((o) => {
+      const cid = String(o.clientOrderId || '');
+      return cid.startsWith('maker-');
+    });
+
+    // Count resting maker orders per side (bid=yes buy, ask=yes sell or no buy)
+    const restingBySide = { bid: 0, ask: 0 };
+    for (const o of makerOrders) {
+      const side = String(o.outcomeSide || '').toLowerCase();
+      const action = String(o.action || 'buy').toLowerCase();
+      if (action === 'buy' && side === 'yes') restingBySide.bid += 1;
+      else restingBySide.ask += 1;
+    }
+
+    let mismatch = Math.abs(exchQty - localQty) > 1e-6;
+    if (restingBySide.bid > 1 || restingBySide.ask > 1) mismatch = true;
+
+    if (mismatch) {
+      console.error(
+        `[MakerQuoter] LIVE RECONCILE MISMATCH ticker=${ticker} `
+        + `localQty=${localQty} exchQty=${exchQty} `
+        + `restingBid=${restingBySide.bid} restingAsk=${restingBySide.ask}`
+      );
+      // Trust exchange: rebuild openPositions for this ticker from positions
+      state.openPositions = (state.openPositions || []).filter(
+        (p) => p.ticker !== ticker || p.dryRun
+      );
+      for (const kp of positions) {
+        if (!(kp.contracts > 0) || !kp.side) continue;
+        const exposure = Number(kp.marketExposure);
+        let priceDecimal = 0.5;
+        let totalCost = 0;
+        if (Number.isFinite(exposure) && exposure > 0) {
+          totalCost = exposure;
+          priceDecimal = kp.side === 'no'
+            ? Math.min(0.99, Math.max(0.01, 1 - exposure / kp.contracts))
+            : Math.min(0.99, Math.max(0.01, exposure / kp.contracts));
+        }
+        state.openPositions.push({
+          orderId: `reconciled-${kp.ticker}-${kp.side}`,
+          clientOrderId: 'reconciled',
+          ticker: kp.ticker,
+          type: 'RECONCILED',
+          side: kp.side,
+          contracts: kp.contracts,
+          filledContracts: kp.contracts,
+          remainingContracts: kp.contracts,
+          priceDecimal,
+          totalCost,
+          entryTime: now,
+          closeTime: 0,
+          status: 'executed',
+        });
+      }
+      // Reset this ticker's inventory then adopt exchange legs
+      const invReset = this._inv(ticker);
+      invReset.qty = 0;
+      invReset.avgEntry = 0;
+      invReset.openedAt = null;
+      this.adoptLivePositions(
+        state.openPositions.filter((p) => !p.dryRun && p.ticker === ticker),
+        { clear: false }
+      );
+      this._inv(ticker).qty = exchQty;
+
+      // If multiple resting per side, cancel extras (keep newest)
+      if (restingBySide.bid > 1 || restingBySide.ask > 1) {
+        for (const o of makerOrders) {
+          try {
+            await client.cancelOrder(o.orderId, { marketTicker: ticker });
+          } catch (_) { /* ignore */ }
+        }
+        this.activeQuotes.delete(ticker);
+      }
+
+      this._liveInventoryBlockedUntil = now + this.liveReconcileMs;
+      const out = {
+        ok: false,
+        mismatch: true,
+        localQty,
+        exchQty,
+        restingBySide,
+        blockAddInventory: true,
+      };
+      this._lastLiveReconcile.set(ticker, out);
+      return out;
+    }
+
+    // Consistent — clear block if set for this path
+    if (this._liveInventoryBlockedUntil && now >= this._liveInventoryBlockedUntil) {
+      this._liveInventoryBlockedUntil = 0;
+    }
+    this._inv(ticker).qty = exchQty;
+    const out = {
+      ok: true,
+      mismatch: false,
+      localQty,
+      exchQty,
+      restingBySide,
+      blockAddInventory: false,
+    };
+    this._lastLiveReconcile.set(ticker, out);
+    return out;
+  }
+
   async quoteMarket({ ticker }) {
     if (!this.enabled || !ticker) return { quoted: false };
     const now = Date.now();
+    const kill = this._checkLiveKill();
+    if (kill.killed) {
+      await this.cancelQuotes(ticker);
+      console.error(`[MakerQuoter] LIVE_KILL active (${kill.source}) — quotes cancelled`);
+      return { quoted: false, reason: 'live_kill', source: kill.source };
+    }
     const dailyStop = await this._gateDailyLossStop({ now, source: 'quoteMarket' });
     if (dailyStop) return { ...dailyStop, quoted: false };
     if (this.isToxicCooldownActive(ticker, now)) {
@@ -2934,12 +3425,23 @@ class MakerQuoter extends BaseSkill {
 
     const state = this.context.registry.get('state-manager').botState;
     const kalshi = this.context.registry.get('kalshi-market-data');
+
+    // Live: reconcile with exchange before sizing/placing
+    let liveReconcile = null;
+    if (!this.dryRun) {
+      liveReconcile = await this.reconcileTickerLive(ticker, { now });
+      if (liveReconcile?.ok === false && liveReconcile?.reason === 'fetch_failed') {
+        return { quoted: false, reason: 'live_reconcile_failed', liveReconcile };
+      }
+    }
+
     const bookQuotes = this._quotesWithDepth(
       ticker,
       kalshi.getWs?.()?.getQuotes?.(ticker)
     );
     const invRow = this._inv(ticker);
     const inventory = this._liveInventory(ticker, state);
+    if (!this.dryRun) invRow.qty = inventory;
 
     // Resolve close time even if market row briefly drops out of activeMarkets
     const market = state.activeMarkets.find((m) => m.ticker === ticker);
@@ -2987,7 +3489,19 @@ class MakerQuoter extends BaseSkill {
             ...flat,
           };
         }
-        // Live / taker-disabled: need market row to continue one-sided quoting
+        if (!this.dryRun) {
+          const flat = await this._flattenLiveInventory(ticker, {
+            bestBid,
+            bestAsk,
+            reason: 'pre_close_flatten',
+          });
+          return {
+            quoted: false,
+            reason: 'pre_close_flatten',
+            ...flat,
+          };
+        }
+        // Taker-disabled paper: need market row to continue one-sided quoting
         if (!market) return { quoted: false, reason: 'pre_close_no_market' };
       } else {
         await this.cancelQuotes(ticker);
@@ -3033,7 +3547,7 @@ class MakerQuoter extends BaseSkill {
     const askOnly = secondsUntilClose <= exitUrgencyStart && inventory > 0;
     const bidOnly = secondsUntilClose <= exitUrgencyStart && inventory < 0;
 
-    const floorStrike = state.marketOpenPrices[ticker] || market.floorStrike;
+    const floorStrike = state.marketOpenPrices?.[ticker] || market.floorStrike;
     const spot = state.btcPrice?.coinbase || state.btcPrice?.binance;
     if (!floorStrike || !spot) return { quoted: false, reason: 'missing_spot_or_strike' };
 
@@ -3065,7 +3579,7 @@ class MakerQuoter extends BaseSkill {
       floorStrike,
       timeRemainingMs,
       totalDurationMs,
-      this.context.registry.get('binance-price-feed').getFeed(),
+      this.context.registry.get('binance-price-feed')?.getFeed?.() || null,
       observed,
       // Pass null anchors so MakerQuoter owns consensus blend (avoids double-shrink)
       { kalshiMid: null, polymarketLeadLag: null }
@@ -3359,8 +3873,23 @@ class MakerQuoter extends BaseSkill {
       };
     }
 
-    // Fresh quote (LIVE always cancels+replaces; paper first rest)
-    if (!this.dryRun) await this.cancelQuotes(ticker);
+    // Fresh quote (LIVE: cancel must be confirmed before replace; paper first rest)
+    if (!this.dryRun) {
+      const cancelRes = await this._cancelLiveQuotesConfirmed(ticker);
+      if (!cancelRes.ok) {
+        return {
+          quoted: false,
+          reason: cancelRes.reason || 'cancel_unconfirmed',
+          cancelRes,
+        };
+      }
+    }
+
+    // After mismatch, refuse to ADD inventory until next successful reconcile
+    const blockAdd = !this.dryRun && (
+      (this._liveInventoryBlockedUntil && now < this._liveInventoryBlockedUntil)
+      || liveReconcile?.blockAddInventory
+    );
 
     const liveBid = quotes.bid;
     const liveAsk = quotes.ask;
@@ -3399,23 +3928,44 @@ class MakerQuoter extends BaseSkill {
         : 0)
       : bidSize;
 
+    // Live mismatch: only allow reducing/flattening quotes, not new inventory
+    let liveBidSize = bidSize;
+    let liveAskSize = askSize;
+    if (blockAdd && !this.dryRun) {
+      if (inventory >= 0) liveBidSize = 0; // no new long
+      if (inventory <= 0) liveAskSize = 0; // no new short / NO bid
+      // Still allow selling long inventory
+      if (inventory > 0) {
+        liveAskSize = Math.min(askSize, inventory);
+      }
+      if (inventory < 0) {
+        liveBidSize = Math.min(bidSize, -inventory); // cover only
+      }
+    }
+
     if (this.dryRun && paperBidSize <= 0 && paperAskSize <= 0) {
       return { quoted: false, reason: 'no_inventory_room', shield };
     }
-    if (!this.dryRun && bidSize <= 0 && askSize <= 0) {
-      return { quoted: false, reason: 'post_only_no_size', shield };
+    if (!this.dryRun && liveBidSize <= 0 && liveAskSize <= 0) {
+      return {
+        quoted: false,
+        reason: blockAdd ? 'live_reconcile_mismatch' : 'post_only_no_size',
+        shield,
+        liveReconcile,
+      };
     }
 
     const client = kalshi.getClient();
-    const size = this.dryRun ? Math.max(paperBidSize, paperAskSize, 1) : Math.max(1, bidSize, askSize);
+    const size = this.dryRun ? Math.max(paperBidSize, paperAskSize, 1) : Math.max(1, liveBidSize, liveAskSize);
     const restGen = this._marketEventGeneration;
 
-    const bidIntent = liveBid != null ? buildCreateOrderV2({
+    const bidIntent = liveBid != null && (this.dryRun ? paperBidSize > 0 : liveBidSize > 0)
+      ? buildCreateOrderV2({
       ticker,
       outcomeSide: 'yes',
       action: 'buy',
       priceDecimal: liveBid,
-      count: this.dryRun ? Math.max(1, paperBidSize) : Math.max(1, bidSize || size),
+      count: this.dryRun ? Math.max(1, paperBidSize) : Math.max(1, liveBidSize),
       clientOrderId: `maker-bid-${Date.now()}`,
       postOnly: true,
       timeInForce: 'good_till_canceled',
@@ -3423,12 +3973,13 @@ class MakerQuoter extends BaseSkill {
     // LIVE ask when flat/short: post NO bid at (1 - ask) — economically short YES.
     // When long: sell YES at ask. Paper path tracks YES-ask price and fills as NO when flat.
     const askIsNoBid = !this._longOnlyFlat() && inventory <= 0 && liveAsk != null;
-    const askIntent = liveAsk != null ? buildCreateOrderV2({
+    const askIntent = liveAsk != null && (this.dryRun ? paperAskSize > 0 : liveAskSize > 0)
+      ? buildCreateOrderV2({
       ticker,
       outcomeSide: askIsNoBid ? 'no' : 'yes',
       action: askIsNoBid ? 'buy' : 'sell',
       priceDecimal: askIsNoBid ? roundTick(1 - liveAsk, tick) : liveAsk,
-      count: this.dryRun ? Math.max(1, paperAskSize || 1) : Math.max(1, askSize || size),
+      count: this.dryRun ? Math.max(1, paperAskSize || 1) : Math.max(1, liveAskSize),
       clientOrderId: `maker-ask-${Date.now()}`,
       postOnly: true,
       timeInForce: 'good_till_canceled',
@@ -3439,28 +3990,66 @@ class MakerQuoter extends BaseSkill {
     try {
       if (orderExecutor.canSubmitLive()) {
         const stateForCaps = this.context.registry.get('state-manager')?.botState;
-        if (bidIntent && bidSize > 0) {
+        // Never more than one resting order per side (cancel confirmed above)
+        if (bidIntent && liveBidSize > 0) {
           const cap = orderExecutor.enforceLiveOrderCaps?.({
-            count: bidSize,
+            count: liveBidSize,
             priceDecimal: liveBid,
             state: stateForCaps,
+            action: 'buy',
+            ticker,
+            currentPositionContracts: inventory,
           });
           if (cap?.blocked) {
             return { quoted: false, reason: cap.reason, shield, cap };
           }
           bidOrder = await client.placeOrder(bidIntent);
+          this._registerLiveMakerOrder({
+            order: bidOrder,
+            intent: bidIntent,
+            ticker,
+            side: 'yes',
+            action: 'buy',
+            priceDecimal: liveBid,
+            contracts: liveBidSize,
+            signalType: 'maker_bid',
+            closeTime: market.closeTime,
+          });
         }
-        if (askIntent && askSize > 0) {
+        if (askIntent && liveAskSize > 0) {
           const askPx = askIsNoBid ? roundTick(1 - liveAsk, tick) : liveAsk;
           const cap = orderExecutor.enforceLiveOrderCaps?.({
-            count: askSize,
+            count: liveAskSize,
             priceDecimal: askPx,
             state: stateForCaps,
+            action: askIsNoBid ? 'buy' : 'sell',
+            ticker,
+            currentPositionContracts: inventory,
           });
           if (cap?.blocked) {
+            // Best-effort cancel bid we may have just placed
+            if (bidOrder) {
+              try {
+                await client.cancelOrder(
+                  bidOrder.orderId || bidOrder.order_id,
+                  { marketTicker: ticker }
+                );
+              } catch (_) { /* ignore */ }
+            }
             return { quoted: false, reason: cap.reason, shield, cap };
           }
           askOrder = await client.placeOrder(askIntent);
+          this._registerLiveMakerOrder({
+            order: askOrder,
+            intent: askIntent,
+            ticker,
+            side: askIsNoBid ? 'no' : 'yes',
+            action: askIsNoBid ? 'buy' : 'sell',
+            priceDecimal: askPx,
+            contracts: liveAskSize,
+            signalType: askIsNoBid ? 'maker_no_bid' : 'maker_ask',
+            closeTime: market.closeTime,
+          });
         }
       } else {
         bidOrder = paperBidSize > 0 && bidIntent
@@ -3476,7 +4065,7 @@ class MakerQuoter extends BaseSkill {
       const bidRest = liveBid != null
         ? restSideState({
           price: liveBid,
-          size: this.dryRun ? paperBidSize : (bidSize || 0),
+          size: this.dryRun ? paperBidSize : (liveBidSize || 0),
           side: 'bid',
           bookQuotes,
           now: placedAt,
@@ -3488,7 +4077,7 @@ class MakerQuoter extends BaseSkill {
       const askRest = liveAsk != null
         ? restSideState({
           price: liveAsk,
-          size: this.dryRun ? paperAskSize : (askSize || 0),
+          size: this.dryRun ? paperAskSize : (liveAskSize || 0),
           side: 'ask',
           bookQuotes,
           now: placedAt,
@@ -3505,20 +4094,20 @@ class MakerQuoter extends BaseSkill {
         askOrderId: askOrder?.orderId || askOrder?.order_id || null,
         bid: liveBid,
         ask: liveAsk,
-        bidSize: this.dryRun ? paperBidSize : (bidSize || 0),
-        askSize: this.dryRun ? paperAskSize : (askSize || 0),
-        bidRemaining: this.dryRun ? paperBidSize : (bidSize || 0),
-        askRemaining: this.dryRun ? paperAskSize : (askSize || 0),
+        bidSize: this.dryRun ? paperBidSize : (liveBidSize || 0),
+        askSize: this.dryRun ? paperAskSize : (liveAskSize || 0),
+        bidRemaining: this.dryRun ? paperBidSize : (liveBidSize || 0),
+        askRemaining: this.dryRun ? paperAskSize : (liveAskSize || 0),
         bidQueue: bidRest.queueAhead,
         askQueue: askRest.queueAhead,
         bidDisplayedSize: bidRest.displayedSize,
         askDisplayedSize: askRest.displayedSize,
         bidPendingTradeVol: 0,
         askPendingTradeVol: 0,
-        bidRestingAt: (paperBidSize > 0 || bidSize > 0) ? placedAt : null,
-        askRestingAt: (paperAskSize > 0 || askSize > 0) ? placedAt : null,
-        bidEligibleAt: (paperBidSize > 0 || bidSize > 0) ? bidRest.eligibleAt : null,
-        askEligibleAt: (paperAskSize > 0 || askSize > 0) ? askRest.eligibleAt : null,
+        bidRestingAt: (paperBidSize > 0 || liveBidSize > 0) ? placedAt : null,
+        askRestingAt: (paperAskSize > 0 || liveAskSize > 0) ? placedAt : null,
+        bidEligibleAt: (paperBidSize > 0 || liveBidSize > 0) ? bidRest.eligibleAt : null,
+        askEligibleAt: (paperAskSize > 0 || liveAskSize > 0) ? askRest.eligibleAt : null,
         bidGhost: null,
         askGhost: null,
         bidRestGeneration: restGen,
@@ -3672,29 +4261,40 @@ class MakerQuoter extends BaseSkill {
 
   async cancelQuotes(ticker) {
     const orderExecutor = this.context.registry.get('order-executor');
-    const client = this.context.registry.get('kalshi-market-data').getClient();
-    const tickers = ticker ? [ticker] : [...this.activeQuotes.keys()];
+    const tickers = ticker
+      ? [ticker]
+      : [...new Set([
+        ...this.activeQuotes.keys(),
+        ...((this.context?.registry?.get?.('state-manager')?.botState?.pendingOrders || [])
+          .filter((o) => String(o.signalType || '').startsWith('maker'))
+          .map((o) => o.ticker)),
+      ])];
     let cancelled = 0;
+    const failures = [];
 
-    // No-op when there is nothing resting (avoids duplicate cancel spam)
     if (tickers.length === 0) return { cancelled: 0, noop: true };
 
     for (const t of tickers) {
-      const q = this.activeQuotes.get(t);
-      if (!q) continue;
-      for (const orderId of [q.bidOrderId, q.askOrderId].filter(Boolean)) {
-        try {
-          if (orderExecutor.canSubmitLive() && !String(orderId).startsWith('dry-')) {
-            await client.cancelOrder(orderId, { marketTicker: t });
-          }
-          cancelled++;
-        } catch (_) { /* ignore */ }
+      if (orderExecutor?.canSubmitLive?.() && !this.dryRun) {
+        const res = await this._cancelLiveQuotesConfirmed(t);
+        if (!res.ok) failures.push({ ticker: t, ...res });
+        else cancelled += res.cancelled || 0;
+      } else {
+        const q = this.activeQuotes.get(t);
+        if (!q) continue;
+        for (const orderId of [q.bidOrderId, q.askOrderId].filter(Boolean)) {
+          cancelled += 1;
+        }
+        if (this.tradingStore && q.id) this.tradingStore.removePaperQuote(q.id);
+        this.activeQuotes.delete(t);
       }
-      if (this.tradingStore && q.id) this.tradingStore.removePaperQuote(q.id);
-      this.activeQuotes.delete(t);
     }
     if (cancelled) this.metrics.lastChangeAt = Date.now();
-    return { cancelled };
+    return {
+      cancelled,
+      ok: failures.length === 0,
+      failures: failures.length ? failures : undefined,
+    };
   }
 }
 

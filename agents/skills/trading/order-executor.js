@@ -5,6 +5,7 @@
 const BaseSkill = require('../../core/base-skill');
 const OrderManager = require('../../../bot/order-manager');
 const { buildCreateOrderV2, extractFillCount } = require('../../../lib/kalshi-v2');
+const { liveExposureUsd } = require('../../../lib/live-maker-safety');
 
 class OrderExecutor extends BaseSkill {
   constructor() {
@@ -88,24 +89,30 @@ class OrderExecutor extends BaseSkill {
   }
 
   /**
-   * Gross cost-basis exposure across open positions + pending reserved cost.
+   * Gross cost-basis exposure across open positions + resting BUY notional
+   * (worst case if all resting buys fill). Sells do not add exposure.
    */
-  _grossExposureUsd(state) {
-    let gross = 0;
-    for (const p of state?.openPositions || []) {
-      gross += Number(p.totalCost)
-        || (Number(p.priceDecimal) || 0) * (Number(p.filledContracts || p.contracts) || 0);
-    }
-    for (const o of state?.pendingOrders || []) {
-      gross += Number(o.reservedCost) || 0;
-    }
-    return gross;
+  _grossExposureUsd(state, additionalBuyNotional = 0) {
+    return liveExposureUsd({
+      openPositions: state?.openPositions || [],
+      pendingOrders: state?.pendingOrders || [],
+      additionalBuyNotional,
+    }).total;
   }
 
   /**
    * Hard caps before any live order. Returns null if ok, else { blocked, reason }.
+   * @param {{ action?: string, ticker?: string, currentPositionContracts?: number }} [opts]
    */
-  enforceLiveOrderCaps({ count, priceDecimal, state, additionalCost = null } = {}) {
+  enforceLiveOrderCaps({
+    count,
+    priceDecimal,
+    state,
+    additionalCost = null,
+    action = 'buy',
+    ticker = null,
+    currentPositionContracts = null,
+  } = {}) {
     const contracts = Number(count);
     if (this.maxContractsPerOrder != null) {
       if (!Number.isFinite(contracts) || contracts <= 0) {
@@ -120,12 +127,52 @@ class OrderExecutor extends BaseSkill {
         };
       }
     }
+
+    // Per-market position cap (MAX_POSITION_SIZE) when we know current position
+    const maxPos = Number(this.maxPositionSize);
+    if (
+      Number.isFinite(maxPos)
+      && maxPos > 0
+      && Number.isFinite(currentPositionContracts)
+      && String(action).toLowerCase() === 'buy'
+    ) {
+      const after = Math.abs(currentPositionContracts) + contracts;
+      // Only bind when opening/adding inventory in the same direction
+      if (currentPositionContracts >= 0 && after > maxPos + 1e-9) {
+        return {
+          blocked: true,
+          reason: 'max_position_size',
+          max: maxPos,
+          current: currentPositionContracts,
+          requested: contracts,
+          ticker,
+        };
+      }
+      if (currentPositionContracts < 0) {
+        // Buying YES covers short; only block open-long remainder beyond max
+        const openLong = Math.max(0, contracts + currentPositionContracts);
+        if (openLong > maxPos + 1e-9) {
+          return {
+            blocked: true,
+            reason: 'max_position_size',
+            max: maxPos,
+            current: currentPositionContracts,
+            requested: contracts,
+            ticker,
+          };
+        }
+      }
+    }
+
     if (this.maxTotalExposureUsd != null && state) {
       const px = Number(priceDecimal) || 0;
-      const add = Number.isFinite(additionalCost)
-        ? additionalCost
-        : px * (Number.isFinite(contracts) ? contracts : 0);
-      const gross = this._grossExposureUsd(state) + (Number(add) || 0);
+      const isBuy = String(action || 'buy').toLowerCase() !== 'sell';
+      const add = isBuy
+        ? (Number.isFinite(additionalCost)
+          ? additionalCost
+          : px * (Number.isFinite(contracts) ? contracts : 0))
+        : 0;
+      const gross = this._grossExposureUsd(state, add);
       if (gross > this.maxTotalExposureUsd + 1e-9) {
         return {
           blocked: true,
@@ -140,6 +187,11 @@ class OrderExecutor extends BaseSkill {
 
   async start() {
     await super.start();
+    // Wire maker fill callback so live inventory tracks WS/REST fills
+    const maker = this.context?.registry?.get?.('maker-quoter');
+    if (maker?.onLiveMakerFill) {
+      this.orderManager.onMakerFill = (evt) => maker.onLiveMakerFill(evt);
+    }
     this.orderManager.start();
   }
 
