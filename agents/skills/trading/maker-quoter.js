@@ -318,6 +318,9 @@ class MakerQuoter extends BaseSkill {
     this.liveMinRequoteMs = LIVE_RATE_DEFAULTS.LIVE_MIN_REQUOTE_MS;
     this.liveRequoteHysteresis = LIVE_RATE_DEFAULTS.LIVE_REQUOTE_HYSTERESIS;
     this.liveTickerStackPauseMs = LIVE_RATE_DEFAULTS.LIVE_TICKER_STACK_PAUSE_MS;
+    /** Per-ticker live flatten attempt bookkeeping (backoff / max attempts) */
+    this._flattenAttempts = new Map(); // ticker -> { attempts, nextAt, exhausted, inFlight }
+    this.flattenBackoffMs = 2000;
   }
 
   async initialize(context) {
@@ -1117,51 +1120,139 @@ class MakerQuoter extends BaseSkill {
     return results;
   }
 
+  _flattenTag(reason = '') {
+    const r = String(reason || '');
+    if (r.includes('pre_close') || r.includes('preclose')) return 'preclose';
+    if (r.includes('daily')) return 'dailystop';
+    return 'flatten';
+  }
+
+  _flattenState(ticker) {
+    let st = this._flattenAttempts.get(ticker);
+    if (!st) {
+      st = {
+        attempts: 0,
+        nextAt: 0,
+        exhausted: false,
+        inFlight: false,
+      };
+      this._flattenAttempts.set(ticker, st);
+    }
+    return st;
+  }
+
   /**
-   * Live flatten via marketable limit (IOC-style). No-op when not live.
-   * Bounded by dailyStopFlattenSlippage; size-capped; verifies exchange flat.
+   * Live flatten via marketable IOC (never post_only). Honors max attempts +
+   * exponential backoff so pre-close quote ticks cannot storm the write path.
+   * Prices are aggressive 1¢ ticks in [0.01, 0.99]. Prefer exchange qty.
    */
   async _flattenLiveInventory(ticker, {
     bestBid,
     bestAsk,
     reason = 'daily_loss_stop',
     attempt = 0,
+    now = Date.now(),
   } = {}) {
     const orderExecutor = this.context?.registry?.get?.('order-executor');
     if (!orderExecutor?.canSubmitLive?.()) {
-      // Safety: never invent a live path when gates are closed — paper flatten.
       return this._flattenPaperInventory(ticker, { bestBid, bestAsk, reason });
     }
-    await this._cancelLiveQuotesConfirmed(ticker);
-    const state = this.context?.registry?.get?.('state-manager')?.botState;
-    let qty = this._liveInventory(ticker, state);
-    this._inv(ticker).qty = qty;
-    if (qty === 0) return { flattened: true, qty: 0, reason: 'already_flat' };
 
-    const client = this.context.registry.get('kalshi-market-data').getClient();
-    const slip = this.dailyStopFlattenSlippage * (1 + attempt);
-    const absQ = Math.abs(qty);
-    const maxCpo = this.maxContractsPerOrder;
-    const size = maxCpo != null ? Math.min(absQ, maxCpo) : absQ;
+    const st = this._flattenState(ticker);
+    const maxAttempts = Math.max(1, Number(this.dailyStopFlattenRetries) || 3);
+    if (st.exhausted) {
+      return {
+        flattened: false,
+        qty: this._inv(ticker).qty,
+        reason: 'flatten_exhausted',
+        live: true,
+        deferred: true,
+      };
+    }
+    if (st.inFlight) {
+      return {
+        flattened: false,
+        qty: this._inv(ticker).qty,
+        reason: 'flatten_in_flight',
+        live: true,
+        deferred: true,
+      };
+    }
+    if (now < st.nextAt) {
+      return {
+        flattened: false,
+        qty: this._inv(ticker).qty,
+        reason: 'flatten_backoff',
+        live: true,
+        deferred: true,
+        nextAt: st.nextAt,
+      };
+    }
+    if (st.attempts >= maxAttempts) {
+      st.exhausted = true;
+      console.error(
+        `[MakerQuoter] FLATTEN EXHAUSTED ticker=${ticker} attempts=${st.attempts} `
+        + `reason=${reason} — stopping; will settle residual`
+      );
+      return {
+        flattened: false,
+        qty: this._inv(ticker).qty,
+        reason: 'flatten_exhausted',
+        live: true,
+        exhausted: true,
+      };
+    }
 
+    st.inFlight = true;
+    st.attempts += 1;
+    const tag = this._flattenTag(reason);
     try {
+      await this._cancelLiveQuotesConfirmed(ticker);
+
+      // Trust exchange position for flatten size
+      let recon = null;
+      try {
+        recon = await this.reconcileTickerLive(ticker, { force: true, now });
+      } catch (_) { /* ignore */ }
+      const state = this.context?.registry?.get?.('state-manager')?.botState;
+      let qty = Number.isFinite(recon?.exchQty)
+        ? recon.exchQty
+        : this._liveInventory(ticker, state);
+      this._inv(ticker).qty = qty;
+      if (qty === 0) {
+        st.exhausted = false;
+        st.attempts = 0;
+        st.nextAt = 0;
+        return { flattened: true, qty: 0, reason: 'already_flat', live: true };
+      }
+
+      const client = this.context.registry.get('kalshi-market-data').getClient();
+      const slip = this.dailyStopFlattenSlippage * (1 + Math.max(attempt, st.attempts - 1));
+      const absQ = Math.abs(qty);
+      const maxCpo = this.maxContractsPerOrder;
+      const size = Math.max(
+        1,
+        Math.floor(maxCpo != null ? Math.min(absQ, maxCpo) : absQ)
+      );
+
       let order = null;
       let intent = null;
+      let px;
       if (qty > 0) {
-        const px = Math.max(
-          MIN_TAPERED_PRICE,
-          (Number.isFinite(bestBid) ? bestBid : 0.01) - slip
-        );
+        // Sell YES — aggressive floor so IOC stays marketable through the bid
+        const raw = (Number.isFinite(bestBid) ? bestBid : 0.5) - slip;
+        px = Math.min(0.99, Math.max(0.01, raw));
         intent = buildCreateOrderV2({
           ticker,
           outcomeSide: 'yes',
           action: 'sell',
           priceDecimal: px,
           count: size,
-          clientOrderId: `maker-dailystop-sell-${Date.now()}`,
+          clientOrderId: `maker-${tag}-sell-${Date.now()}`,
           postOnly: false,
           timeInForce: 'immediate_or_cancel',
           selfTradePreventionType: 'taker_at_cross',
+          aggressive: true,
         });
         order = await client.placeOrder(intent);
         this._registerLiveMakerOrder({
@@ -1170,26 +1261,27 @@ class MakerQuoter extends BaseSkill {
           ticker,
           side: 'yes',
           action: 'sell',
-          priceDecimal: px,
+          priceDecimal: Number(intent.price) || px,
           contracts: size,
-          signalType: 'maker_dailystop',
+          signalType: `maker_${tag}`,
           closeTime: this._inv(ticker).closeTime,
+          postOnly: false,
         });
       } else {
-        const px = Math.min(
-          MAX_TAPERED_PRICE,
-          (Number.isFinite(bestAsk) ? bestAsk : 0.99) + slip
-        );
+        // Buy YES to cover short — aggressive ceil so IOC crosses the ask
+        const raw = (Number.isFinite(bestAsk) ? bestAsk : 0.5) + slip;
+        px = Math.min(0.99, Math.max(0.01, raw));
         intent = buildCreateOrderV2({
           ticker,
           outcomeSide: 'yes',
           action: 'buy',
           priceDecimal: px,
           count: size,
-          clientOrderId: `maker-dailystop-buy-${Date.now()}`,
+          clientOrderId: `maker-${tag}-buy-${Date.now()}`,
           postOnly: false,
           timeInForce: 'immediate_or_cancel',
           selfTradePreventionType: 'taker_at_cross',
+          aggressive: true,
         });
         order = await client.placeOrder(intent);
         this._registerLiveMakerOrder({
@@ -1198,29 +1290,74 @@ class MakerQuoter extends BaseSkill {
           ticker,
           side: 'yes',
           action: 'buy',
-          priceDecimal: px,
+          priceDecimal: Number(intent.price) || px,
           contracts: size,
-          signalType: 'maker_dailystop',
+          signalType: `maker_${tag}`,
           closeTime: this._inv(ticker).closeTime,
+          postOnly: false,
         });
       }
 
-      // Verify against exchange
-      await this._sleep(200);
-      const recon = await this.reconcileTickerLive(ticker, { force: true });
-      qty = this._inv(ticker).qty;
-      const flat = qty === 0;
+      await this._sleep(250);
+      recon = await this.reconcileTickerLive(ticker, { force: true });
+      qty = Number.isFinite(recon?.exchQty) ? recon.exchQty : this._inv(ticker).qty;
+      this._inv(ticker).qty = qty;
+      const flat = Math.abs(qty) < 1e-9;
+      const clock = Number.isFinite(now) ? now : Date.now();
+      if (flat) {
+        st.attempts = 0;
+        st.nextAt = 0;
+        st.exhausted = false;
+      } else {
+        const backoff = this.flattenBackoffMs * (2 ** Math.max(0, st.attempts - 1));
+        st.nextAt = clock + Math.min(30_000, backoff);
+        if (st.attempts >= maxAttempts) {
+          st.exhausted = true;
+          console.error(
+            `[MakerQuoter] FLATTEN EXHAUSTED ticker=${ticker} attempts=${st.attempts} `
+            + `qty=${qty} reason=${reason} — stopping; will settle residual`
+          );
+        } else {
+          console.warn(
+            `[MakerQuoter] FLATTEN no-fill ticker=${ticker} qty=${qty} `
+            + `attempt=${st.attempts}/${maxAttempts} backoffMs=${st.nextAt - clock} `
+            + `px=${intent?.price} tag=${tag}`
+          );
+        }
+      }
       return {
         flattened: flat,
         qty,
         reason,
         live: true,
         size,
+        price: intent?.price || px,
         orderId: order?.orderId || order?.order_id || null,
+        tag,
+        attempts: st.attempts,
+        exhausted: st.exhausted,
         recon,
       };
     } catch (err) {
-      return { flattened: false, qty: this._inv(ticker).qty, reason: err.message, live: true };
+      const clock = Number.isFinite(now) ? now : Date.now();
+      const backoff = this.flattenBackoffMs * (2 ** Math.max(0, st.attempts - 1));
+      st.nextAt = clock + Math.min(30_000, backoff);
+      if (st.attempts >= maxAttempts) {
+        st.exhausted = true;
+        console.error(
+          `[MakerQuoter] FLATTEN EXHAUSTED ticker=${ticker} err=${err.message} — stopping`
+        );
+      }
+      return {
+        flattened: false,
+        qty: this._inv(ticker).qty,
+        reason: err.message,
+        live: true,
+        attempts: st.attempts,
+        exhausted: st.exhausted,
+      };
+    } finally {
+      st.inFlight = false;
     }
   }
 
@@ -1551,6 +1688,12 @@ class MakerQuoter extends BaseSkill {
    */
   _signedQty(ticker) {
     if (this.dryRun) return this._inv(ticker).qty;
+    // Prefer last exchange reconcile over transient local fill overcounts so
+    // caps/flattens never act on a stale inflated local ledger.
+    const recon = this._lastLiveReconcile.get(ticker);
+    if (recon && Number.isFinite(recon.exchQty) && !recon.skipped) {
+      return recon.exchQty;
+    }
     const state = this.context?.registry?.get?.('state-manager')?.botState;
     if (state?.openPositions) return this._liveInventory(ticker, state);
     return this._inv(ticker).qty;
@@ -2872,8 +3015,33 @@ class MakerQuoter extends BaseSkill {
         }
         const settlementPrice = result === 'yes' ? 1 : 0;
         const qtyBefore = this._inv(ticker).qty;
+        const sideBefore = qtyBefore >= 0 ? 'yes' : 'no';
+        const absBefore = Math.abs(qtyBefore);
+        const avgBefore = this._inv(ticker).avgEntry;
         const out = this.settlePaper({ ticker, settlementPrice, result });
-        // Clear live openPositions + SQLite so dashboard stops showing held
+        // Always persist a settlements row + clear held positions (live + paper)
+        if (this.tradingStore && out.settled && absBefore > 0) {
+          const settleId = `settle-${ticker}-${result}`;
+          if (!this.tradingStore.getSettlement(settleId)) {
+            const won = sideBefore === result;
+            const cost = (Number.isFinite(avgBefore) ? avgBefore : 0.5) * absBefore;
+            const payout = won ? absBefore : 0;
+            const pnl = Number(out.pnl) || (payout - cost);
+            try {
+              this.tradingStore.recordSettlement({
+                orderId: settleId,
+                ticker,
+                side: sideBefore,
+                filled: absBefore,
+                won,
+                pnl,
+                payout,
+                cost,
+                result,
+              });
+            } catch (_) { /* ignore */ }
+          }
+        }
         if (state?.openPositions) {
           const removed = state.openPositions.filter((p) => p.ticker === ticker);
           state.openPositions = state.openPositions.filter((p) => p.ticker !== ticker);
@@ -2913,6 +3081,18 @@ class MakerQuoter extends BaseSkill {
       }
     }
 
+    // Live backstop: Kalshi /portfolio/settlements when local ledgers were empty
+    // (desync after fills) so risk_daily still sees the Chicago-day loss.
+    if (!this.dryRun && client?.fetchSettlements) {
+      try {
+        const exchange = await this._reconcileExchangeSettlements({ client, state, now });
+        settled += exchange.settled || 0;
+        results.push(...(exchange.results || []));
+      } catch (err) {
+        results.push({ settled: false, reason: `exchange_settlements:${err.message}` });
+      }
+    }
+
     return {
       checked: results.length,
       settled,
@@ -2920,6 +3100,111 @@ class MakerQuoter extends BaseSkill {
       results,
       live: !this.dryRun,
     };
+  }
+
+  /**
+   * Book settlements reported by Kalshi that we never held in local inventory
+   * (or already zeroed without recording). Idempotent via settle-{ticker}-{result}.
+   */
+  async _reconcileExchangeSettlements({ client, state, now = Date.now() } = {}) {
+    const results = [];
+    let settled = 0;
+    if (!client?.fetchSettlements) {
+      return { settled: 0, results };
+    }
+    const { settlements: rows } = await client.fetchSettlements({ limit: 100 });
+    for (const row of rows || []) {
+      const ticker = row.ticker || row.market_ticker;
+      if (!ticker) continue;
+      const result = String(row.market_result || row.result || '').toLowerCase();
+      if (result !== 'yes' && result !== 'no') continue;
+
+      const settleId = `settle-${ticker}-${result}`;
+      if (this.tradingStore?.getSettlement?.(settleId)) {
+        results.push({ ticker, settled: false, reason: 'already_recorded', source: 'exchange' });
+        continue;
+      }
+      // Also skip if any per-order settlement already covers this ticker+result
+      const yesCount = Number(row.yes_count ?? row.yes_contracts ?? 0) || 0;
+      const noCount = Number(row.no_count ?? row.no_contracts ?? 0) || 0;
+      const signed = yesCount - noCount;
+      if (signed === 0 && !(yesCount || noCount)) {
+        // Fall through to revenue-only rows
+      }
+
+      const costHint = Number(
+        row.yes_total_cost ?? row.no_total_cost ?? row.cost ?? row.total_cost
+      );
+      // Prefer explicit pnl fields; revenue alone can be 0 on a full loss.
+      let pnl = Number(row.realized_pnl ?? row.pnl);
+      if (!Number.isFinite(pnl) && row.revenue != null && Number.isFinite(costHint)) {
+        pnl = Number(row.revenue) - costHint;
+      } else if (!Number.isFinite(pnl) && row.revenue != null && yesCount + noCount === 0) {
+        pnl = Number(row.revenue);
+      }
+      if (!Number.isFinite(pnl)) {
+        // Prefer local inventory if we still hold (should have been handled above)
+        const inv = this._inv(ticker);
+        if (inv.qty !== 0) {
+          const settlementPrice = result === 'yes' ? 1 : 0;
+          const out = this.settlePaper({ ticker, settlementPrice, result });
+          pnl = out.pnl;
+        } else if (Number.isFinite(costHint) && (yesCount || noCount)) {
+          const filled = yesCount || noCount;
+          const side = yesCount > 0 ? 'yes' : 'no';
+          const won = side === result;
+          const payout = won ? filled : 0;
+          pnl = payout - costHint;
+        } else {
+          results.push({ ticker, settled: false, reason: 'no_pnl', source: 'exchange' });
+          continue;
+        }
+      }
+
+      const filled = Math.max(yesCount, noCount, Math.abs(signed), 1);
+      const side = yesCount >= noCount ? 'yes' : 'no';
+      const won = side === result;
+      const cost = Number.isFinite(costHint) ? costHint : Math.max(0, (won ? filled : 0) - pnl);
+      const payout = won ? filled : 0;
+
+      // Clear any residual local inventory / openPositions for this ticker
+      if (this._inv(ticker).qty !== 0) {
+        const settlementPrice = result === 'yes' ? 1 : 0;
+        this.settlePaper({ ticker, settlementPrice, result });
+      } else {
+        this._recordDailyRealized(pnl);
+        this.metrics.realizedPnL += pnl;
+      }
+
+      if (this.tradingStore) {
+        try {
+          this.tradingStore.recordSettlement({
+            orderId: settleId,
+            ticker,
+            side,
+            filled,
+            won,
+            pnl,
+            payout,
+            cost,
+            result,
+          });
+        } catch (_) { /* ignore */ }
+      }
+      if (state?.openPositions) {
+        state.openPositions = state.openPositions.filter((p) => p.ticker !== ticker);
+      }
+      settled += 1;
+      results.push({
+        ticker,
+        settled: true,
+        pnl,
+        result,
+        source: 'exchange',
+        at: now,
+      });
+    }
+    return { settled, results };
   }
 
   /**
@@ -3161,9 +3446,13 @@ class MakerQuoter extends BaseSkill {
   }
 
   _checkLiveKill() {
+    const cfg = this.context?.config;
     const kill = isLiveKillActive({
-      env: this.context?.config?.env || process.env,
-      killFile: this.context?.config?.LIVE_KILL_FILE || null,
+      env: cfg?.env || process.env,
+      // undefined → default data/KILL (skipped under node:test); null disables file
+      killFile: cfg && Object.prototype.hasOwnProperty.call(cfg, 'LIVE_KILL_FILE')
+        ? cfg.LIVE_KILL_FILE
+        : undefined,
     });
     if (kill.killed) {
       this._killLatched = true;
@@ -3189,23 +3478,39 @@ class MakerQuoter extends BaseSkill {
     else if (action === 'sell' && side === 'yes') deltaQty = -newFills;
     else if (action === 'sell' && side === 'no') deltaQty = newFills;
 
-    // Average-cost update (simplified; exchange is source of truth on reconcile)
+    // Average-cost update + realize PnL on closes (feeds risk_daily / daily stop)
     const absOld = Math.abs(inv.qty);
+    const yesPx = side === 'no' ? (1 - px) : px;
+    const prevQty = inv.qty;
     const next = inv.qty + deltaQty;
+    let realized = 0;
+    if (prevQty !== 0 && Math.sign(deltaQty) !== Math.sign(prevQty)) {
+      const closed = Math.min(Math.abs(prevQty), Math.abs(deltaQty));
+      // Long YES exit: (exit - entry) * closed; short YES cover: (entry - exit) * closed
+      realized = prevQty > 0
+        ? (yesPx - inv.avgEntry) * closed
+        : (inv.avgEntry - yesPx) * closed;
+    }
     if (inv.qty === 0 || Math.sign(inv.qty) === Math.sign(deltaQty) || Math.sign(next) === Math.sign(deltaQty)) {
       const absAdd = Math.abs(deltaQty);
-      const yesPx = side === 'no' ? (1 - px) : px;
       const absNew = Math.abs(next);
       if (absNew > 0 && absAdd > 0 && Math.sign(next) !== 0) {
         if (Math.sign(inv.qty) === Math.sign(next) || inv.qty === 0) {
           inv.avgEntry = absOld + absAdd > 0
             ? ((inv.avgEntry * absOld) + (yesPx * absAdd)) / (absOld + absAdd)
             : yesPx;
+        } else {
+          inv.avgEntry = yesPx;
         }
       }
     }
     if (next === 0) inv.avgEntry = 0;
     inv.qty = next;
+    if (realized !== 0) {
+      inv.realizedPnL += realized;
+      this.metrics.realizedPnL += realized;
+      this._recordDailyRealized(realized);
+    }
     this._markPositionOpened(inv);
 
     const q = this.activeQuotes.get(ticker);
@@ -3238,6 +3543,7 @@ class MakerQuoter extends BaseSkill {
     contracts,
     signalType,
     closeTime,
+    postOnly = true,
   }) {
     const orderExecutor = this.context?.registry?.get?.('order-executor');
     const om = orderExecutor?.orderManager;
@@ -3264,7 +3570,7 @@ class MakerQuoter extends BaseSkill {
       placedAt: Date.now(),
       closeTime: closeTime || 0,
       orderStatus: order.status || 'resting',
-      postOnly: true,
+      postOnly: postOnly !== false,
       dryRun: false,
     };
     om.addPendingOrder(pending);
@@ -3300,9 +3606,13 @@ class MakerQuoter extends BaseSkill {
     // Also cancel any pending maker orders for this ticker registered with OM
     const state = this.context?.registry?.get?.('state-manager')?.botState;
     const pendingIds = (state?.pendingOrders || [])
-      .filter((o) => o.ticker === ticker
-        && String(o.signalType || '').startsWith('maker')
-        && !String(o.signalType || '').includes('dailystop'))
+      .filter((o) => {
+        const sig = String(o.signalType || '');
+        if (o.ticker !== ticker || !sig.startsWith('maker')) return false;
+        // Don't cancel in-flight flatten IOC when requoting
+        if (/dailystop|preclose|flatten/.test(sig)) return false;
+        return true;
+      })
       .map((o) => o.orderId)
       .filter(Boolean);
     for (const id of pendingIds) {
@@ -3738,10 +4048,13 @@ class MakerQuoter extends BaseSkill {
             bestBid,
             bestAsk,
             reason: 'pre_close_flatten',
+            now,
           });
           return {
             quoted: false,
-            reason: 'pre_close_flatten',
+            reason: flat.exhausted
+              ? 'pre_close_flatten_exhausted'
+              : (flat.deferred ? (flat.reason || 'pre_close_flatten_deferred') : 'pre_close_flatten'),
             ...flat,
           };
         }
