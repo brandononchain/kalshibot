@@ -370,7 +370,9 @@ class OrderExecutor extends BaseSkill {
 
     for (const order of botOwned) {
       const cid = String(order.clientOrderId || '');
-      const isMakerQuote = cid.startsWith('maker-') && !cid.startsWith('maker-dailystop-');
+      // Flatten/IOC exit orders are not resting quotes — leave them alone
+      const isFlatten = /maker-(dailystop|preclose|flatten)-/.test(cid);
+      const isMakerQuote = cid.startsWith('maker-') && !isFlatten;
       const shouldCancel = cancelAllBotOwned || isMakerQuote;
       if (shouldCancel) {
         try {

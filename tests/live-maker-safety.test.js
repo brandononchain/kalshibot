@@ -135,6 +135,7 @@ function makeLiveHarness({
       NO_NEW_INVENTORY_SECS: 0,
       LIVE_RECONCILE_MS: 0,
       CANCEL_ACK_TIMEOUT_MS: 200,
+      LIVE_KILL_FILE: null, // hermetic: ignore repo data/KILL
     },
     registry: {
       get: (name) => {
@@ -412,7 +413,9 @@ describe('pre-close and daily-stop flatten use live inventory', () => {
     });
     assert.ok(placed.length >= 1);
     const cid = String(placed[0].body.client_order_id || '');
-    assert.ok(cid.includes('dailystop') || cid.includes('maker'), cid);
+    assert.ok(cid.includes('maker-preclose-'), cid);
+    assert.equal(placed[0].body.post_only, false);
+    assert.equal(flat.tag, 'preclose');
     assert.equal(flat.live, true);
   });
 });

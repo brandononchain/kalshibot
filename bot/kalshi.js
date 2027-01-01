@@ -337,6 +337,34 @@ class KalshiClient {
   }
 
   /**
+   * Settled market positions from Kalshi (backstop when local inventory lagged).
+   * GET /trade-api/v2/portfolio/settlements
+   */
+  async fetchSettlements({ ticker, limit = 100, cursor = null } = {}) {
+    try {
+      const params = new URLSearchParams({ limit: String(limit) });
+      if (ticker) params.set('ticker', ticker);
+      if (cursor) params.set('cursor', cursor);
+      const resp = await this.get(`/trade-api/v2/portfolio/settlements?${params.toString()}`);
+      const rows = resp.data.settlements
+        || resp.data.market_settlements
+        || resp.data.data
+        || [];
+      return {
+        settlements: Array.isArray(rows) ? rows : [],
+        cursor: resp.data.cursor || null,
+      };
+    } catch (error) {
+      // Endpoint may 404 on some shards — treat as empty, not fatal
+      if (error.response?.status === 404 || error.status === 404) {
+        return { settlements: [], cursor: null };
+      }
+      console.error('[Kalshi] Failed to fetch settlements:', error.message);
+      return { settlements: [], cursor: null, error: error.message };
+    }
+  }
+
+  /**
    * Sell existing position (take-profit). Uses V2 ask/bid with YES-leg price.
    */
   async sellPosition(ticker, side, count, priceCentsOrDecimal, options = {}) {
