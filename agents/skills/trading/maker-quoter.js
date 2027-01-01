@@ -11,7 +11,11 @@
 const BaseSkill = require('../../core/base-skill');
 const { quotePrices, clampPostOnlyQuotes } = require('../../../lib/avellaneda-stoikov');
 const { ToxicFlowGuard } = require('../../../lib/toxic-flow');
-const { buildCreateOrderV2, normalizeWsTrade } = require('../../../lib/kalshi-v2');
+const {
+  buildCreateOrderV2,
+  normalizeWsTrade,
+  extractFillCount,
+} = require('../../../lib/kalshi-v2');
 const { effectiveTau, shrinkFairToKalshiMid } = require('../../../lib/brti-settlement');
 const {
   estimateTakerFeeDollars,
@@ -842,7 +846,7 @@ class MakerQuoter extends BaseSkill {
    * into the primary RiskManager or this shadow's DailyLossGuard.
    * On trip, synchronously purge resting quotes so same-tick fills cannot continue.
    */
-  _recordDailyRealized(pnl) {
+  _recordDailyRealized(pnl, { now = Date.now() } = {}) {
     const delta = Number(pnl);
     if (!Number.isFinite(delta) || delta === 0) return { recorded: false };
     const state = this.context?.registry?.get?.('state-manager')?.botState;
@@ -852,11 +856,12 @@ class MakerQuoter extends BaseSkill {
       if (!guard) return { recorded: false };
       out = guard.recordRealized(delta, {
         peakEquityHint: this.paperCash + this._totalUnrealized(),
+        now,
       });
     } else {
       const risk = this.context?.registry?.get?.('risk-manager');
       if (!risk?.recordPnL) return { recorded: false };
-      out = risk.recordPnL(delta, state || {});
+      out = risk.recordPnL(delta, state || {}, { now });
     }
     if (out?.tripped || out?.newlyTripped) {
       this._purgeRestingQuotesSync('daily_loss_stop');
@@ -3021,8 +3026,9 @@ class MakerQuoter extends BaseSkill {
         const out = this.settlePaper({ ticker, settlementPrice, result });
         // Always persist a settlements row + clear held positions (live + paper)
         if (this.tradingStore && out.settled && absBefore > 0) {
-          const settleId = `settle-${ticker}-${result}`;
-          if (!this.tradingStore.getSettlement(settleId)) {
+          const settleId = `settle-${ticker}`;
+          if (!this.tradingStore.getSettlement(settleId)
+            && !this.tradingStore.getSettlement(`settle-${ticker}-${result}`)) {
             const won = sideBefore === result;
             const cost = (Number.isFinite(avgBefore) ? avgBefore : 0.5) * absBefore;
             const payout = won ? absBefore : 0;
@@ -3042,6 +3048,9 @@ class MakerQuoter extends BaseSkill {
             } catch (_) { /* ignore */ }
           }
         }
+        // Net YES+NO legs before clearing
+        const omNet = this.context?.registry?.get?.('order-executor')?.orderManager;
+        if (omNet?.netOpenPositionsForTicker) omNet.netOpenPositionsForTicker(ticker);
         if (state?.openPositions) {
           const removed = state.openPositions.filter((p) => p.ticker === ticker);
           state.openPositions = state.openPositions.filter((p) => p.ticker !== ticker);
@@ -3103,77 +3112,127 @@ class MakerQuoter extends BaseSkill {
   }
 
   /**
-   * Book settlements reported by Kalshi that we never held in local inventory
-   * (or already zeroed without recording). Idempotent via settle-{ticker}-{result}.
+   * Whether we have local evidence this ticker was traded (skip untouched markets).
+   */
+  _locallyTradedTicker(ticker, state) {
+    if (!ticker) return false;
+    if (Math.abs(this._inv(ticker).qty) > 0) return true;
+    if ((state?.openPositions || []).some((p) => p.ticker === ticker && !p.dryRun)) return true;
+    if ((state?.pendingOrders || []).some((p) => p.ticker === ticker && !p.dryRun)) return true;
+    if (this.tradingStore) {
+      try {
+        const orders = this.tradingStore.listOpenOrders?.() || [];
+        if (orders.some((o) => o.ticker === ticker)) return true;
+      } catch (_) { /* ignore */ }
+      try {
+        if (this.tradingStore.getSettlement?.(`settle-${ticker}`)) return true;
+      } catch (_) { /* ignore */ }
+    }
+    return false;
+  }
+
+  /**
+   * Book Kalshi /portfolio/settlements into settlements + risk_daily.
+   * Uses normalizeSettlement (dollars, not cents). Dedupe by ticker.
+   * Assigns PnL to the Chicago day of settled_time. Skips zero/untouched rows.
    */
   async _reconcileExchangeSettlements({ client, state, now = Date.now() } = {}) {
+    const { normalizeSettlement } = require('../../../lib/kalshi-v2');
     const results = [];
     let settled = 0;
     if (!client?.fetchSettlements) {
       return { settled: 0, results };
     }
-    const { settlements: rows } = await client.fetchSettlements({ limit: 100 });
-    for (const row of rows || []) {
-      const ticker = row.ticker || row.market_ticker;
-      if (!ticker) continue;
-      const result = String(row.market_result || row.result || '').toLowerCase();
-      if (result !== 'yes' && result !== 'no') continue;
+    const { settlements: rows } = await client.fetchSettlements({ limit: 200 });
+    const seen = new Set();
+    for (const raw of rows || []) {
+      const row = raw.pnl != null && raw.revenue != null && raw.traded != null
+        ? raw
+        : (normalizeSettlement(raw) || raw);
+      const ticker = row.ticker;
+      if (!ticker || seen.has(ticker)) continue;
+      seen.add(ticker);
 
-      const settleId = `settle-${ticker}-${result}`;
+      const result = String(row.result || '').toLowerCase();
+      if (result !== 'yes' && result !== 'no') {
+        results.push({ ticker, settled: false, reason: 'no_result', source: 'exchange' });
+        continue;
+      }
+
+      const settleId = `settle-${ticker}`;
       if (this.tradingStore?.getSettlement?.(settleId)) {
         results.push({ ticker, settled: false, reason: 'already_recorded', source: 'exchange' });
         continue;
       }
-      // Also skip if any per-order settlement already covers this ticker+result
-      const yesCount = Number(row.yes_count ?? row.yes_contracts ?? 0) || 0;
-      const noCount = Number(row.no_count ?? row.no_contracts ?? 0) || 0;
-      const signed = yesCount - noCount;
-      if (signed === 0 && !(yesCount || noCount)) {
-        // Fall through to revenue-only rows
+      // Also skip legacy settle-{ticker}-{yes|no} ids from prior builds
+      if (
+        this.tradingStore?.getSettlement?.(`settle-${ticker}-yes`)
+        || this.tradingStore?.getSettlement?.(`settle-${ticker}-no`)
+      ) {
+        results.push({ ticker, settled: false, reason: 'already_recorded_legacy', source: 'exchange' });
+        continue;
       }
 
-      const costHint = Number(
-        row.yes_total_cost ?? row.no_total_cost ?? row.cost ?? row.total_cost
-      );
-      // Prefer explicit pnl fields; revenue alone can be 0 on a full loss.
-      let pnl = Number(row.realized_pnl ?? row.pnl);
-      if (!Number.isFinite(pnl) && row.revenue != null && Number.isFinite(costHint)) {
-        pnl = Number(row.revenue) - costHint;
-      } else if (!Number.isFinite(pnl) && row.revenue != null && yesCount + noCount === 0) {
-        pnl = Number(row.revenue);
+      const yesCount = Number(row.yesCount) || 0;
+      const noCount = Number(row.noCount) || 0;
+      const traded = row.traded === true
+        || yesCount > 0
+        || noCount > 0
+        || (Number(row.cost) || 0) > 0;
+      if (!traded) {
+        results.push({ ticker, settled: false, reason: 'untouched', source: 'exchange' });
+        continue;
       }
-      if (!Number.isFinite(pnl)) {
-        // Prefer local inventory if we still hold (should have been handled above)
-        const inv = this._inv(ticker);
-        if (inv.qty !== 0) {
-          const settlementPrice = result === 'yes' ? 1 : 0;
-          const out = this.settlePaper({ ticker, settlementPrice, result });
-          pnl = out.pnl;
-        } else if (Number.isFinite(costHint) && (yesCount || noCount)) {
-          const filled = yesCount || noCount;
-          const side = yesCount > 0 ? 'yes' : 'no';
-          const won = side === result;
-          const payout = won ? filled : 0;
-          pnl = payout - costHint;
-        } else {
-          results.push({ ticker, settled: false, reason: 'no_pnl', source: 'exchange' });
-          continue;
-        }
+      // Prefer markets we actually touched; still accept exchange rows with counts
+      // so downtime settlements (e.g. 12:30 AM −$1.65) are booked after restart.
+      if (!this._locallyTradedTicker(ticker, state) && yesCount + noCount <= 0) {
+        results.push({ ticker, settled: false, reason: 'not_our_trade', source: 'exchange' });
+        continue;
       }
 
-      const filled = Math.max(yesCount, noCount, Math.abs(signed), 1);
-      const side = yesCount >= noCount ? 'yes' : 'no';
+      const revenue = Number(row.revenue) || 0;
+      const cost = Number(row.cost) || 0;
+      const fees = Number(row.fees) || 0;
+      let pnl = Number(row.pnl);
+      if (!Number.isFinite(pnl)) pnl = revenue - cost - fees;
+
+      // Sanity: |pnl| should be O(contracts), never hundreds from mis-scaled cents
+      const contracts = Math.max(yesCount, noCount, Math.abs(Number(row.signedQty) || 0), 1);
+      if (Math.abs(pnl) > contracts * 1.05 + 0.01) {
+        console.error(
+          `[MakerQuoter] SETTLEMENT SUSPECT ticker=${ticker} pnl=${pnl} `
+          + `revenue=${revenue} cost=${cost} fees=${fees} contracts=${contracts} — skipping`
+        );
+        results.push({ ticker, settled: false, reason: 'suspect_units', pnl, source: 'exchange' });
+        continue;
+      }
+
+      const settledAt = Number.isFinite(row.settledAt) ? row.settledAt : now;
+      const signed = Number.isFinite(row.signedQty) ? row.signedQty : (yesCount - noCount);
+      const side = signed >= 0 ? 'yes' : 'no';
+      const filled = Math.max(Math.abs(signed), yesCount, noCount, 1);
       const won = side === result;
-      const cost = Number.isFinite(costHint) ? costHint : Math.max(0, (won ? filled : 0) - pnl);
-      const payout = won ? filled : 0;
+      const payout = revenue;
 
-      // Clear any residual local inventory / openPositions for this ticker
-      if (this._inv(ticker).qty !== 0) {
-        const settlementPrice = result === 'yes' ? 1 : 0;
-        this.settlePaper({ ticker, settlementPrice, result });
-      } else {
-        this._recordDailyRealized(pnl);
+      // Clear residual local inventory; book exchange dollar PnL once on settled_time day
+      const inv = this._inv(ticker);
+      if (inv.qty !== 0) {
+        inv.realizedPnL += pnl;
         this.metrics.realizedPnL += pnl;
+        inv.qty = 0;
+        inv.avgEntry = 0;
+        inv.openedAt = null;
+        this.activeQuotes.delete(ticker);
+      } else {
+        this.metrics.realizedPnL += pnl;
+      }
+      this._recordDailyRealized(pnl, { now: settledAt });
+
+      // Net away any YES+NO openPositions for this ticker
+      const om = this.context?.registry?.get?.('order-executor')?.orderManager;
+      if (om?.netOpenPositionsForTicker) om.netOpenPositionsForTicker(ticker);
+      if (state?.openPositions) {
+        state.openPositions = state.openPositions.filter((p) => p.ticker !== ticker);
       }
 
       if (this.tradingStore) {
@@ -3188,20 +3247,21 @@ class MakerQuoter extends BaseSkill {
             payout,
             cost,
             result,
+            settledAt,
           });
         } catch (_) { /* ignore */ }
-      }
-      if (state?.openPositions) {
-        state.openPositions = state.openPositions.filter((p) => p.ticker !== ticker);
       }
       settled += 1;
       results.push({
         ticker,
         settled: true,
         pnl,
+        revenue,
+        cost,
+        fees,
         result,
+        settledAt,
         source: 'exchange',
-        at: now,
       });
     }
     return { settled, results };
@@ -3533,6 +3593,125 @@ class MakerQuoter extends BaseSkill {
     );
   }
 
+  /**
+   * Amend resting maker quotes in place (1 write per side) when price/size moves.
+   * Falls back to cancel+place when amend unavailable or a side must be dropped/added.
+   */
+  async _tryAmendLiveQuotes({
+    ticker,
+    existing,
+    quotes,
+    wantBidSz,
+    wantAskSz,
+    inventory,
+    market,
+    fair,
+    now,
+    client,
+    tick,
+    orderExecutor,
+  } = {}) {
+    if (!client?.amendOrder || !existing) return { ok: false };
+    // Adding a missing side or dropping to zero still needs place/cancel
+    const needPlaceBid = quotes.bid != null && wantBidSz > 0 && !existing.bidOrderId;
+    const needPlaceAsk = quotes.ask != null && wantAskSz > 0 && !existing.askOrderId;
+    const dropBid = existing.bidOrderId && !(quotes.bid != null && wantBidSz > 0);
+    const dropAsk = existing.askOrderId && !(quotes.ask != null && wantAskSz > 0);
+    if (needPlaceBid || needPlaceAsk || dropBid || dropAsk) {
+      return { ok: false, reason: 'side_add_or_drop' };
+    }
+
+    const state = this.context?.registry?.get?.('state-manager')?.botState;
+    const om = orderExecutor?.orderManager;
+    const askIsNoBid = !this._longOnlyFlat() && inventory <= 0 && quotes.ask != null;
+    let bidAmended = false;
+    let askAmended = false;
+
+    try {
+      if (existing.bidOrderId && quotes.bid != null && wantBidSz > 0) {
+        const pending = (state?.pendingOrders || [])
+          .find((p) => p.orderId === existing.bidOrderId);
+        const filled = Number(pending?.fillCount) || 0;
+        const totalCount = filled + Math.floor(wantBidSz);
+        const updatedCid = `maker-bid-${now}`;
+        const amended = await client.amendOrder(existing.bidOrderId, {
+          ticker,
+          side: 'bid',
+          price: quotes.bid,
+          count: totalCount,
+          clientOrderId: pending?.clientOrderId || existing.bidClientOrderId,
+          updatedClientOrderId: updatedCid,
+        });
+        if (pending) {
+          pending.clientOrderId = amended?.clientOrderId || updatedCid;
+          pending.priceDecimal = quotes.bid;
+          pending.contracts = totalCount;
+          pending.fillCount = extractFillCount(amended) || filled;
+        }
+        existing.bid = quotes.bid;
+        existing.bidRemaining = Math.floor(wantBidSz);
+        existing.bidSize = Math.floor(wantBidSz);
+        bidAmended = true;
+      }
+
+      if (existing.askOrderId && quotes.ask != null && wantAskSz > 0) {
+        const pending = (state?.pendingOrders || [])
+          .find((p) => p.orderId === existing.askOrderId);
+        const filled = Number(pending?.fillCount) || 0;
+        const totalCount = filled + Math.floor(wantAskSz);
+        // Event-order amend: side=ask, price=YES dollars (same for YES-sell and NO-bid)
+        const yesWirePx = quotes.ask;
+        const localPx = askIsNoBid ? roundTick(1 - quotes.ask, tick) : quotes.ask;
+        const updatedCid = `maker-ask-${now}`;
+        const amended = await client.amendOrder(existing.askOrderId, {
+          ticker,
+          side: 'ask',
+          price: yesWirePx,
+          count: totalCount,
+          clientOrderId: pending?.clientOrderId || existing.askClientOrderId,
+          updatedClientOrderId: updatedCid,
+        });
+        if (pending) {
+          pending.clientOrderId = amended?.clientOrderId || updatedCid;
+          pending.priceDecimal = localPx;
+          pending.contracts = totalCount;
+          pending.fillCount = extractFillCount(amended) || filled;
+        }
+        existing.ask = quotes.ask;
+        existing.askRemaining = Math.floor(wantAskSz);
+        existing.askSize = Math.floor(wantAskSz);
+        askAmended = true;
+      }
+    } catch (err) {
+      console.warn(`[MakerQuoter] amend failed ticker=${ticker}: ${err.message} — fallback cancel+place`);
+      return { ok: false, reason: err.message };
+    }
+
+    if (!bidAmended && !askAmended) return { ok: false, reason: 'nothing_amended' };
+
+    existing.pFair = fair.probUp;
+    existing.inventory = inventory;
+    existing.closeTime = market.closeTime;
+    existing.updatedAt = now;
+    this.activeQuotes.set(ticker, existing);
+    this._lastLiveQuoteAt.set(ticker, now);
+    this.metrics.quotesPlaced += 1;
+    this.metrics.lastChangeAt = now;
+    void om;
+    return {
+      ok: true,
+      result: {
+        quoted: true,
+        amended: true,
+        dryRun: false,
+        reason: 'live_amend',
+        quotes,
+        fair: fair.probUp,
+        inventory,
+      },
+    };
+  }
+
   _registerLiveMakerOrder({
     order,
     intent,
@@ -3629,19 +3808,28 @@ class MakerQuoter extends BaseSkill {
       return { ok: true, cancelled: 0, dry: true };
     }
 
-    const markCanceled = (orderId, status = 'canceled') => {
+    const om = orderExecutor?.orderManager;
+    const markCanceled = (orderId, status = 'canceled', kalshiOrder = null) => {
+      // Harvest fills BEFORE removing pending — cancel/fill race left fill_count=0
+      if (om?.harvestOrderFills) {
+        try { om.harvestOrderFills(orderId, kalshiOrder, 'cancel_confirm'); } catch (_) { /* ignore */ }
+      }
       if (state) {
         const pending = (state.pendingOrders || []).find((p) => p.orderId === orderId);
         state.pendingOrders = (state.pendingOrders || [])
           .filter((p) => p.orderId !== orderId);
         if (this.tradingStore) {
           try {
+            const fills = Number(pending?.fillCount)
+              || Number(kalshiOrder?.fillCount)
+              || 0;
             this.tradingStore.saveOrder({
               ...(pending || { orderId, ticker }),
               orderId,
               ticker,
               status,
               orderStatus: status,
+              fillCount: fills,
             });
           } catch (_) { /* ignore */ }
         }
@@ -3663,13 +3851,13 @@ class MakerQuoter extends BaseSkill {
           const st = String(o?.status || '').toLowerCase();
           if (!o || st === 'canceled' || st === 'cancelled' || st === 'executed') {
             remaining.delete(orderId);
-            markCanceled(orderId, st === 'executed' ? 'executed' : 'canceled');
+            markCanceled(orderId, st === 'executed' ? 'executed' : 'canceled', o);
           }
         } catch (err) {
           const code = err?.response?.status ?? err?.status;
           if (code === 404 || !code) {
             remaining.delete(orderId);
-            markCanceled(orderId, 'canceled');
+            markCanceled(orderId, 'canceled', null);
           }
         }
       }
@@ -4452,6 +4640,27 @@ class MakerQuoter extends BaseSkill {
           quotes,
           inventory,
         };
+      }
+
+      // Prefer amend (1 write/side) over cancel+place when sides stay resting
+      if (liveClient && typeof liveClient.amendOrder === 'function') {
+        const amended = await this._tryAmendLiveQuotes({
+          ticker,
+          existing,
+          quotes,
+          wantBidSz,
+          wantAskSz,
+          inventory,
+          market,
+          fair,
+          now,
+          client: liveClient,
+          tick,
+          orderExecutor,
+        });
+        if (amended?.ok) {
+          return amended.result;
+        }
       }
     }
 
