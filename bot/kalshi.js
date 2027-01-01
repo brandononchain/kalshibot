@@ -258,9 +258,15 @@ class KalshiClient {
   }
 
   async getOrder(orderId) {
-    const resp = await this.get(`/trade-api/v2/portfolio/orders/${orderId}`);
-    const order = resp.data.order || resp.data;
-    return normalizeOrder(order) || order;
+    try {
+      const resp = await this.get(`/trade-api/v2/portfolio/orders/${orderId}`);
+      const order = resp.data.order || resp.data;
+      return normalizeOrder(order) || order;
+    } catch (error) {
+      // Canceled/replaced orders often 404 on the read path — treat as gone.
+      if (error.response?.status === 404 || error.status === 404) return null;
+      throw error;
+    }
   }
 
   /**
