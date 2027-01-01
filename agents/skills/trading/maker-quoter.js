@@ -86,6 +86,13 @@ const {
   assertWorstCaseWithinCap,
   sameSideExposureRemaining,
 } = require('../../../lib/live-worst-case-cap');
+const {
+  isBookEventStale,
+  isBookSilenceStale,
+  assertFillNotBetterThanTouch,
+  quoteTouchDistance,
+  DEFAULT_QUOTE_TOUCH_MAX_CENTS,
+} = require('../../../lib/paper-fill-guards');
 
 const TICK = 0.01;
 const DEFAULT_SUMMARY_LOG_MS = 30000;
@@ -132,6 +139,11 @@ const DEFAULT_INVENTORY_RAMP_DOWN_SEC = 0;
 const DEFAULT_MAX_QUOTE_BOOK_SPREAD = 0.25;
 /** Cancel resting quotes after book silence of this many ms (0 disables). */
 const DEFAULT_STALE_BOOK_GAP_MS = 2000;
+/**
+ * Cancel/reprice live quotes more than this many cents from the touch
+ * (always; especially inside EXIT_URGENCY_START_SEC).
+ */
+const DEFAULT_QUOTE_TOUCH_MAX_CENTS_CFG = DEFAULT_QUOTE_TOUCH_MAX_CENTS;
 const MIN_TAPERED_PRICE = 0.001;
 const MAX_TAPERED_PRICE = 0.999;
 
@@ -234,6 +246,7 @@ class MakerQuoter extends BaseSkill {
     this.inventoryRampDownSec = DEFAULT_INVENTORY_RAMP_DOWN_SEC;
     this.maxQuoteBookSpread = DEFAULT_MAX_QUOTE_BOOK_SPREAD;
     this.staleBookGapMs = DEFAULT_STALE_BOOK_GAP_MS;
+    this.quoteTouchMaxCents = DEFAULT_QUOTE_TOUCH_MAX_CENTS_CFG;
     /**
      * Paper fill model: 'realistic' (queue + latency + maker fees) or
      * 'optimistic' (legacy immediate at-price fills, no queue/latency).
@@ -481,6 +494,12 @@ class MakerQuoter extends BaseSkill {
     this.staleBookGapMs = Number.isFinite(staleGap)
       ? Math.max(0, staleGap)
       : DEFAULT_STALE_BOOK_GAP_MS;
+    const touchMax = Number(
+      context.config.QUOTE_TOUCH_MAX_CENTS ?? context.config.MAX_QUOTE_TOUCH_CENTS
+    );
+    this.quoteTouchMaxCents = Number.isFinite(touchMax)
+      ? Math.max(0, touchMax)
+      : DEFAULT_QUOTE_TOUCH_MAX_CENTS_CFG;
     this.paperFillModel = parseFillModel(
       context.config.PAPER_FILL_MODEL ?? context.config.FILL_MODEL
     );
@@ -1273,7 +1292,14 @@ class MakerQuoter extends BaseSkill {
       }
 
       const client = this.context.registry.get('kalshi-market-data').getClient();
-      const slip = this.dailyStopFlattenSlippage * (1 + Math.max(attempt, st.attempts - 1));
+      // Fresh REST book — never price off a stale WS BBO that mirrors our own quote
+      const fresh = await this._fetchFreshBookBbo(ticker, { bestBid, bestAsk });
+      let useBid = fresh.bestBid;
+      let useAsk = fresh.bestAsk;
+      const attemptIdx = Math.max(attempt, st.attempts - 1);
+      // Retry after a no-fill: cross at the extreme (0.01 sell / 0.99 buy)
+      const useExtreme = attemptIdx >= 1;
+      const slip = this.dailyStopFlattenSlippage * (1 + attemptIdx);
       const absQ = Math.abs(qty);
       const maxCpo = this.maxContractsPerOrder;
       const size = Math.max(
@@ -1285,18 +1311,19 @@ class MakerQuoter extends BaseSkill {
       let intent = null;
       let px;
       const coverShort = qty < 0;
-      // Flatten always trades the YES book: sell YES to exit long, buy YES to
-      // cover short/NO. Log BBO so a 99¢ no-fill can be diagnosed (empty book vs wrong side).
       console.log(
         `[MakerQuoter] FLATTEN attempt ticker=${ticker} qty=${qty} `
         + `side=${coverShort ? 'buy_yes' : 'sell_yes'} size=${size} `
-        + `bestBid=${Number.isFinite(bestBid) ? bestBid : 'n/a'} `
-        + `bestAsk=${Number.isFinite(bestAsk) ? bestAsk : 'n/a'} `
+        + `bestBid=${Number.isFinite(useBid) ? useBid : 'n/a'} `
+        + `bestAsk=${Number.isFinite(useAsk) ? useAsk : 'n/a'} `
+        + `bookSrc=${fresh.source} extreme=${useExtreme} `
         + `slip=${slip.toFixed(4)} tag=${tag} attempt=${st.attempts}/${maxAttempts}`
       );
       if (qty > 0) {
-        // Sell YES — aggressive floor so IOC stays marketable through the bid
-        const raw = (Number.isFinite(bestBid) ? bestBid : 0.5) - slip;
+        // Sell YES — first attempt: book−slip; later: 0.01
+        const raw = useExtreme
+          ? 0.01
+          : ((Number.isFinite(useBid) ? useBid : 0.5) - slip);
         px = Math.min(0.99, Math.max(0.01, raw));
         intent = buildCreateOrderV2({
           ticker,
@@ -1325,8 +1352,10 @@ class MakerQuoter extends BaseSkill {
           bookSide: 'ask',
         });
       } else {
-        // Buy YES to cover short — aggressive ceil so IOC crosses the ask
-        const raw = (Number.isFinite(bestAsk) ? bestAsk : 0.5) + slip;
+        // Buy YES — first attempt: book+slip; later: 0.99
+        const raw = useExtreme
+          ? 0.99
+          : ((Number.isFinite(useAsk) ? useAsk : 0.5) + slip);
         px = Math.min(0.99, Math.max(0.01, raw));
         intent = buildCreateOrderV2({
           ticker,
@@ -1378,7 +1407,7 @@ class MakerQuoter extends BaseSkill {
       } else {
         const backoff = this.flattenBackoffMs * (2 ** Math.max(0, st.attempts - 1));
         st.nextAt = clock + Math.min(30_000, backoff);
-        const emptyBook = !Number.isFinite(bestBid) && !Number.isFinite(bestAsk);
+        const emptyBook = !Number.isFinite(useBid) && !Number.isFinite(useAsk);
         const iocLikelyCanceled = fillCount <= 0 && (
           String(order?.status || '').toLowerCase() === 'canceled'
           || String(order?.status || '').toLowerCase() === 'cancelled'
@@ -2236,26 +2265,130 @@ class MakerQuoter extends BaseSkill {
   }
 
   /**
+   * Fetch a fresh REST orderbook BBO for live exits. Falls back to WS / args.
+   */
+  async _fetchFreshBookBbo(ticker, { bestBid = null, bestAsk = null } = {}) {
+    const kalshi = this.context?.registry?.get?.('kalshi-market-data');
+    const client = kalshi?.getClient?.();
+    let bid = bestBid;
+    let ask = bestAsk;
+    let source = 'arg_or_ws';
+    let bookUpdatedAt = null;
+    try {
+      if (client?.fetchOrderbook) {
+        const ob = await client.fetchOrderbook(ticker, { depth: 5 });
+        if (Number.isFinite(ob?.yesBid)) bid = ob.yesBid;
+        if (Number.isFinite(ob?.yesAsk)) ask = ob.yesAsk;
+        source = 'rest_orderbook';
+        bookUpdatedAt = ob?.fetchedAt ?? Date.now();
+      } else if (client?.fetchMarket) {
+        const m = await client.fetchMarket(ticker);
+        if (Number.isFinite(m?.yesBid)) bid = m.yesBid;
+        if (Number.isFinite(m?.yesAsk)) ask = m.yesAsk;
+        source = 'rest_market';
+        bookUpdatedAt = Date.now();
+      }
+    } catch (err) {
+      console.warn(`[MakerQuoter] fresh book fetch failed ${ticker}: ${err.message}`);
+    }
+    if (!Number.isFinite(bid) || !Number.isFinite(ask)) {
+      const ws = kalshi?.getWs?.();
+      const q = ws?.getQuotes?.(ticker);
+      if (!Number.isFinite(bid) && Number.isFinite(q?.yesBid?.price)) bid = q.yesBid.price;
+      if (!Number.isFinite(ask) && Number.isFinite(q?.yesAsk?.price)) ask = q.yesAsk.price;
+      bookUpdatedAt = ws?.getBookUpdatedAt?.(ticker) ?? bookUpdatedAt;
+      source = `${source}+ws_fallback`;
+    }
+    return { bestBid: bid, bestAsk: ask, source, bookUpdatedAt };
+  }
+
+  /**
+   * Wall-clock stale-book watchdog. STALE_BOOK_GAP previously only ran between
+   * consecutive book events — silence left quotes stranded for minutes (root
+   * cause of live quotes 20–40¢ off touch and paper fills vs a stale book).
+   */
+  async _enforceBookFreshness(ticker, now = Date.now()) {
+    if (!ticker || !(this.staleBookGapMs > 0)) {
+      return { stale: false };
+    }
+    const kalshi = this.context?.registry?.get?.('kalshi-market-data');
+    const wsUpdated = kalshi?.getWs?.()?.getBookUpdatedAt?.(ticker);
+    const last = Number.isFinite(wsUpdated)
+      ? wsUpdated
+      : (this._lastBookTs.get(ticker) ?? null);
+    if (!isBookSilenceStale(last, now, this.staleBookGapMs, { missingIsStale: true })) {
+      return { stale: false, lastBookTs: last };
+    }
+    const age = Number.isFinite(last) ? (now - last) : null;
+    console.warn(
+      `[MakerQuoter] STALE_BOOK_SILENCE ticker=${ticker} `
+      + `ageMs=${age == null ? 'never' : age} gapMs=${this.staleBookGapMs} — cancelling quotes`
+    );
+    if (!this.dryRun) {
+      try { await this._cancelLiveQuotesConfirmed(ticker); } catch (_) { /* ignore */ }
+    }
+    this.invalidateRestingQuotes(ticker, 'stale_book_silence');
+    return { stale: true, lastBookTs: last, ageMs: age };
+  }
+
+  /**
+   * Cancel/reprice when a resting live quote is more than quoteTouchMaxCents
+   * from the touch (always; forced inside exit urgency).
+   */
+  _quoteFarFromTouch(existing, bestBid, bestAsk, { force = false } = {}) {
+    const max = (Number(this.quoteTouchMaxCents) || DEFAULT_QUOTE_TOUCH_MAX_CENTS_CFG) / 100;
+    if (!(max > 0) && !force) return { far: false };
+    const lim = force ? Math.min(max || 0.03, 0.03) : max;
+    const out = { far: false, bidDist: null, askDist: null };
+    if (existing?.bidOrderId && Number.isFinite(existing.bid) && Number.isFinite(bestBid)) {
+      out.bidDist = quoteTouchDistance(existing.bid, bestBid);
+      if (out.bidDist != null && out.bidDist > lim + 1e-12) out.far = true;
+    }
+    if (existing?.askOrderId && Number.isFinite(existing.ask) && Number.isFinite(bestAsk)) {
+      out.askDist = quoteTouchDistance(existing.ask, bestAsk);
+      if (out.askDist != null && out.askDist > lim + 1e-12) out.far = true;
+    }
+    return out;
+  }
+
+  /**
    * Active inventory stop-loss: cross the spread when unrealized adverse move
-   * reaches INVENTORY_STOP_LOSS_CENTS/100. Returns flatten result or null.
+   * reaches INVENTORY_STOP_LOSS_CENTS/100. Live + paper. Returns flatten result or null.
    */
   async _maybeInventoryStopLoss(ticker, { bestBid, bestAsk, inventory, avgEntry, now } = {}) {
     const cents = this.inventoryStopLossCents;
     if (!(cents > 0) || inventory === 0) return null;
-    if (!(this.dryRun && this.flattenAllowTaker)) return null;
+    if (this.dryRun && !this.flattenAllowTaker) return null;
+
+    let bid = bestBid;
+    let ask = bestAsk;
+    if (!this.dryRun) {
+      const fresh = await this._fetchFreshBookBbo(ticker, { bestBid: bid, bestAsk: ask });
+      bid = fresh.bestBid;
+      ask = fresh.bestAsk;
+    }
+
     const stop = cents / 100;
     let hit = false;
-    if (inventory > 0 && Number.isFinite(bestBid) && Number.isFinite(avgEntry)) {
-      hit = (avgEntry - bestBid) >= stop - 1e-12;
-    } else if (inventory < 0 && Number.isFinite(bestAsk) && Number.isFinite(avgEntry)) {
-      hit = (bestAsk - avgEntry) >= stop - 1e-12;
+    if (inventory > 0 && Number.isFinite(bid) && Number.isFinite(avgEntry)) {
+      hit = (avgEntry - bid) >= stop - 1e-12;
+    } else if (inventory < 0 && Number.isFinite(ask) && Number.isFinite(avgEntry)) {
+      hit = (ask - avgEntry) >= stop - 1e-12;
     }
     if (!hit) return null;
-    const flat = await this._flattenPaperInventory(ticker, {
-      bestBid,
-      bestAsk,
-      reason: 'inventory_stop_loss',
-    });
+
+    const flat = !this.dryRun
+      ? await this._flattenLiveInventory(ticker, {
+        bestBid: bid,
+        bestAsk: ask,
+        reason: 'inventory_stop_loss',
+        now: now || Date.now(),
+      })
+      : await this._flattenPaperInventory(ticker, {
+        bestBid: bid,
+        bestAsk: ask,
+        reason: 'inventory_stop_loss',
+      });
     const until = (now || Date.now()) + (this.stopLossCooldownMs || 0);
     this._stopLossCooldownByTicker.set(ticker, until);
     return {
@@ -2275,20 +2408,26 @@ class MakerQuoter extends BaseSkill {
     if (!this.dryRun || !ticker || !quotes) return { fills: 0 };
     // Stale-gap cancel when called directly (backtest / fallback path).
     // handleBookEvent already applies this before reprice; idempotent here.
-    const now = Number.isFinite(ts) ? ts : Date.now();
+    const now = Date.now();
+    const eventTs = Number.isFinite(ts) ? Number(ts) : now;
     if (this._isDailyLossPaused(now)) {
       this._purgeRestingQuotesSync('daily_loss_stop');
       return { fills: 0, reason: 'daily_loss_stop', cancelled: true };
+    }
+    // Reject fills on a book event older than STALE_BOOK_GAP_MS (wall clock).
+    if (isBookEventStale(eventTs, now, this.staleBookGapMs)) {
+      this.invalidateRestingQuotes(ticker, 'stale_book_event');
+      return { fills: 0, reason: 'stale_book_event', cancelled: true };
     }
     const prev = this._lastBookTs.get(ticker);
     if (
       this.staleBookGapMs > 0
       && prev != null
-      && (now - prev) > this.staleBookGapMs
+      && (eventTs - prev) > this.staleBookGapMs
     ) {
       this.invalidateRestingQuotes(ticker, 'stale_book_gap');
     }
-    this._lastBookTs.set(ticker, now);
+    this._lastBookTs.set(ticker, eventTs);
 
     const eventGen = this._nextMarketEvent();
     const q = this.activeQuotes.get(ticker);
@@ -2350,7 +2489,18 @@ class MakerQuoter extends BaseSkill {
         optimistic: this._optimisticFills(),
       });
       if (!(cross.fillQty > 0)) continue;
+      // Book-only: never credit a fill better than the current touch (buying
+      // below ask / selling above bid). Through-the-book still fills at our
+      // quote when that quote is not better than touch.
       const fillPx = this._clampFillPrice(target.price);
+      const touchOk = assertFillNotBetterThanTouch({
+        side: 'bid',
+        fillPx,
+        yesBid,
+        yesAsk,
+        viaTrade: false,
+      });
+      if (!touchOk.ok) continue;
       const room = this._buyRoom(ticker, fillPx);
       const fillSize = Math.min(cross.fillQty, room);
       if (fillPx == null || fillSize <= 0) continue;
@@ -2420,6 +2570,14 @@ class MakerQuoter extends BaseSkill {
       });
       if (!(cross.fillQty > 0)) continue;
       const fillPx = this._clampFillPrice(target.price);
+      const touchOk = assertFillNotBetterThanTouch({
+        side: 'ask',
+        fillPx,
+        yesBid,
+        yesAsk,
+        viaTrade: false,
+      });
+      if (!touchOk.ok) continue;
       const invQty = this._inv(ticker).qty;
       const asNoBuy = !this._longOnlyFlat() && invQty <= 0;
       const room = asNoBuy
@@ -2482,12 +2640,21 @@ class MakerQuoter extends BaseSkill {
     const trade = normalizeWsTrade(raw);
     if (!trade) return { fills: 0 };
     const { ticker, price: px, count: sz } = trade;
-    const now = Number.isFinite(raw.ts) ? Number(raw.ts)
-      : (Number.isFinite(trade.ts) ? Number(trade.ts) : Date.now());
-    if (this._isDailyLossPaused(now)) {
+    const wallNow = Date.now();
+    const eventTs = Number.isFinite(raw.ts) ? Number(raw.ts)
+      : (Number.isFinite(trade.ts) ? Number(trade.ts) : wallNow);
+    if (this._isDailyLossPaused(wallNow)) {
       this._purgeRestingQuotesSync('daily_loss_stop');
       return { fills: 0, reason: 'daily_loss_stop', cancelled: true };
     }
+    // If we have a book timestamp and it went silent, cancel — don't fill on a
+    // ghost book. Missing timestamp (trade-only tests) does not block.
+    const lastBook = this._lastBookTs.get(ticker);
+    if (isBookSilenceStale(lastBook, wallNow, this.staleBookGapMs, { missingIsStale: false })) {
+      this.invalidateRestingQuotes(ticker, 'stale_book_silence');
+      return { fills: 0, reason: 'stale_book_silence', cancelled: true };
+    }
+    const now = eventTs;
     const eventGen = this._nextMarketEvent();
     const q = this.activeQuotes.get(ticker);
     if (!q) return { fills: 0 };
@@ -2495,6 +2662,8 @@ class MakerQuoter extends BaseSkill {
     this._expireGhosts(q, now);
     const bookQuotes = this._quotesWithDepth(ticker);
     const markMid = this._bookMid(bookQuotes) ?? px;
+    const yesBid = bookQuotes?.yesBid?.price;
+    const yesAsk = bookQuotes?.yesAsk?.price;
     const fills = [];
     let tradeLeft = sz;
     const optimistic = this._optimisticFills();
@@ -2522,21 +2691,32 @@ class MakerQuoter extends BaseSkill {
       tradeLeft = result.tradeRemaining;
       if (result.fillQty > 0) {
         const fillPx = this._clampFillPrice(q.bid);
-        const room = this._buyRoom(ticker, fillPx);
-        const fillSize = Math.min(result.fillQty, room);
-        if (fillPx != null && fillSize > 0) {
-          const fee = this._makerFeeFor(fillPx, fillSize);
-          const fill = this._recordVirtualFill({
-            ticker, side: 'yes', action: 'buy', price: fillPx, size: fillSize,
-            reason: tradeCrossReason('bid', result.fillKind, optimistic),
-            quoteId: q.id, markMid, fee, fillKind: result.fillKind,
-          });
-          if (fill) {
-            fills.push(fill);
-            q.bidRemaining -= fillSize;
-            if (q.bidRemaining <= 0) {
-              q.bidOrderId = null;
-              q.bidCooldownUntil = now + this.fillCooldownMs;
+        const touchOk = assertFillNotBetterThanTouch({
+          side: 'bid',
+          fillPx,
+          yesBid,
+          yesAsk,
+          viaTrade: true,
+          tradePrice: px,
+          ourPrice: q.bid,
+        });
+        if (touchOk.ok) {
+          const room = this._buyRoom(ticker, fillPx);
+          const fillSize = Math.min(result.fillQty, room);
+          if (fillPx != null && fillSize > 0) {
+            const fee = this._makerFeeFor(fillPx, fillSize);
+            const fill = this._recordVirtualFill({
+              ticker, side: 'yes', action: 'buy', price: fillPx, size: fillSize,
+              reason: tradeCrossReason('bid', result.fillKind, optimistic),
+              quoteId: q.id, markMid, fee, fillKind: result.fillKind,
+            });
+            if (fill) {
+              fills.push(fill);
+              q.bidRemaining -= fillSize;
+              if (q.bidRemaining <= 0) {
+                q.bidOrderId = null;
+                q.bidCooldownUntil = now + this.fillCooldownMs;
+              }
             }
           }
         }
@@ -2563,19 +2743,30 @@ class MakerQuoter extends BaseSkill {
       tradeLeft = result.tradeRemaining;
       if (result.fillQty > 0) {
         const fillPx = this._clampFillPrice(q.bidGhost.price);
-        const room = this._buyRoom(ticker, fillPx);
-        const fillSize = Math.min(result.fillQty, room);
-        if (fillPx != null && fillSize > 0) {
-          const fee = this._makerFeeFor(fillPx, fillSize);
-          const fill = this._recordVirtualFill({
-            ticker, side: 'yes', action: 'buy', price: fillPx, size: fillSize,
-            reason: tradeCrossReason('bid', result.fillKind, optimistic),
-            quoteId: q.id, markMid, fee, fillKind: result.fillKind,
-          });
-          if (fill) {
-            fills.push(fill);
-            q.bidGhost.remaining -= fillSize;
-            if (q.bidGhost.remaining <= 0) q.bidGhost = null;
+        const touchOk = assertFillNotBetterThanTouch({
+          side: 'bid',
+          fillPx,
+          yesBid,
+          yesAsk,
+          viaTrade: true,
+          tradePrice: px,
+          ourPrice: q.bidGhost.price,
+        });
+        if (touchOk.ok) {
+          const room = this._buyRoom(ticker, fillPx);
+          const fillSize = Math.min(result.fillQty, room);
+          if (fillPx != null && fillSize > 0) {
+            const fee = this._makerFeeFor(fillPx, fillSize);
+            const fill = this._recordVirtualFill({
+              ticker, side: 'yes', action: 'buy', price: fillPx, size: fillSize,
+              reason: tradeCrossReason('bid', result.fillKind, optimistic),
+              quoteId: q.id, markMid, fee, fillKind: result.fillKind,
+            });
+            if (fill) {
+              fills.push(fill);
+              q.bidGhost.remaining -= fillSize;
+              if (q.bidGhost.remaining <= 0) q.bidGhost = null;
+            }
           }
         }
       }
@@ -2604,6 +2795,18 @@ class MakerQuoter extends BaseSkill {
       tradeLeft = result.tradeRemaining;
       if (result.fillQty > 0) {
         const fillPx = this._clampFillPrice(q.ask);
+        const touchOk = assertFillNotBetterThanTouch({
+          side: 'ask',
+          fillPx,
+          yesBid,
+          yesAsk,
+          viaTrade: true,
+          tradePrice: px,
+          ourPrice: q.ask,
+        });
+        if (!touchOk.ok) {
+          // skip — trade not at/through our ask
+        } else {
         const invQty = this._inv(ticker).qty;
         const asNoBuy = !this._longOnlyFlat() && invQty <= 0;
         const room = asNoBuy
@@ -2634,6 +2837,7 @@ class MakerQuoter extends BaseSkill {
             }
           }
         }
+        } // touchOk.ok
       }
     }
 
@@ -2656,6 +2860,18 @@ class MakerQuoter extends BaseSkill {
       q.askGhost.queueAhead = result.queueAhead;
       if (result.fillQty > 0) {
         const fillPx = this._clampFillPrice(q.askGhost.price);
+        const touchOk = assertFillNotBetterThanTouch({
+          side: 'ask',
+          fillPx,
+          yesBid,
+          yesAsk,
+          viaTrade: true,
+          tradePrice: px,
+          ourPrice: q.askGhost.price,
+        });
+        if (!touchOk.ok) {
+          // skip
+        } else {
         const invQty = this._inv(ticker).qty;
         const asNoBuy = !this._longOnlyFlat() && invQty <= 0;
         const room = asNoBuy
@@ -2683,6 +2899,7 @@ class MakerQuoter extends BaseSkill {
             if (q.askGhost.remaining <= 0) q.askGhost = null;
           }
         }
+        } // touchOk.ok
       }
     }
 
@@ -3442,10 +3659,44 @@ class MakerQuoter extends BaseSkill {
     }
     const feeRate = this.context?.config?.KALSHI_TAKER_FEE_RATE ?? 0.07;
 
+    // Prefer a non-stale WS book when we have a recent timestamp; otherwise use
+    // the caller BBO (tests / quoteMarket pass the contemporaneous touch).
+    // Never invent a flatten price from a silent/stale book (root cause of
+    // paper flatten fills off the real touch).
+    const fresh = this._quotesWithDepth(ticker);
+    const lastBook = this._lastBookTs.get(ticker);
+    const wall = Date.now();
+    const silent = isBookSilenceStale(lastBook, wall, this.staleBookGapMs, {
+      missingIsStale: false,
+    });
+    const wsFresh = !silent && Number.isFinite(lastBook);
+    let bid = bestBid;
+    let ask = bestAsk;
+    if (wsFresh) {
+      if (Number.isFinite(fresh?.yesBid?.price)) bid = fresh.yesBid.price;
+      if (Number.isFinite(fresh?.yesAsk?.price)) ask = fresh.yesAsk.price;
+    } else if (silent) {
+      bid = null;
+      ask = null;
+    }
+
     if (inv.qty > 0) {
-      const px = Number(bestBid);
+      const px = Number(bid);
       if (!Number.isFinite(px) || px < MIN_TAPERED_PRICE) {
-        return { flattened: false, qty: inv.qty, reason: 'no_bid', pnl: 0 };
+        // No bid: settle residual at 0 (YES expires worthless for long)
+        const settled = this.settlePaper({
+          ticker,
+          settlementPrice: 0,
+          result: 'no',
+        });
+        await this.cancelQuotes(ticker);
+        return {
+          flattened: Boolean(settled?.settled),
+          qty: settled?.qty ?? inv.qty,
+          reason: 'no_bid_settle',
+          pnl: settled?.pnl || 0,
+          settled: true,
+        };
       }
       const qty = inv.qty;
       const fee = estimateTakerFeeDollars(px, qty, feeRate, 1);
@@ -3479,9 +3730,22 @@ class MakerQuoter extends BaseSkill {
     }
 
     // Short YES / long NO: cover at bestAsk via buy-YES (cash credits 1 - yesPx)
-    const px = Number(bestAsk);
+    const px = Number(ask);
     if (!Number.isFinite(px) || px > MAX_TAPERED_PRICE || px < MIN_TAPERED_PRICE) {
-      return { flattened: false, qty: inv.qty, reason: 'no_ask', pnl: 0 };
+      // No ask: settle residual at 1 (YES pays $1 → short loses full)
+      const settled = this.settlePaper({
+        ticker,
+        settlementPrice: 1,
+        result: 'yes',
+      });
+      await this.cancelQuotes(ticker);
+      return {
+        flattened: Boolean(settled?.settled),
+        qty: settled?.qty ?? inv.qty,
+        reason: 'no_ask_settle',
+        pnl: settled?.pnl || 0,
+        settled: true,
+      };
     }
     const absQ = Math.abs(inv.qty);
     const fee = estimateTakerFeeDollars(px, absQ, feeRate, 1);
@@ -5057,6 +5321,16 @@ class MakerQuoter extends BaseSkill {
       };
     }
 
+    // Wall-clock stale-book watchdog (root cause of stranded quotes / stale fills)
+    const freshness = await this._enforceBookFreshness(ticker, now);
+    if (freshness.stale && !this.dryRun) {
+      return {
+        quoted: false,
+        reason: 'stale_book_silence',
+        ageMs: freshness.ageMs,
+      };
+    }
+
     // Live: reconcile with exchange before sizing/placing
     let liveReconcile = null;
     if (!this.dryRun) {
@@ -5077,6 +5351,10 @@ class MakerQuoter extends BaseSkill {
       ticker,
       kalshi.getWs?.()?.getQuotes?.(ticker)
     );
+    const bookUpdatedAt = kalshi.getWs?.()?.getBookUpdatedAt?.(ticker)
+      ?? bookQuotes?.bookUpdatedAt
+      ?? this._lastBookTs.get(ticker)
+      ?? null;
     const invRow = this._inv(ticker);
     const inventory = this._liveInventory(ticker, state);
     if (!this.dryRun) invRow.qty = inventory;
@@ -5097,9 +5375,8 @@ class MakerQuoter extends BaseSkill {
       ? (closeTime - now) / 1000
       : Infinity;
 
-    // Active inventory stop-loss: cross the spread before the book pins.
-    // Only outside the hard flatten window (inside it, pre_close_flatten owns exits).
-    if (inventory !== 0 && secondsUntilClose > flattenSecs) {
+    // Active inventory stop-loss (live + paper), kept active through close
+    if (inventory !== 0) {
       const stopResult = await this._maybeInventoryStopLoss(ticker, {
         bestBid,
         bestAsk,
@@ -5516,11 +5793,55 @@ class MakerQuoter extends BaseSkill {
       const bidCool = this._sideWithinMinRequote(ticker, 'bid', now);
       const askCool = this._sideWithinMinRequote(ticker, 'ask', now);
       const bothSidesCool = (!existing.bidOrderId || bidCool) && (!existing.askOrderId || askCool);
+      const inExitUrgency = secondsUntilClose <= exitUrgencyStart;
+      // Live: price far-from-touch off a fresh REST book so our own resting
+      // orders cannot masquerade as the market touch (Jan 1 1045/exit bug).
+      // Throttle REST reads to protect write-path rate limits; always refresh
+      // inside exit urgency (still ≥500ms between REST calls per ticker).
+      let touchBid = bestBid;
+      let touchAsk = bestAsk;
+      let touchBookUpdatedAt = bookUpdatedAt;
+      if (liveClient?.fetchOrderbook) {
+        if (!this._lastTouchRestAt) this._lastTouchRestAt = new Map();
+        const lastRest = this._lastTouchRestAt.get(ticker) || 0;
+        const restGapMs = inExitUrgency ? 500 : 1000;
+        if (now - lastRest >= restGapMs) {
+          try {
+            const freshTouch = await this._fetchFreshBookBbo(ticker, {
+              bestBid, bestAsk,
+            });
+            this._lastTouchRestAt.set(ticker, now);
+            if (Number.isFinite(freshTouch.bestBid)) touchBid = freshTouch.bestBid;
+            if (Number.isFinite(freshTouch.bestAsk)) touchAsk = freshTouch.bestAsk;
+            if (Number.isFinite(freshTouch.bookUpdatedAt)) {
+              touchBookUpdatedAt = freshTouch.bookUpdatedAt;
+            }
+          } catch (_) { /* keep WS touch */ }
+        }
+      }
+      const farTouch = this._quoteFarFromTouch(existing, touchBid, touchAsk, {
+        force: inExitUrgency,
+      });
+      // Persist book age on the quote for diagnostics
+      existing.bookUpdatedAt = touchBookUpdatedAt;
+      existing.bookAgeMs = Number.isFinite(touchBookUpdatedAt)
+        ? (now - touchBookUpdatedAt)
+        : null;
+      if (farTouch.far) {
+        console.warn(
+          `[MakerQuoter] QUOTE_FAR_TOUCH ticker=${ticker} `
+          + `bidDist=${farTouch.bidDist?.toFixed?.(3) ?? 'n/a'} `
+          + `askDist=${farTouch.askDist?.toFixed?.(3) ?? 'n/a'} `
+          + `touch=${touchBid}/${touchAsk} quote=${existing.bid}/${existing.ask} `
+          + `bookAgeMs=${existing.bookAgeMs ?? 'n/a'} exitUrgency=${inExitUrgency}`
+        );
+      }
 
-      // After a fill: hold ALL quote writes for LIVE_POST_FILL_REQUOTE_MS.
+      // After a fill: hold ALL quote writes for LIVE_POST_FILL_REQUOTE_MS unless
+      // the resting quote is far from touch (stranded quotes must reprice).
       // Fill remaining drops look like sizeChanged / wantSz=0 (resting counts
-      // against room) and used to bypass min-requote → cancel/place every 0.5–1s.
-      if (postFillCool) {
+      // against room) and must not bypass this cooldown into cancel/place churn.
+      if (postFillCool && !farTouch.far) {
         existing.pFair = fair.probUp;
         existing.inventory = inventory;
         existing.closeTime = market.closeTime;
@@ -5532,12 +5853,13 @@ class MakerQuoter extends BaseSkill {
           reason: 'live_post_fill_cooldown',
           quotes,
           inventory,
+          bookUpdatedAt,
         };
       }
 
-      // Cap hit / side drop: cancel immediately (do not wait for interval)
-      if (mustDropOrShrink) {
-        // fall through to cancel/replace (or amend shrink)
+      // Cap hit / side drop / far-from-touch: cancel immediately
+      if (mustDropOrShrink || farTouch.far) {
+        // fall through to cancel/replace (or amend)
       } else if (bothSidesCool && !needBid && !needAsk && !sizeChanged) {
         existing.pFair = fair.probUp;
         existing.inventory = inventory;
@@ -5550,6 +5872,7 @@ class MakerQuoter extends BaseSkill {
           reason: 'live_min_requote',
           quotes,
           inventory,
+          bookUpdatedAt,
         };
       } else if (bidNear && askNear && !needBid && !needAsk && !sizeChanged) {
         existing.pFair = fair.probUp;
@@ -6301,6 +6624,7 @@ module.exports.DEFAULT_EXIT_URGENCY_START_SEC = DEFAULT_EXIT_URGENCY_START_SEC;
 module.exports.DEFAULT_INVENTORY_RAMP_DOWN_SEC = DEFAULT_INVENTORY_RAMP_DOWN_SEC;
 module.exports.DEFAULT_MAX_QUOTE_BOOK_SPREAD = DEFAULT_MAX_QUOTE_BOOK_SPREAD;
 module.exports.DEFAULT_STALE_BOOK_GAP_MS = DEFAULT_STALE_BOOK_GAP_MS;
+module.exports.DEFAULT_QUOTE_TOUCH_MAX_CENTS = DEFAULT_QUOTE_TOUCH_MAX_CENTS_CFG;
 module.exports.DEFAULT_ORDER_ACK_LATENCY_MS = DEFAULT_ORDER_ACK_LATENCY_MS;
 module.exports.DEFAULT_CANCEL_ACK_LATENCY_MS = DEFAULT_CANCEL_ACK_LATENCY_MS;
 module.exports.DEFAULT_CANCEL_AHEAD_FRACTION = DEFAULT_CANCEL_AHEAD_FRACTION;

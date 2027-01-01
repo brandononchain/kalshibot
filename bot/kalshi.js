@@ -226,6 +226,40 @@ class KalshiClient {
   }
 
   /**
+   * Fresh REST orderbook for a ticker (yes/no bids only; asks are reciprocal).
+   * GET /trade-api/v2/markets/{ticker}/orderbook
+   * @see https://docs.kalshi.com/api-reference/market/get-market-orderbook
+   * @returns {{ book, quotes, yesBid, yesAsk, fetchedAt }}
+   */
+  async fetchOrderbook(ticker, { depth = 10 } = {}) {
+    const { normalizeSnapshot, bboQuotes, executableQuotes } = require('../lib/kalshi-orderbook');
+    const q = new URLSearchParams();
+    const d = Number(depth);
+    if (Number.isFinite(d) && d > 0) q.set('depth', String(Math.min(100, Math.floor(d))));
+    const qs = q.toString();
+    const path = `/trade-api/v2/markets/${encodeURIComponent(ticker)}/orderbook${qs ? `?${qs}` : ''}`;
+    const resp = await this.get(path);
+    const raw = resp?.data || resp || {};
+    const book = normalizeSnapshot({
+      msg: {
+        market_ticker: ticker,
+        ...(raw.orderbook_fp || raw.orderbook || raw),
+      },
+    });
+    book.ticker = ticker;
+    const quotes = executableQuotes(book);
+    const bbo = bboQuotes(book);
+    return {
+      book,
+      quotes,
+      yesBid: bbo?.yesBid?.price ?? null,
+      yesAsk: bbo?.yesAsk?.price ?? null,
+      fetchedAt: Date.now(),
+      raw,
+    };
+  }
+
+  /**
    * Place an order via V2 /portfolio/events/orders.
    * Accepts either a raw V2 body or a legacy-style intent converted via buildCreateOrderV2.
    */
