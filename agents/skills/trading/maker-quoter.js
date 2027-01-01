@@ -77,6 +77,10 @@ const {
   positionIncreasingRoom,
   restingSameDirectionQty,
 } = require('../../../lib/live-position-cap');
+const {
+  LiveOrderSideRegistry,
+  bookSideFromIntent,
+} = require('../../../lib/live-order-side-registry');
 
 const TICK = 0.01;
 const DEFAULT_SUMMARY_LOG_MS = 30000;
@@ -323,6 +327,11 @@ class MakerQuoter extends BaseSkill {
     this._lastLiveFillAt = new Map();
     /** Pause quoting a ticker after resting-stack cleanup */
     this._liveTickerPausedUntil = new Map();
+    /**
+     * Per-ticker×side registry: resting / placing / amending / canceling.
+     * Hard invariant: ≤1 live order per side including in-flight writes.
+     */
+    this._sideRegistry = new LiveOrderSideRegistry();
     this.liveMinRequoteMs = LIVE_RATE_DEFAULTS.LIVE_MIN_REQUOTE_MS;
     this.livePostFillRequoteMs = LIVE_RATE_DEFAULTS.LIVE_POST_FILL_REQUOTE_MS;
     this.liveRequoteHysteresis = LIVE_RATE_DEFAULTS.LIVE_REQUOTE_HYSTERESIS;
@@ -1262,6 +1271,16 @@ class MakerQuoter extends BaseSkill {
       let order = null;
       let intent = null;
       let px;
+      const coverShort = qty < 0;
+      // Flatten always trades the YES book: sell YES to exit long, buy YES to
+      // cover short/NO. Log BBO so a 99¢ no-fill can be diagnosed (empty book vs wrong side).
+      console.log(
+        `[MakerQuoter] FLATTEN attempt ticker=${ticker} qty=${qty} `
+        + `side=${coverShort ? 'buy_yes' : 'sell_yes'} size=${size} `
+        + `bestBid=${Number.isFinite(bestBid) ? bestBid : 'n/a'} `
+        + `bestAsk=${Number.isFinite(bestAsk) ? bestAsk : 'n/a'} `
+        + `slip=${slip.toFixed(4)} tag=${tag} attempt=${st.attempts}/${maxAttempts}`
+      );
       if (qty > 0) {
         // Sell YES — aggressive floor so IOC stays marketable through the bid
         const raw = (Number.isFinite(bestBid) ? bestBid : 0.5) - slip;
@@ -1290,6 +1309,7 @@ class MakerQuoter extends BaseSkill {
           signalType: `maker_${tag}`,
           closeTime: this._inv(ticker).closeTime,
           postOnly: false,
+          bookSide: 'ask',
         });
       } else {
         // Buy YES to cover short — aggressive ceil so IOC crosses the ask
@@ -1319,8 +1339,18 @@ class MakerQuoter extends BaseSkill {
           signalType: `maker_${tag}`,
           closeTime: this._inv(ticker).closeTime,
           postOnly: false,
+          bookSide: 'bid',
         });
       }
+
+      const fillCount = extractFillCount(order);
+      const remCount = Number(order?.remainingCount ?? order?.remaining_count);
+      console.log(
+        `[MakerQuoter] FLATTEN placed ticker=${ticker} order=${order?.orderId || order?.order_id} `
+        + `wireSide=${intent?.side} wirePx=${intent?.price} postOnly=${intent?.post_only} `
+        + `tif=${intent?.time_in_force} fillCount=${fillCount} remaining=${remCount} `
+        + `status=${order?.status || '?'}`
+      );
 
       await this._sleep(250);
       recon = await this.reconcileTickerLive(ticker, { force: true });
@@ -1335,17 +1365,29 @@ class MakerQuoter extends BaseSkill {
       } else {
         const backoff = this.flattenBackoffMs * (2 ** Math.max(0, st.attempts - 1));
         st.nextAt = clock + Math.min(30_000, backoff);
+        const emptyBook = !Number.isFinite(bestBid) && !Number.isFinite(bestAsk);
+        const iocLikelyCanceled = fillCount <= 0 && (
+          String(order?.status || '').toLowerCase() === 'canceled'
+          || String(order?.status || '').toLowerCase() === 'cancelled'
+          || (Number.isFinite(remCount) && remCount <= 0)
+        );
         if (st.attempts >= maxAttempts) {
           st.exhausted = true;
           console.error(
             `[MakerQuoter] FLATTEN EXHAUSTED ticker=${ticker} attempts=${st.attempts} `
-            + `qty=${qty} reason=${reason} — stopping; will settle residual`
+            + `qty=${qty} reason=${reason} wireSide=${intent?.side} px=${intent?.price} `
+            + `bestBid=${Number.isFinite(bestBid) ? bestBid : 'n/a'} `
+            + `bestAsk=${Number.isFinite(bestAsk) ? bestAsk : 'n/a'} `
+            + `emptyBook=${emptyBook} iocCanceled=${iocLikelyCanceled} — stopping; will settle residual`
           );
         } else {
           console.warn(
             `[MakerQuoter] FLATTEN no-fill ticker=${ticker} qty=${qty} `
             + `attempt=${st.attempts}/${maxAttempts} backoffMs=${st.nextAt - clock} `
-            + `px=${intent?.price} tag=${tag}`
+            + `px=${intent?.price} wireSide=${intent?.side} tag=${tag} `
+            + `bestBid=${Number.isFinite(bestBid) ? bestBid : 'n/a'} `
+            + `bestAsk=${Number.isFinite(bestAsk) ? bestAsk : 'n/a'} `
+            + `emptyBook=${emptyBook} iocCanceled=${iocLikelyCanceled}`
           );
         }
       }
@@ -1679,6 +1721,12 @@ class MakerQuoter extends BaseSkill {
       pendingOrders: excludeActiveResting ? [] : (state?.pendingOrders || []),
       ticker,
     });
+    // Live: also count in-flight place/amend/cancel from the side registry so a
+    // ghost-clear cannot undercount and place a second same-direction order.
+    if (!this.dryRun && !excludeActiveResting && this._sideRegistry) {
+      const fromReg = this._sideRegistry.sameDirectionQty(ticker, direction);
+      resting = Math.max(resting, fromReg);
+    }
     // Place sizing applies per-order cap; fill matching uses only the hard |net| cap
     // so a resting 10-lot can still fill up to MAX_POSITION_SIZE.
     return positionIncreasingRoom({
@@ -1687,6 +1735,23 @@ class MakerQuoter extends BaseSkill {
       maxPositionSize: this._hardMaxContracts(),
       maxContractsPerOrder: excludeActiveResting ? null : this.maxContractsPerOrder,
     });
+  }
+
+  /**
+   * Resting + in-flight same-direction qty for cap checks (live only).
+   * Prefer max(local pending/quote, side registry) so neither undercounts.
+   */
+  _restingAndInFlightSameDir(ticker, direction) {
+    if (this.dryRun) return 0;
+    const state = this.context?.registry?.get?.('state-manager')?.botState;
+    const local = restingSameDirectionQty({
+      direction,
+      activeQuote: this.activeQuotes.get(ticker) || null,
+      pendingOrders: state?.pendingOrders || [],
+      ticker,
+    });
+    const fromReg = this._sideRegistry?.sameDirectionQty(ticker, direction) || 0;
+    return Math.max(local, fromReg);
   }
 
   /**
@@ -3603,8 +3668,23 @@ class MakerQuoter extends BaseSkill {
    * Apply a live maker fill into local inventory + activeQuotes remaining.
    * Called from OrderManager.onMakerFill (WS or REST).
    */
-  onLiveMakerFill({ pendingOrder, newFills, currentFills, source } = {}) {
+  onLiveMakerFill({ pendingOrder, newFills, currentFills, source, fillMeta } = {}) {
     if (!pendingOrder || !(newFills > 0)) return;
+    // Belt-and-suspenders: skip if this trade_id was already applied to maker inventory
+    const tradeKey = fillMeta?.tradeId || fillMeta?.trade_id || null;
+    if (tradeKey) {
+      if (!this._makerFillDedupe) {
+        const { FillDedupe } = require('../../../lib/live-maker-safety');
+        this._makerFillDedupe = new FillDedupe();
+      }
+      if (!this._makerFillDedupe.accept(`mq:${tradeKey}`)) {
+        console.warn(
+          `[MakerQuoter] duplicate maker fill ignored trade=${tradeKey} `
+          + `order=${pendingOrder.orderId} source=${source}`
+        );
+        return;
+      }
+    }
     const ticker = pendingOrder.ticker;
     const fillNow = Date.now();
     this._lastLiveFillAt.set(ticker, fillNow);
@@ -3768,6 +3848,75 @@ class MakerQuoter extends BaseSkill {
   }
 
   /**
+   * After amend 404/error: do NOT clear locally. Ask Kalshi for truth.
+   * @returns {{ resting: boolean, gone: boolean, order: object|null, openMatch: object|null }}
+   */
+  async _verifyLiveOrderStatus(client, {
+    orderId,
+    ticker,
+    bookSide = null,
+  } = {}) {
+    if (!client || !orderId) return { resting: false, gone: true, order: null, openMatch: null };
+    let order = null;
+    try {
+      order = await client.getOrder(orderId);
+    } catch (err) {
+      const status = err?.response?.status ?? err?.status;
+      if (status && status !== 404) {
+        console.warn(
+          `[MakerQuoter] getOrder failed ticker=${ticker} order=${orderId}: ${err.message}`
+        );
+      }
+      order = null;
+    }
+    const st = String(order?.status || '').toLowerCase();
+    if (order && (st === 'resting' || st === 'pending' || st === 'open')) {
+      return { resting: true, gone: false, order, openMatch: null };
+    }
+    // Cross-check open orders for this ticker (404 on GET can be shard/routing)
+    let openMatch = null;
+    if (client.fetchOpenOrders && ticker) {
+      try {
+        const open = await client.fetchOpenOrders({ ticker, limit: 50 });
+        openMatch = (open || []).find((o) => {
+          const oid = o.orderId || o.order_id;
+          if (oid === orderId) return true;
+          if (bookSide && String(o.bookSide || '').toLowerCase() === bookSide) {
+            const cid = String(o.clientOrderId || o.client_order_id || '');
+            return cid.startsWith('maker-');
+          }
+          return false;
+        }) || null;
+      } catch (_) { /* ignore */ }
+    }
+    if (openMatch) {
+      return {
+        resting: true,
+        gone: false,
+        order: openMatch,
+        openMatch,
+      };
+    }
+    if (order && (st === 'executed' || st === 'canceled' || st === 'cancelled')) {
+      return { resting: false, gone: true, order, openMatch: null };
+    }
+    // No GET body and not on open book → treat as gone
+    return { resting: false, gone: true, order, openMatch: null };
+  }
+
+  _harvestGoneOrder(orderId, kalshiOrder = null) {
+    const orderExecutor = this.context?.registry?.get?.('order-executor');
+    const om = orderExecutor?.orderManager;
+    if (om?.harvestOrderFills) {
+      try { om.harvestOrderFills(orderId, kalshiOrder, 'amend_verify'); } catch (_) { /* ignore */ }
+    }
+    const state = this.context?.registry?.get?.('state-manager')?.botState;
+    if (state?.pendingOrders) {
+      state.pendingOrders = state.pendingOrders.filter((p) => p.orderId !== orderId);
+    }
+  }
+
+  /**
    * Amend resting maker quotes in place (1 write per side) when price/size moves.
    * Falls back to cancel+place when amend unavailable or a side must be dropped/added.
    * On 404 (order gone), clear that side locally instead of a wasted cancel+place.
@@ -3806,6 +3955,54 @@ class MakerQuoter extends BaseSkill {
     let bidAmended = false;
     let askAmended = false;
     let clearedGoneSide = false;
+    let keptAfterVerify = false;
+
+    const applyGoneSide = (bookSide, verifiedOrder = null) => {
+      const orderId = bookSide === 'bid' ? existing.bidOrderId : existing.askOrderId;
+      if (orderId) this._harvestGoneOrder(orderId, verifiedOrder);
+      if (bookSide === 'bid') {
+        existing.bidOrderId = null;
+        existing.bid = null;
+        existing.bidRemaining = 0;
+        existing.bidSize = 0;
+      } else {
+        existing.askOrderId = null;
+        existing.ask = null;
+        existing.askRemaining = 0;
+        existing.askSize = 0;
+      }
+      this._sideRegistry?.clear(ticker, bookSide);
+      clearedGoneSide = true;
+    };
+
+    const keepTrackingSide = (bookSide, verified) => {
+      const o = verified?.openMatch || verified?.order;
+      const rem = Number(o?.remainingCount ?? o?.remaining_count)
+        || Number(existing[bookSide === 'bid' ? 'bidRemaining' : 'askRemaining'])
+        || 0;
+      const px = Number(o?.yesPrice ?? o?.price) || (
+        bookSide === 'bid' ? existing.bid : existing.ask
+      );
+      const oid = o?.orderId || o?.order_id
+        || (bookSide === 'bid' ? existing.bidOrderId : existing.askOrderId);
+      if (bookSide === 'bid') {
+        existing.bidOrderId = oid;
+        if (Number.isFinite(px)) existing.bid = px;
+        existing.bidRemaining = Math.max(0, rem);
+      } else {
+        existing.askOrderId = oid;
+        if (Number.isFinite(px)) existing.ask = px;
+        existing.askRemaining = Math.max(0, rem);
+      }
+      this._sideRegistry?.markResting(ticker, bookSide, {
+        orderId: oid,
+        clientOrderId: o?.clientOrderId || o?.client_order_id || null,
+        contracts: Math.max(rem, Number(o?.fillCount) || 0),
+        remaining: rem,
+        price: px,
+        now,
+      });
+    };
 
     const amendOne = async ({
       orderId,
@@ -3821,9 +4018,19 @@ class MakerQuoter extends BaseSkill {
     }) => {
       const remKey = bookSide === 'bid' ? 'bidRemaining' : 'askRemaining';
       const rem = Math.max(0, Number(existing[remKey]) || 0);
-      // Fully filled / zero remaining — do not call amend (wasted 404 write)
-      if (rem <= 0 || Math.floor(wantSz) <= 0) {
-        return { gone: true };
+      if (Math.floor(wantSz) <= 0) {
+        return { drop: true };
+      }
+      // Local rem=0 may be stale after a fill — verify before treating as gone
+      if (rem <= 0) {
+        const verified = await this._verifyLiveOrderStatus(client, {
+          orderId, ticker, bookSide,
+        });
+        if (verified.resting) {
+          keepTrackingSide(bookSide, verified);
+          return { kept: true, verified };
+        }
+        return { gone: true, verified };
       }
       const filled = Number(pending?.fillCount) || 0;
       const totalCount = filled + Math.floor(wantSz);
@@ -3834,6 +4041,7 @@ class MakerQuoter extends BaseSkill {
         && Math.abs(rem - Math.floor(wantSz)) < 1e-9;
       if (samePx && sameSz) return { skipped: true };
 
+      this._sideRegistry?.markAmending(ticker, bookSide, { orderId, now });
       try {
         // V2: side bid|ask on YES book; price is always YES dollars
         const amended = await client.amendOrder(orderId, {
@@ -3868,16 +4076,30 @@ class MakerQuoter extends BaseSkill {
           clientOrderId: newCid,
         });
         this._markLiveQuoteSide(ticker, bookSide, now);
+        this._sideRegistry?.markResting(ticker, bookSide, {
+          orderId,
+          clientOrderId: newCid,
+          contracts: totalCount,
+          remaining: Math.floor(wantSz),
+          price: Number(price),
+          now,
+        });
         return { amended: true, noOp: Boolean(amended?._amendNoOp) };
       } catch (err) {
         const status = err.status || err.response?.status;
-        if (status === 404) {
-          console.warn(
-            `[MakerQuoter] amend 404 ticker=${ticker} side=${bookSide} order=${orderId} — clearing gone side`
-          );
-          return { gone: true };
+        // Amend 404/error: NEVER clear locally without exchange confirmation
+        console.warn(
+          `[MakerQuoter] amend ${status || 'err'} ticker=${ticker} side=${bookSide} `
+          + `order=${orderId} — verifying with exchange (${err.message})`
+        );
+        const verified = await this._verifyLiveOrderStatus(client, {
+          orderId, ticker, bookSide,
+        });
+        if (verified.resting) {
+          keepTrackingSide(bookSide, verified);
+          return { kept: true, verified, amendError: err.message, status };
         }
-        throw err;
+        return { gone: true, verified, amendError: err.message, status };
       }
     };
 
@@ -3901,16 +4123,15 @@ class MakerQuoter extends BaseSkill {
             updatedCid: `maker-bid-${now}`,
           });
           if (out.gone) {
-            existing.bidOrderId = null;
-            existing.bid = null;
-            existing.bidRemaining = 0;
-            existing.bidSize = 0;
-            clearedGoneSide = true;
+            applyGoneSide('bid', out.verified?.order || null);
           } else if (out.amended) {
             existing.bid = quotes.bid;
             existing.bidRemaining = Math.floor(wantBidSz);
             existing.bidSize = Math.floor(wantBidSz);
             bidAmended = true;
+          } else if (out.kept) {
+            // still resting after verify — do not place a second bid
+            keptAfterVerify = true;
           }
         }
       }
@@ -3936,16 +4157,14 @@ class MakerQuoter extends BaseSkill {
             updatedCid: `maker-ask-${now}`,
           });
           if (out.gone) {
-            existing.askOrderId = null;
-            existing.ask = null;
-            existing.askRemaining = 0;
-            existing.askSize = 0;
-            clearedGoneSide = true;
+            applyGoneSide('ask', out.verified?.order || null);
           } else if (out.amended) {
             existing.ask = quotes.ask;
             existing.askRemaining = Math.floor(wantAskSz);
             existing.askSize = Math.floor(wantAskSz);
             askAmended = true;
+          } else if (out.kept) {
+            keptAfterVerify = true;
           }
         }
       }
@@ -3957,7 +4176,23 @@ class MakerQuoter extends BaseSkill {
     if (!bidAmended && !askAmended) {
       if (clearedGoneSide) {
         this.activeQuotes.set(ticker, existing);
-        return { ok: false, reason: 'amend_404_cleared', clearedGoneSide: true };
+        // Side confirmed gone after verify — allow place of missing side only
+        return { ok: false, reason: 'amend_gone_verified', clearedGoneSide: true };
+      }
+      // Kept resting after amend 404/error — MUST NOT cancel+place (would stack)
+      if (keptAfterVerify) {
+        this.activeQuotes.set(ticker, existing);
+        return {
+          ok: true,
+          result: {
+            quoted: true,
+            unchanged: true,
+            dryRun: false,
+            reason: 'amend_kept_resting',
+            quotes,
+            inventory,
+          },
+        };
       }
       return { ok: false, reason: 'nothing_amended' };
     }
@@ -3996,6 +4231,7 @@ class MakerQuoter extends BaseSkill {
     signalType,
     closeTime,
     postOnly = true,
+    bookSide = null,
   }) {
     const orderExecutor = this.context?.registry?.get?.('order-executor');
     const om = orderExecutor?.orderManager;
@@ -4031,6 +4267,20 @@ class MakerQuoter extends BaseSkill {
         ...pending,
         status: pending.orderStatus,
         mode: 'LIVE',
+      });
+    }
+    const bSide = bookSide || bookSideFromIntent({
+      action,
+      outcomeSide: side,
+      bookSide: intent?.side,
+    });
+    if (bSide === 'bid' || bSide === 'ask') {
+      this._sideRegistry?.markResting(ticker, bSide, {
+        orderId,
+        clientOrderId: pending.clientOrderId,
+        contracts,
+        remaining: contracts,
+        price: Number(priceDecimal),
       });
     }
     return pending;
@@ -4109,6 +4359,9 @@ class MakerQuoter extends BaseSkill {
       }
     };
 
+    if (q?.bidOrderId) this._sideRegistry?.markCanceling(ticker, 'bid', { orderId: q.bidOrderId });
+    if (q?.askOrderId) this._sideRegistry?.markCanceling(ticker, 'ask', { orderId: q.askOrderId });
+
     for (const orderId of ids) {
       try {
         await client.cancelOrder(orderId, { marketTicker: ticker });
@@ -4125,12 +4378,14 @@ class MakerQuoter extends BaseSkill {
           if (!o || st === 'canceled' || st === 'cancelled' || st === 'executed') {
             remaining.delete(orderId);
             markCanceled(orderId, st === 'executed' ? 'executed' : 'canceled', o);
+            this._sideRegistry?.clearOrderId(orderId);
           }
         } catch (err) {
           const code = err?.response?.status ?? err?.status;
           if (code === 404 || !code) {
             remaining.delete(orderId);
             markCanceled(orderId, 'canceled', null);
+            this._sideRegistry?.clearOrderId(orderId);
           }
         }
       }
@@ -4147,6 +4402,7 @@ class MakerQuoter extends BaseSkill {
             `[MakerQuoter] CANCEL UNCONFIRMED ticker=${ticker} stillResting=`
             + still.map((o) => o.orderId).join(',')
           );
+          // Keep canceling status — must not place until confirmed
           return {
             ok: false,
             reason: 'cancel_unconfirmed',
@@ -4154,7 +4410,10 @@ class MakerQuoter extends BaseSkill {
           };
         }
         // Open-orders says gone — mark any leftover ids canceled
-        for (const orderId of remaining) markCanceled(orderId, 'canceled');
+        for (const orderId of remaining) {
+          markCanceled(orderId, 'canceled');
+          this._sideRegistry?.clearOrderId(orderId);
+        }
         remaining.clear();
       } catch (err) {
         console.error(`[MakerQuoter] cancel confirm re-query failed: ${err.message}`);
@@ -4163,6 +4422,8 @@ class MakerQuoter extends BaseSkill {
     }
 
     this.activeQuotes.delete(ticker);
+    this._sideRegistry?.clear(ticker, 'bid');
+    this._sideRegistry?.clear(ticker, 'ask');
     if (this.tradingStore) {
       try { this.tradingStore.removePaperQuote(`paper-${ticker}`); } catch (_) { /* ignore */ }
     }
@@ -4238,39 +4499,93 @@ class MakerQuoter extends BaseSkill {
     const qtyMismatch = Math.abs(exchQty - localQty) > 1e-6;
     const restingStack = restingBySide.bid > 1 || restingBySide.ask > 1;
 
-    // Stacking is the dangerous case: cancel extras (keep one per side) and pause.
+    // Stacking is the dangerous case: cancel extras (keep closest to target),
+    // confirm cancels, then pause until clear.
     if (restingStack) {
       console.error(
         `[MakerQuoter] LIVE RECONCILE MISMATCH ticker=${ticker} `
         + `localQty=${localQty} exchQty=${exchQty} `
         + `restingBid=${restingBySide.bid} restingAsk=${restingBySide.ask}`
       );
+      const qTarget = this.activeQuotes.get(ticker) || {};
+      const pickClosest = (list, targetPx) => {
+        if (!list.length) return null;
+        if (!(Number.isFinite(targetPx))) return list[list.length - 1];
+        let best = list[0];
+        let bestDist = Math.abs((Number(best.yesPrice) || 0) - targetPx);
+        for (const o of list.slice(1)) {
+          const d = Math.abs((Number(o.yesPrice) || 0) - targetPx);
+          if (d + 1e-12 < bestDist) {
+            best = o;
+            bestDist = d;
+          }
+        }
+        return best;
+      };
       const cancelled = [];
+      const kept = { bid: null, ask: null };
       for (const book of ['bid', 'ask']) {
         const list = byBook[book];
-        if (list.length <= 1) continue;
-        // Keep the last (newest) resting order; cancel the rest.
-        const keep = list[list.length - 1];
+        if (!list.length) continue;
+        const targetPx = book === 'bid' ? qTarget.bid : qTarget.ask;
+        const keep = list.length === 1 ? list[0] : pickClosest(list, targetPx);
+        kept[book] = keep;
         for (const o of list) {
           if (o === keep) continue;
+          // Do NOT markCanceling on the side slot — that would displace the kept order.
+          this._sideRegistry?.noteExtraCancel(ticker, book, o.orderId);
           try {
             await client.cancelOrder(o.orderId, { marketTicker: ticker });
             cancelled.push(o.orderId);
           } catch (_) { /* ignore */ }
         }
+        // Re-assert kept order owns the side after canceling extras
+        this._sideRegistry?.markResting(ticker, book, {
+          orderId: keep.orderId,
+          clientOrderId: keep.clientOrderId || null,
+          contracts: Number(keep.remainingCount) || 0,
+          remaining: Number(keep.remainingCount) || 0,
+          price: keep.yesPrice ?? null,
+          now,
+        });
+      }
+      // Confirm extras are gone before allowing new places
+      const deadline = now + Math.max(500, Number(this.cancelAckTimeoutMs) || 3000);
+      const pendingCancel = new Set(cancelled);
+      while (pendingCancel.size && Date.now() < deadline) {
+        for (const orderId of [...pendingCancel]) {
+          try {
+            const o = await client.getOrder(orderId);
+            const st = String(o?.status || '').toLowerCase();
+            if (!o || st === 'canceled' || st === 'cancelled' || st === 'executed') {
+              pendingCancel.delete(orderId);
+              this._sideRegistry?.clearExtraCancel(orderId);
+            }
+          } catch (err) {
+            const code = err?.response?.status ?? err?.status;
+            if (code === 404 || !code) {
+              pendingCancel.delete(orderId);
+              this._sideRegistry?.clearExtraCancel(orderId);
+            }
+          }
+        }
+        if (pendingCancel.size) await this._sleep(100);
       }
       const pauseMs = this.liveTickerStackPauseMs || LIVE_RATE_DEFAULTS.LIVE_TICKER_STACK_PAUSE_MS;
-      this._liveTickerPausedUntil.set(ticker, now + pauseMs);
-      this._liveInventoryBlockedUntil = now + Math.max(this.liveReconcileMs, pauseMs);
-      // Sync activeQuotes to the kept singles when possible
-      const keptBid = byBook.bid.length ? byBook.bid[byBook.bid.length - 1] : null;
-      const keptAsk = byBook.ask.length ? byBook.ask[byBook.ask.length - 1] : null;
-      if (keptBid || keptAsk) {
+      // Pause until cancels confirmed; extend if still unconfirmed
+      const pauseUntil = pendingCancel.size
+        ? Date.now() + pauseMs
+        : Date.now() + Math.min(pauseMs, 1500);
+      this._liveTickerPausedUntil.set(ticker, pauseUntil);
+      this._liveInventoryBlockedUntil = Date.now() + Math.max(this.liveReconcileMs, pauseMs);
+      if (kept.bid || kept.ask) {
         const q = this.activeQuotes.get(ticker) || { ticker };
-        q.bidOrderId = keptBid?.orderId || null;
-        q.askOrderId = keptAsk?.orderId || null;
-        q.bid = keptBid?.yesPrice ?? q.bid ?? null;
-        q.ask = keptAsk?.yesPrice ?? q.ask ?? null;
+        q.bidOrderId = kept.bid?.orderId || null;
+        q.askOrderId = kept.ask?.orderId || null;
+        q.bid = kept.bid?.yesPrice ?? q.bid ?? null;
+        q.ask = kept.ask?.yesPrice ?? q.ask ?? null;
+        q.bidRemaining = Number(kept.bid?.remainingCount) || q.bidRemaining || 0;
+        q.askRemaining = Number(kept.ask?.remainingCount) || q.askRemaining || 0;
         this.activeQuotes.set(ticker, q);
       }
       const out = {
@@ -4281,6 +4596,7 @@ class MakerQuoter extends BaseSkill {
         exchQty,
         restingBySide,
         cancelledExtras: cancelled,
+        unconfirmedCancels: [...pendingCancel],
         blockAddInventory: true,
         pauseTicker: true,
       };
@@ -5202,8 +5518,17 @@ class MakerQuoter extends BaseSkill {
     try {
       if (orderExecutor.canSubmitLive()) {
         const stateForCaps = this.context.registry.get('state-manager')?.botState;
-        // Never more than one resting order per side (cancel confirmed above)
+        // Hard invariant: ≤1 live order per side (resting + in-flight + unconfirmed cancel)
         if (bidIntent && bidCount > 0) {
+          if (!this._sideRegistry.canPlace(ticker, 'bid')) {
+            const block = this._sideRegistry.blockReason(ticker, 'bid');
+            console.warn(
+              `[MakerQuoter] BLOCK place bid ticker=${ticker} — ${block?.reason} `
+              + `order=${block?.orderId || '?'}`
+            );
+            return { quoted: false, reason: 'side_busy', side: 'bid', block, shield };
+          }
+          const restingLong = this._restingAndInFlightSameDir(ticker, 'long');
           const cap = orderExecutor.enforceLiveOrderCaps?.({
             count: bidCount,
             priceDecimal: liveBid,
@@ -5212,11 +5537,22 @@ class MakerQuoter extends BaseSkill {
             outcomeSide: 'yes',
             ticker,
             currentPositionContracts: inventory,
+            restingSameDirection: restingLong,
           });
           if (cap?.blocked) {
             return { quoted: false, reason: cap.reason, shield, cap };
           }
-          bidOrder = await client.placeOrder(bidIntent);
+          this._sideRegistry.markPlacing(ticker, 'bid', {
+            clientOrderId: bidIntent.client_order_id,
+            contracts: bidCount,
+            price: liveBid,
+          });
+          try {
+            bidOrder = await client.placeOrder(bidIntent);
+          } catch (err) {
+            this._sideRegistry.clear(ticker, 'bid');
+            throw err;
+          }
           this._registerLiveMakerOrder({
             order: bidOrder,
             intent: bidIntent,
@@ -5227,10 +5563,33 @@ class MakerQuoter extends BaseSkill {
             contracts: bidCount,
             signalType: 'maker_bid',
             closeTime: market.closeTime,
+            bookSide: 'bid',
           });
         }
         if (askIntent && askCount > 0) {
+          if (!this._sideRegistry.canPlace(ticker, 'ask')) {
+            const block = this._sideRegistry.blockReason(ticker, 'ask');
+            console.warn(
+              `[MakerQuoter] BLOCK place ask ticker=${ticker} — ${block?.reason} `
+              + `order=${block?.orderId || '?'}`
+            );
+            // Best-effort cancel bid we may have just placed
+            if (bidOrder) {
+              try {
+                await client.cancelOrder(
+                  bidOrder.orderId || bidOrder.order_id,
+                  { marketTicker: ticker }
+                );
+                this._sideRegistry.clear(ticker, 'bid');
+              } catch (_) { /* ignore */ }
+            }
+            return { quoted: false, reason: 'side_busy', side: 'ask', block, shield };
+          }
           const askPx = askIsNoBid ? roundTick(1 - liveAsk, tick) : liveAsk;
+          // Ask that increases short |net| counts resting short; covering long does not
+          const restingShort = inventory <= 0
+            ? this._restingAndInFlightSameDir(ticker, 'short')
+            : 0;
           const cap = orderExecutor.enforceLiveOrderCaps?.({
             count: askCount,
             priceDecimal: askPx,
@@ -5239,6 +5598,7 @@ class MakerQuoter extends BaseSkill {
             outcomeSide: askIsNoBid ? 'no' : 'yes',
             ticker,
             currentPositionContracts: inventory,
+            restingSameDirection: restingShort,
           });
           if (cap?.blocked) {
             // Best-effort cancel bid we may have just placed
@@ -5248,11 +5608,22 @@ class MakerQuoter extends BaseSkill {
                   bidOrder.orderId || bidOrder.order_id,
                   { marketTicker: ticker }
                 );
+                this._sideRegistry.clear(ticker, 'bid');
               } catch (_) { /* ignore */ }
             }
             return { quoted: false, reason: cap.reason, shield, cap };
           }
-          askOrder = await client.placeOrder(askIntent);
+          this._sideRegistry.markPlacing(ticker, 'ask', {
+            clientOrderId: askIntent.client_order_id,
+            contracts: askCount,
+            price: askPx,
+          });
+          try {
+            askOrder = await client.placeOrder(askIntent);
+          } catch (err) {
+            this._sideRegistry.clear(ticker, 'ask');
+            throw err;
+          }
           this._registerLiveMakerOrder({
             order: askOrder,
             intent: askIntent,
@@ -5263,6 +5634,7 @@ class MakerQuoter extends BaseSkill {
             contracts: askCount,
             signalType: askIsNoBid ? 'maker_no_bid' : 'maker_ask',
             closeTime: market.closeTime,
+            bookSide: 'ask',
           });
         }
       } else {

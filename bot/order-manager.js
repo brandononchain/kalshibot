@@ -126,8 +126,10 @@ class OrderManager {
       fillCount = (pending.fillCount || 0) + (Number.isFinite(delta) ? delta : 0);
     }
     if (fillCount > (pending.fillCount || 0)) {
+      // Claim fillcount watermark so harvest/poll cannot re-apply the same fills
+      this.fillDedupe.accept(`fillcount:${pending.orderId}:${fillCount}`);
       this._processFill(pending, fillCount, 'ws', {
-        tradeId: key,
+        tradeId: key || `fillcount:${pending.orderId}:${fillCount}`,
         price: fill.yes_price_dollars ?? fill.price ?? fill.yes_price,
         count: fillCount - (pending.fillCount || 0),
       });
@@ -161,8 +163,20 @@ class OrderManager {
       return { harvested: false, reason: 'no_pending' };
     }
     const fills = extractFillCount(kalshiOrder);
-    if (fills > (pending.fillCount || 0)) {
-      this._processFill(pending, fills, source);
+    const prev = pending.fillCount || 0;
+    if (fills > prev) {
+      // Dedupe vs WS/REST: one stable key per cumulative fill_count watermark
+      const key = `fillcount:${orderId}:${fills}`;
+      if (!this.fillDedupe.accept(key)) {
+        // WS already applied this watermark — sync local counter only
+        pending.fillCount = Math.max(prev, fills);
+        return { harvested: false, reason: 'duplicate', fillCount: pending.fillCount };
+      }
+      // Also claim intermediate watermarks so a later poll cannot re-apply
+      for (let n = prev + 1; n < fills; n += 1) {
+        this.fillDedupe.accept(`fillcount:${orderId}:${n}`);
+      }
+      this._processFill(pending, fills, source, { tradeId: key });
       return { harvested: true, fillCount: fills };
     }
     return { harvested: false, fillCount: pending.fillCount || 0 };
@@ -265,7 +279,15 @@ class OrderManager {
     const status = kalshiOrder.status;
 
     if (currentFills > prevFills) {
-      this._processFill(pendingOrder, currentFills, 'poll');
+      const key = `fillcount:${pendingOrder.orderId}:${currentFills}`;
+      if (this.fillDedupe.accept(key)) {
+        for (let n = prevFills + 1; n < currentFills; n += 1) {
+          this.fillDedupe.accept(`fillcount:${pendingOrder.orderId}:${n}`);
+        }
+        this._processFill(pendingOrder, currentFills, 'poll', { tradeId: key });
+      } else {
+        pendingOrder.fillCount = Math.max(prevFills, currentFills);
+      }
     }
 
     if (status === 'executed' || status === 'canceled' || status === 'cancelled') {
