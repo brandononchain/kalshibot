@@ -64,6 +64,10 @@ const {
   liveExposureUsd,
   signedContractsFromPositions,
 } = require('../../../lib/live-maker-safety');
+const {
+  DEFAULTS: LIVE_RATE_DEFAULTS,
+  numConfig: liveNumConfig,
+} = require('../../../lib/live-rate-limit');
 
 const TICK = 0.01;
 const DEFAULT_SUMMARY_LOG_MS = 30000;
@@ -298,6 +302,17 @@ class MakerQuoter extends BaseSkill {
     this.liveReconcileMs = 5000;
     this.cancelAckTimeoutMs = 3000;
     this._killLatched = false;
+    /** Per-ticker single-flight for live place/cancel/reconcile */
+    this._quoteInFlight = new Map();
+    /** Coalesce flag: another tick arrived while in-flight */
+    this._quoteCoalesce = new Map();
+    /** Last successful live quote/replace ms per ticker */
+    this._lastLiveQuoteAt = new Map();
+    /** Pause quoting a ticker after resting-stack cleanup */
+    this._liveTickerPausedUntil = new Map();
+    this.liveMinRequoteMs = LIVE_RATE_DEFAULTS.LIVE_MIN_REQUOTE_MS;
+    this.liveRequoteHysteresis = LIVE_RATE_DEFAULTS.LIVE_REQUOTE_HYSTERESIS;
+    this.liveTickerStackPauseMs = LIVE_RATE_DEFAULTS.LIVE_TICKER_STACK_PAUSE_MS;
   }
 
   async initialize(context) {
@@ -542,6 +557,26 @@ class MakerQuoter extends BaseSkill {
     this.cancelAckTimeoutMs = Number.isFinite(cancelAck) && cancelAck > 0
       ? cancelAck
       : 3000;
+    this.liveMinRequoteMs = Math.max(
+      0,
+      liveNumConfig(context.config, 'LIVE_MIN_REQUOTE_MS', LIVE_RATE_DEFAULTS.LIVE_MIN_REQUOTE_MS)
+    );
+    this.liveRequoteHysteresis = Math.max(
+      TICK,
+      liveNumConfig(
+        context.config,
+        'LIVE_REQUOTE_HYSTERESIS',
+        LIVE_RATE_DEFAULTS.LIVE_REQUOTE_HYSTERESIS
+      )
+    );
+    this.liveTickerStackPauseMs = Math.max(
+      0,
+      liveNumConfig(
+        context.config,
+        'LIVE_TICKER_STACK_PAUSE_MS',
+        LIVE_RATE_DEFAULTS.LIVE_TICKER_STACK_PAUSE_MS
+      )
+    );
 
     // Ensure OrderManager can push live fills into maker inventory
     const om = context.registry?.get?.('order-executor')?.orderManager;
@@ -3307,17 +3342,71 @@ class MakerQuoter extends BaseSkill {
 
     // Count resting maker orders per side (bid=yes buy, ask=yes sell or no buy)
     const restingBySide = { bid: 0, ask: 0 };
+    const byBook = { bid: [], ask: [] };
     for (const o of makerOrders) {
       const side = String(o.outcomeSide || '').toLowerCase();
       const action = String(o.action || 'buy').toLowerCase();
-      if (action === 'buy' && side === 'yes') restingBySide.bid += 1;
-      else restingBySide.ask += 1;
+      const book = (action === 'buy' && side === 'yes')
+        ? 'bid'
+        : (String(o.bookSide || '').toLowerCase() === 'bid' ? 'bid' : 'ask');
+      restingBySide[book] += 1;
+      byBook[book].push(o);
     }
 
-    let mismatch = Math.abs(exchQty - localQty) > 1e-6;
-    if (restingBySide.bid > 1 || restingBySide.ask > 1) mismatch = true;
+    const qtyMismatch = Math.abs(exchQty - localQty) > 1e-6;
+    const restingStack = restingBySide.bid > 1 || restingBySide.ask > 1;
 
-    if (mismatch) {
+    // Stacking is the dangerous case: cancel extras (keep one per side) and pause.
+    if (restingStack) {
+      console.error(
+        `[MakerQuoter] LIVE RECONCILE MISMATCH ticker=${ticker} `
+        + `localQty=${localQty} exchQty=${exchQty} `
+        + `restingBid=${restingBySide.bid} restingAsk=${restingBySide.ask}`
+      );
+      const cancelled = [];
+      for (const book of ['bid', 'ask']) {
+        const list = byBook[book];
+        if (list.length <= 1) continue;
+        // Keep the last (newest) resting order; cancel the rest.
+        const keep = list[list.length - 1];
+        for (const o of list) {
+          if (o === keep) continue;
+          try {
+            await client.cancelOrder(o.orderId, { marketTicker: ticker });
+            cancelled.push(o.orderId);
+          } catch (_) { /* ignore */ }
+        }
+      }
+      const pauseMs = this.liveTickerStackPauseMs || LIVE_RATE_DEFAULTS.LIVE_TICKER_STACK_PAUSE_MS;
+      this._liveTickerPausedUntil.set(ticker, now + pauseMs);
+      this._liveInventoryBlockedUntil = now + Math.max(this.liveReconcileMs, pauseMs);
+      // Sync activeQuotes to the kept singles when possible
+      const keptBid = byBook.bid.length ? byBook.bid[byBook.bid.length - 1] : null;
+      const keptAsk = byBook.ask.length ? byBook.ask[byBook.ask.length - 1] : null;
+      if (keptBid || keptAsk) {
+        const q = this.activeQuotes.get(ticker) || { ticker };
+        q.bidOrderId = keptBid?.orderId || null;
+        q.askOrderId = keptAsk?.orderId || null;
+        q.bid = keptBid?.yesPrice ?? q.bid ?? null;
+        q.ask = keptAsk?.yesPrice ?? q.ask ?? null;
+        this.activeQuotes.set(ticker, q);
+      }
+      const out = {
+        ok: false,
+        mismatch: true,
+        reason: 'resting_stack',
+        localQty,
+        exchQty,
+        restingBySide,
+        cancelledExtras: cancelled,
+        blockAddInventory: true,
+        pauseTicker: true,
+      };
+      this._lastLiveReconcile.set(ticker, out);
+      return out;
+    }
+
+    if (qtyMismatch) {
       console.error(
         `[MakerQuoter] LIVE RECONCILE MISMATCH ticker=${ticker} `
         + `localQty=${localQty} exchQty=${exchQty} `
@@ -3365,20 +3454,11 @@ class MakerQuoter extends BaseSkill {
       );
       this._inv(ticker).qty = exchQty;
 
-      // If multiple resting per side, cancel extras (keep newest)
-      if (restingBySide.bid > 1 || restingBySide.ask > 1) {
-        for (const o of makerOrders) {
-          try {
-            await client.cancelOrder(o.orderId, { marketTicker: ticker });
-          } catch (_) { /* ignore */ }
-        }
-        this.activeQuotes.delete(ticker);
-      }
-
       this._liveInventoryBlockedUntil = now + this.liveReconcileMs;
       const out = {
         ok: false,
         mismatch: true,
+        reason: 'qty_mismatch',
         localQty,
         exchQty,
         restingBySide,
@@ -3405,7 +3485,33 @@ class MakerQuoter extends BaseSkill {
     return out;
   }
 
-  async quoteMarket({ ticker }) {
+  /**
+   * Public entry: per-ticker single-flight. While place/cancel/reconcile is in
+   * flight, later ticks coalesce into one follow-up run (never pile concurrent
+   * live writes for the same market).
+   */
+  async quoteMarket(args = {}) {
+    const ticker = args?.ticker;
+    if (!this.enabled || !ticker) return { quoted: false };
+    if (this._quoteInFlight.get(ticker)) {
+      this._quoteCoalesce.set(ticker, true);
+      return { quoted: false, reason: 'in_flight' };
+    }
+    this._quoteInFlight.set(ticker, true);
+    try {
+      let result;
+      do {
+        this._quoteCoalesce.set(ticker, false);
+        result = await this._quoteMarketOnce(args);
+      } while (this._quoteCoalesce.get(ticker));
+      return result;
+    } finally {
+      this._quoteInFlight.delete(ticker);
+      this._quoteCoalesce.delete(ticker);
+    }
+  }
+
+  async _quoteMarketOnce({ ticker }) {
     if (!this.enabled || !ticker) return { quoted: false };
     const now = Date.now();
     const kill = this._checkLiveKill();
@@ -3425,6 +3531,26 @@ class MakerQuoter extends BaseSkill {
 
     const state = this.context.registry.get('state-manager').botState;
     const kalshi = this.context.registry.get('kalshi-market-data');
+    const liveClient = !this.dryRun ? kalshi?.getClient?.() : null;
+
+    // Global 429 circuit — pause all live quoting while open
+    if (!this.dryRun && liveClient?.writeCircuit?.isOpen?.()) {
+      return {
+        quoted: false,
+        reason: 'live_429_circuit',
+        remainingMs: liveClient.writeCircuit.remainingMs(),
+      };
+    }
+
+    // Per-ticker pause after resting-stack cleanup
+    const pausedUntil = this._liveTickerPausedUntil.get(ticker) || 0;
+    if (!this.dryRun && now < pausedUntil) {
+      return {
+        quoted: false,
+        reason: 'ticker_paused_stack',
+        remainingMs: pausedUntil - now,
+      };
+    }
 
     // Live: reconcile with exchange before sizing/placing
     let liveReconcile = null;
@@ -3432,6 +3558,13 @@ class MakerQuoter extends BaseSkill {
       liveReconcile = await this.reconcileTickerLive(ticker, { now });
       if (liveReconcile?.ok === false && liveReconcile?.reason === 'fetch_failed') {
         return { quoted: false, reason: 'live_reconcile_failed', liveReconcile };
+      }
+      if (liveReconcile?.pauseTicker || liveReconcile?.reason === 'resting_stack') {
+        return {
+          quoted: false,
+          reason: 'resting_stack',
+          liveReconcile,
+        };
       }
     }
 
@@ -3822,6 +3955,52 @@ class MakerQuoter extends BaseSkill {
       };
     }
 
+    // LIVE: min re-quote interval + price hysteresis — do not cancel/replace
+    // unless the interval elapsed AND target price moved ≥ hysteresis (1¢)
+    // or a missing side needs to be (re)placed.
+    if (!this.dryRun && existing && (existing.bidOrderId || existing.askOrderId)) {
+      const lastQ = this._lastLiveQuoteAt.get(ticker) || 0;
+      const withinMinInterval = this.liveMinRequoteMs > 0
+        && (now - lastQ) < this.liveMinRequoteMs;
+      const hyst = this.liveRequoteHysteresis || TICK;
+      const bidNear = (quotes.bid == null && existing.bid == null)
+        || (quotes.bid != null && existing.bid != null
+          && Math.abs(quotes.bid - existing.bid) + 1e-12 < hyst);
+      const askNear = (quotes.ask == null && existing.ask == null)
+        || (quotes.ask != null && existing.ask != null
+          && Math.abs(quotes.ask - existing.ask) + 1e-12 < hyst);
+      const needBid = quotes.bid != null && !existing.bidOrderId;
+      const needAsk = quotes.ask != null && !existing.askOrderId;
+      if (withinMinInterval && !needBid && !needAsk) {
+        existing.pFair = fair.probUp;
+        existing.inventory = inventory;
+        existing.closeTime = market.closeTime;
+        existing.updatedAt = now;
+        return {
+          quoted: true,
+          unchanged: true,
+          dryRun: false,
+          reason: 'live_min_requote',
+          quotes,
+          inventory,
+        };
+      }
+      if (bidNear && askNear && !needBid && !needAsk) {
+        existing.pFair = fair.probUp;
+        existing.inventory = inventory;
+        existing.closeTime = market.closeTime;
+        existing.updatedAt = now;
+        return {
+          quoted: true,
+          unchanged: true,
+          dryRun: false,
+          reason: 'live_hysteresis',
+          quotes,
+          inventory,
+        };
+      }
+    }
+
     // Price moved ≥1 tick on at least one side — cancel/repost only moved sides in paper
     if (this.dryRun && existing) {
       let changed = false;
@@ -4127,6 +4306,7 @@ class MakerQuoter extends BaseSkill {
       this.activeQuotes.set(ticker, quoteState);
       this.metrics.quotesPlaced += 1;
       this.metrics.lastChangeAt = Date.now();
+      if (!this.dryRun) this._lastLiveQuoteAt.set(ticker, placedAt);
 
       if (this.dryRun && this.tradingStore) {
         this.tradingStore.savePaperQuote(quoteState);

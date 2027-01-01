@@ -15,6 +15,10 @@ const {
   formatFixedPointCount,
 } = require('../lib/kalshi-v2');
 const { withBackoff } = require('../lib/http-backoff');
+const {
+  createLiveWriteLimiter,
+  isRateLimitStatus,
+} = require('../lib/live-rate-limit');
 
 const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
 const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16 });
@@ -27,6 +31,15 @@ class KalshiClient {
     this.baseUrl = config.KALSHI_API_BASE || 'https://api.elections.kalshi.com';
     this.readBaseUrl = config.KALSHI_READ_API_BASE || this.baseUrl;
     this.maxRetries = config.KALSHI_HTTP_MAX_RETRIES ?? 5;
+    const limiter = createLiveWriteLimiter(config || {});
+    this._writeBucket = limiter.bucket;
+    this.writeCircuit = limiter.circuit;
+    this.writeMaxRetries = limiter.writeMaxRetries;
+    /** @type {number} concurrent in-flight write calls (for tests / metrics) */
+    this._inflightWrites = 0;
+    this._peakInflightWrites = 0;
+    this._writeAttempts = 0;
+    this._writeRetries = 0;
     this._http = axios.create({
       httpAgent,
       httpsAgent,
@@ -75,25 +88,86 @@ class KalshiClient {
     };
   }
 
-  async _request(method, apiPath, { body, baseUrl, timeout = 8000 } = {}) {
+  async _rawRequest(method, apiPath, { body, baseUrl, timeout = 8000 } = {}) {
     const urlBase = baseUrl || this.baseUrl;
-    return withBackoff(async () => {
-      const auth = this.generateAuth(method, apiPath);
-      const url = `${urlBase}${apiPath}`;
-      const opts = { ...auth, timeout, httpAgent, httpsAgent };
-      if (method === 'GET') {
-        return this._http.get(url, opts);
+    const auth = this.generateAuth(method, apiPath);
+    const url = `${urlBase}${apiPath}`;
+    const opts = { ...auth, timeout, httpAgent, httpsAgent };
+    if (method === 'GET') {
+      return this._http.get(url, opts);
+    }
+    if (method === 'POST') {
+      return this._http.post(url, body, opts);
+    }
+    if (method === 'DELETE') {
+      return this._http.delete(url, { ...opts, data: body });
+    }
+    throw new Error(`Unsupported method: ${method}`);
+  }
+
+  /**
+   * HTTP wrapper. GETs may retry 429s with backoff.
+   * Writes (POST/DELETE) are token-bucket paced, trip a circuit on repeated
+   * 429s, and do NOT blindly retry (POST place risks duplicate orders unless
+   * the same client_order_id is reused and writeMaxRetries > 0).
+   */
+  async _request(method, apiPath, {
+    body,
+    baseUrl,
+    timeout = 8000,
+    idempotent = false,
+  } = {}) {
+    const isWrite = method === 'POST' || method === 'DELETE';
+    if (isWrite) {
+      if (this.writeCircuit?.isOpen?.()) {
+        const err = new Error(
+          `Kalshi write circuit open — pausing ${this.writeCircuit.remainingMs()}ms after repeated 429s`
+        );
+        err.status = 429;
+        err.code = 'LIVE_WRITE_CIRCUIT_OPEN';
+        throw err;
       }
-      if (method === 'POST') {
-        return this._http.post(url, body, opts);
+      await this._writeBucket.acquire();
+    }
+
+    const maxRetries = isWrite
+      ? (idempotent ? Math.max(0, this.writeMaxRetries) : 0)
+      : this.maxRetries;
+
+    const runOnce = async () => {
+      if (isWrite) {
+        this._inflightWrites += 1;
+        this._writeAttempts += 1;
+        this._peakInflightWrites = Math.max(this._peakInflightWrites, this._inflightWrites);
       }
-      if (method === 'DELETE') {
-        return this._http.delete(url, { ...opts, data: body });
+      try {
+        const resp = await this._rawRequest(method, apiPath, { body, baseUrl, timeout });
+        if (isWrite) this.writeCircuit?.recordSuccess?.();
+        return resp;
+      } catch (err) {
+        if (isWrite && isRateLimitStatus(err)) {
+          const trip = this.writeCircuit?.record429?.() || {};
+          if (trip.tripped) {
+            console.error(
+              `[Kalshi] LIVE 429 circuit OPEN for ${this.writeCircuit.pauseMs}ms `
+              + `(${method} ${apiPath})`
+            );
+          }
+        }
+        throw err;
+      } finally {
+        if (isWrite) this._inflightWrites = Math.max(0, this._inflightWrites - 1);
       }
-      throw new Error(`Unsupported method: ${method}`);
-    }, {
-      maxRetries: this.maxRetries,
+    };
+
+    if (maxRetries <= 0) {
+      return runOnce();
+    }
+
+    return withBackoff(runOnce, {
+      maxRetries,
       onRetry: ({ attempt, delay }) => {
+        if (isWrite) this._writeRetries += 1;
         console.warn(`[Kalshi] HTTP 429 — retry ${attempt} after ${delay}ms (${method} ${apiPath})`);
       },
     });
@@ -172,7 +246,13 @@ class KalshiClient {
         expirationTime: orderData.expiration_time || orderData.expirationTime,
       });
 
-    const resp = await this.post('/trade-api/v2/portfolio/events/orders', body);
+    // Only allow 429 retries when a stable client_order_id makes the POST idempotent.
+    const idempotent = Boolean(body.client_order_id);
+    const resp = await this._request(
+      'POST',
+      '/trade-api/v2/portfolio/events/orders',
+      { body, idempotent }
+    );
     const order = resp.data.order || resp.data;
     return normalizeOrder(order) || order;
   }
