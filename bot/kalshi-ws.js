@@ -82,10 +82,18 @@ class KalshiWebSocket extends EventEmitter {
     return this._books.get(ticker) || null;
   }
 
+  /** Wall-clock ms of last accepted snapshot/delta for ticker (null if none). */
+  getBookUpdatedAt(ticker) {
+    const state = this._books.get(ticker);
+    return state?.updatedAt ?? null;
+  }
+
   getQuotes(ticker) {
     const state = this._books.get(ticker);
     if (!state?.valid) return null;
-    return bboQuotes(state.book);
+    const q = bboQuotes(state.book);
+    if (q) q.bookUpdatedAt = state.updatedAt ?? null;
+    return q;
   }
 
   isHealthy() {
@@ -291,12 +299,16 @@ class KalshiWebSocket extends EventEmitter {
       if (!ticker) return;
       const sid = message.sid;
       const seq = message.seq;
-      this._books.set(ticker, { book, sid, valid: true });
+      const updatedAt = Date.now();
+      this._books.set(ticker, { book, sid, valid: true, updatedAt });
       if (Number.isInteger(sid) && Number.isInteger(seq)) {
         this._lastSeqBySid.set(sid, seq);
       }
       const quotes = bboQuotes(book);
-      this.emit('orderbook', { ticker, book, quotes, source: 'snapshot' });
+      if (quotes) quotes.bookUpdatedAt = updatedAt;
+      this.emit('orderbook', {
+        ticker, book, quotes, source: 'snapshot', ts: updatedAt,
+      });
     } catch (err) {
       console.error('[KalshiWS] Snapshot error:', err.message);
     }
@@ -326,12 +338,16 @@ class KalshiWebSocket extends EventEmitter {
       if (Number.isInteger(sid) && Number.isInteger(seq)) {
         this._lastSeqBySid.set(sid, seq);
       }
+      const updatedAt = Date.now();
+      state.updatedAt = updatedAt;
       const quotes = bboQuotes(state.book);
+      if (quotes) quotes.bookUpdatedAt = updatedAt;
       this.emit('orderbook', {
         ticker,
         book: state.book,
         quotes,
         source: 'delta',
+        ts: updatedAt,
       });
     } catch (err) {
       console.error('[KalshiWS] Delta error:', err.message);
