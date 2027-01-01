@@ -283,11 +283,16 @@ class RiskManager extends BaseSkill {
   getDailyLossStatus({ unrealizedPnL = 0 } = {}) {
     if (this.dailyGuard) {
       const st = this.dailyGuard.getStatus({ unrealizedPnL });
+      const day = st.day || this.dailyGuard.riskDay();
+      const flattenPending = Boolean(this.dailyGuard.flattenRequested)
+        && this.dailyGuard.flattenDoneDay !== day;
       return {
         ...st,
         halted: this.halted,
         haltReason: this.haltReason,
-        shouldFlatten: Boolean(this.dailyGuard.flattenRequested) || st.tripped,
+        shouldFlatten: flattenPending || (st.tripped && this.dailyGuard.flattenDoneDay !== day),
+        pausedUntil: st.pausedUntil ?? null,
+        tripAt: st.tripAt ?? st.lastTrip?.at ?? null,
       };
     }
     return {
