@@ -2,25 +2,27 @@
 'use strict';
 
 /**
- * Repair settlements + risk_daily using exchange-truth cash-flow accounting.
+ * Repair settlements + risk_daily using exchange-truth accounting.
  *
- * Kalshi yes_total_cost / no_total_cost are lifetime turnover; revenue only pays
- * contracts held at settlement. PnL = Σ(fill cash flows) + revenue − fees.
- * Daily risk_daily.realized_pnl is set to the equity-aware day total (open
- * inventory marked at cost contributes 0, matching balance+cost − midnight).
+ * Day total prefers balance/equity delta when start equity is known:
+ *   dayPnL = endEquity − startEquity
+ * SOD sources (never overwrite persisted): persisted → START_EQUITY /
+ * REPAIR_START_EQUITY → fill reconstruction (last resort, loud log).
+ *
+ * Per-market PnL uses fill cash flows with purchased_side / bot_orders hints
+ * (maker_ask vs maker_no_bid) plus YES+NO auto-net credits ($1/pair) and
+ * settlement revenue − fees. Do NOT use revenue − yes/no_total_cost.
  *
  * Usage:
  *   node scripts/repair-settlements-risk-daily.js --db data/bot.db --day 2027-01-01 --dry-run
- *   node scripts/repair-settlements-risk-daily.js --db data/bot.db --day 2027-01-01 --live
- *   node scripts/repair-settlements-risk-daily.js --db data/bot.db --day 2027-01-01 --live --apply
- *
- * --dry-run (default): print per-market PnL + day total; do not write.
- * --apply: delete bogus/legacy settle rows for the day, rewrite settlements + risk_daily.
- * --live: fetch Kalshi fills + settlements (needs credentials).
+ *   START_EQUITY=123.06 node scripts/repair-settlements-risk-daily.js \
+ *     --db data/bot.db --day 2027-01-01 --live --end-equity 124.26 --dry-run
+ *   ... --apply
  *
  * Sources:
  *   https://docs.kalshi.com/api-reference/portfolio/get-settlements
  *   https://docs.kalshi.com/api-reference/portfolio/get-fills
+ *   https://docs.kalshi.com/websockets/user-fills
  */
 
 const fs = require('fs');
@@ -33,6 +35,11 @@ const {
   dayBoundsMs,
   dayEquityAwareMarketPnL,
   dayCashFlowByMarket,
+  buildOrderHintMap,
+  resolveStartEquity,
+  readEnvStartEquity,
+  equityDailyPnL,
+  computeEquity,
 } = require('../lib/cash-flow-pnl');
 
 function parseArgs(argv) {
@@ -45,6 +52,9 @@ function parseArgs(argv) {
     apply: false,
     fillsJson: null,
     settlementsJson: null,
+    startEquity: null,
+    endEquity: null,
+    endBalance: null,
     dailyLossLimit: Number(process.env.DAILY_LOSS_LIMIT) || 15,
   };
   for (let i = 2; i < argv.length; i += 1) {
@@ -60,6 +70,9 @@ function parseArgs(argv) {
     }
     else if (a === '--fills-json') out.fillsJson = argv[++i];
     else if (a === '--settlements-json') out.settlementsJson = argv[++i];
+    else if (a === '--start-equity') out.startEquity = Number(argv[++i]);
+    else if (a === '--end-equity') out.endEquity = Number(argv[++i]);
+    else if (a === '--end-balance') out.endBalance = Number(argv[++i]);
     else if (a === '--daily-loss-limit') out.dailyLossLimit = Number(argv[++i]);
   }
   return out;
@@ -70,8 +83,6 @@ function isSuspectSettlement(row) {
   if (!id.startsWith('settle-')) return false;
   const filled = Number(row.filled) || 0;
   const pnl = Number(row.pnl) || 0;
-  // Cents-as-dollars typically yields |pnl| ≫ contracts (e.g. 800 vs 8)
-  // Also flag turnover-style losses (|pnl| ≈ total_cost with tiny/zero payout)
   return Math.abs(pnl) > Math.max(25, filled * 2 + 1);
 }
 
@@ -87,9 +98,6 @@ function isLegacySettleId(orderId) {
   return /^settle-.+-(yes|no)$/.test(String(orderId || ''));
 }
 
-/**
- * Recompute risk_daily from equity-aware cash-flow markets (not settlements table alone).
- */
 function recomputeRiskDailyFromMarkets(store, day, {
   markets = [],
   totalEquityPnl = 0,
@@ -108,6 +116,7 @@ function recomputeRiskDailyFromMarkets(store, day, {
       ? 'daily_loss_stop'
       : (existing.halt_reason || null),
     trip_at: existing.trip_at ?? null,
+    // Preserve existing SOD unless explicitly provided
     start_equity: startEquity != null ? startEquity : (existing.start_equity ?? null),
     display_realized_pnl: existing.display_realized_pnl ?? 0,
   };
@@ -115,7 +124,7 @@ function recomputeRiskDailyFromMarkets(store, day, {
   return { realized, markets: markets.length, next };
 }
 
-/** @deprecated settlements-only rebuild — kept for old tests, prefer cash-flow */
+/** @deprecated settlements-only rebuild — kept for old tests */
 function recomputeRiskDaily(store, day, { dryRun = false, tz = 'America/Chicago' } = {}) {
   const timeZone = store._repairTz || tz;
   let realized = 0;
@@ -142,9 +151,19 @@ function computeDayRepair({
   settlements = [],
   day,
   tz = 'America/Chicago',
+  orderHintsByOrderId = null,
+  startEquity = null,
+  endEquity = null,
+  persistedStartEquity = null,
+  envStartEquity = null,
 } = {}) {
   const { startMs, endMs } = dayBoundsMs(day, tz);
-  const normFills = fills.map((f) => (f.cashFlow != null ? f : normalizeFill(f))).filter(Boolean);
+  const hintMap = orderHintsByOrderId || buildOrderHintMap();
+  const normFills = fills.map((f) => {
+    if (f.cashFlow != null && f.intentSource) return f;
+    const hint = hintMap.get(String(f.order_id || f.orderId || ''));
+    return normalizeFill(f, hint);
+  }).filter(Boolean);
   const normSettles = settlements.map((s) => (
     s?.settlementCashIn != null || s?.traded != null
       ? s
@@ -156,13 +175,36 @@ function computeDayRepair({
     settlements: normSettles,
     startMs,
     endMs,
+    orderHintsByOrderId: hintMap,
   });
   const raw = dayCashFlowByMarket({
     fills: normFills,
     settlements: normSettles,
     startMs,
     endMs,
+    orderHintsByOrderId: hintMap,
   });
+
+  const sod = resolveStartEquity({
+    persistedStartEquity,
+    envStartEquity: startEquity ?? envStartEquity ?? readEnvStartEquity(),
+    equityNow: endEquity,
+    cashNow: endEquity,
+    fills: normFills,
+    settlements: normSettles,
+    dayKey: day,
+    timeZone: tz,
+    orderHintsByOrderId: hintMap,
+  });
+
+  let balanceDayPnl = null;
+  if (Number.isFinite(Number(endEquity)) && Number.isFinite(Number(sod.startEquity))) {
+    balanceDayPnl = equityDailyPnL({
+      equityNow: Number(endEquity),
+      startOfDayEquity: Number(sod.startEquity),
+    });
+  }
+
   return {
     startMs,
     endMs,
@@ -170,34 +212,46 @@ function computeDayRepair({
     totalEquityPnl: equityAware.totalEquityPnl,
     totalCashFlowPnl: equityAware.totalCashFlowPnl,
     rawTotalPnl: raw.totalPnl,
+    ambiguousFills: equityAware.ambiguousFills || raw.ambiguousFills || 0,
+    startEquity: sod.startEquity,
+    sodSource: sod.source,
+    balanceDayPnl,
+    // Prefer balance delta for the day total when SOD+end are known
+    dayTotal: balanceDayPnl != null ? balanceDayPnl : equityAware.totalEquityPnl,
   };
 }
 
 function printDryRun(report, day) {
-  console.log(`\n=== dry-run cash-flow repair day=${day} ===`);
+  console.log(`\n=== dry-run repair day=${day} sodSource=${report.sodSource} ===`);
   for (const m of report.markets) {
     const legacy = m.legacyTurnoverPnl;
     console.log(
       `  ${m.ticker}`
-      + ` equityPnL=${m.equityPnl.toFixed(4)}`
+      + ` pnl=${m.equityPnl.toFixed(4)}`
       + ` cashFlow=${m.pnl.toFixed(4)}`
       + ` fillCash=${m.fillCash.toFixed(4)}`
+      + ` netting=${(m.nettingCash || 0).toFixed(4)}`
       + ` settleCash=${m.settleCash.toFixed(4)}`
-      + ` revenue=${m.revenue.toFixed(4)}`
-      + ` fees=${((m.fillFees || 0) + (m.settlementFees || 0)).toFixed(4)}`
+      + (m.ambiguousCount ? ` ambiguousFills=${m.ambiguousCount}` : '')
       + (legacy != null ? ` legacyTurnover=${Number(legacy).toFixed(4)}` : '')
-      + (m.openCost ? ` openCost=${m.openCost.toFixed(4)}` : '')
     );
   }
   console.log(
-    `DAY TOTAL equityPnL=${report.totalEquityPnl.toFixed(4)} `
-    + `cashFlow=${report.totalCashFlowPnl.toFixed(4)}`
+    `DAY TOTAL dayTotal=${Number(report.dayTotal).toFixed(4)}`
+    + (report.balanceDayPnl != null
+      ? ` balanceDelta=${report.balanceDayPnl.toFixed(4)}`
+      : '')
+    + ` fillEquityPnl=${Number(report.totalEquityPnl).toFixed(4)}`
+    + ` startEquity=${Number(report.startEquity).toFixed(4)}`
+    + ` sodSource=${report.sodSource}`
+    + (report.ambiguousFills ? ` ambiguousFills=${report.ambiguousFills}` : '')
   );
 }
 
 async function loadExchangeData(opts) {
   let fills = [];
   let settlements = [];
+  let liveBalance = null;
 
   if (opts.fillsJson) {
     fills = JSON.parse(fs.readFileSync(opts.fillsJson, 'utf8'));
@@ -216,15 +270,17 @@ async function loadExchangeData(opts) {
       LIVE_REST_WRITE_RATE_PER_SEC: 4,
       LIVE_REST_WRITE_BURST: 6,
     });
-    const [fr, sr] = await Promise.all([
+    const [fr, sr, bal] = await Promise.all([
       client.fetchFills({ limit: 200 }),
       client.fetchSettlements({ limit: 200 }),
+      client.fetchBalance().catch(() => null),
     ]);
     fills = fills.concat(fr.fills || []);
     settlements = settlements.concat(sr.settlements || []);
+    if (bal && Number.isFinite(Number(bal.total))) liveBalance = Number(bal.total);
   }
 
-  return { fills, settlements };
+  return { fills, settlements, liveBalance };
 }
 
 async function main() {
@@ -246,12 +302,32 @@ async function main() {
     + `${suspect.length} suspect, ${legacy.length} legacy`
   );
 
-  const { fills, settlements } = await loadExchangeData(opts);
-  if (!fills.length && !settlements.length && !opts.live && !opts.fillsJson) {
+  const { fills, settlements, liveBalance } = await loadExchangeData(opts);
+  if (!fills.length && !settlements.length && !opts.live && !opts.fillsJson
+    && opts.endEquity == null && opts.endBalance == null) {
     console.error(
-      'No fills/settlements loaded. Pass --live and/or --fills-json / --settlements-json.'
+      'No fills/settlements/end equity. Pass --live, --fills-json, or --end-equity.'
     );
     process.exit(1);
+  }
+
+  const existing = store.getDailyRisk(opts.day);
+  const hintMap = buildOrderHintMap(store.listAllOrders?.() || []);
+  const openPos = store.listOpenPositions?.() || [];
+  const endBalance = opts.endBalance ?? liveBalance;
+  let endEquity = opts.endEquity;
+  if (endEquity == null && Number.isFinite(endBalance)) {
+    endEquity = computeEquity({
+      balanceTotal: endBalance,
+      openPositions: openPos.map((p) => ({
+        ticker: p.ticker,
+        side: p.side,
+        remainingContracts: p.remaining_contracts ?? p.filled_contracts,
+        totalCost: p.total_cost,
+        priceDecimal: p.price_dollars,
+      })),
+      mark: 'cost',
+    }).equity;
   }
 
   const report = computeDayRepair({
@@ -259,6 +335,11 @@ async function main() {
     settlements,
     day: opts.day,
     tz: opts.tz,
+    orderHintsByOrderId: hintMap,
+    startEquity: opts.startEquity,
+    endEquity,
+    persistedStartEquity: existing.start_equity,
+    envStartEquity: readEnvStartEquity(),
   });
   printDryRun(report, opts.day);
 
@@ -267,7 +348,6 @@ async function main() {
     return;
   }
 
-  // Delete all settle-* rows for the day (bogus, legacy, prior cash-flow)
   for (const r of store.listSettlements()) {
     if (!isDaySettleRow(r, opts.day, opts.tz) && !isSuspectSettlement(r)) continue;
     console.log(`  DELETE ${r.order_id} ticker=${r.ticker} pnl=${r.pnl}`);
@@ -280,7 +360,6 @@ async function main() {
     }
   }
 
-  // Re-book one settle-{ticker} per market with cash-flow PnL
   for (const m of report.markets) {
     const s = m.settlement;
     if (!s && Math.abs(m.equityPnl) < 1e-12 && Math.abs(m.pnl) < 1e-12) continue;
@@ -292,7 +371,7 @@ async function main() {
     const side = signed >= 0 ? 'yes' : 'no';
     const result = s?.result || null;
     console.log(
-      `  BOOK ${settleId} equityPnL=${m.equityPnl.toFixed(4)} cashFlow=${m.pnl.toFixed(4)}`
+      `  BOOK ${settleId} pnl=${m.equityPnl.toFixed(4)} cashFlow=${m.pnl.toFixed(4)}`
     );
     store.recordSettlement({
       orderId: settleId,
@@ -308,15 +387,21 @@ async function main() {
     });
   }
 
-  const existing = store.getDailyRisk(opts.day);
+  // Persist SOD only if missing (never overwrite)
   let startEquity = existing.start_equity;
-  if (startEquity == null && Number.isFinite(Number(process.env.REPAIR_START_EQUITY))) {
-    startEquity = Number(process.env.REPAIR_START_EQUITY);
+  if (startEquity == null && Number.isFinite(Number(report.startEquity))
+    && report.sodSource !== 'fill_reconstruct') {
+    startEquity = report.startEquity;
+  } else if (startEquity == null && Number.isFinite(opts.startEquity)) {
+    startEquity = opts.startEquity;
+  } else if (startEquity == null && Number.isFinite(readEnvStartEquity())) {
+    startEquity = readEnvStartEquity();
   }
 
+  const dayTotal = report.dayTotal;
   const recomputed = recomputeRiskDailyFromMarkets(store, opts.day, {
     markets: report.markets,
-    totalEquityPnl: report.totalEquityPnl,
+    totalEquityPnl: dayTotal,
     dryRun: false,
     dailyLossLimit: opts.dailyLossLimit,
     startEquity,
@@ -324,6 +409,7 @@ async function main() {
   console.log(
     `risk_daily[${opts.day}] realized_pnl=${recomputed.next.realized_pnl}`
     + (startEquity != null ? ` start_equity=${startEquity}` : '')
+    + ` sodSource=${report.sodSource}`
   );
 }
 

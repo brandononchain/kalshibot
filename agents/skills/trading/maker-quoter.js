@@ -3168,8 +3168,13 @@ class MakerQuoter extends BaseSkill {
     let fills = [];
     if (client.fetchFills) {
       try {
+        const { buildOrderHintMap } = require('../../../lib/cash-flow-pnl');
+        const hintMap = buildOrderHintMap(this.tradingStore?.listAllOrders?.() || []);
         const fr = await client.fetchFills({ limit: 200 });
-        fills = (fr.fills || []).map((f) => normalizeFill(f)).filter(Boolean);
+        fills = (fr.fills || []).map((f) => {
+          const hint = hintMap.get(String(f.order_id || f.orderId || ''));
+          return normalizeFill(f, hint);
+        }).filter(Boolean);
       } catch (_) { /* optional */ }
     }
     const fillsByTicker = new Map();
