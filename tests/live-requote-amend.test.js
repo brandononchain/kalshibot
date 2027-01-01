@@ -364,8 +364,8 @@ describe('amend records updated price in bot_orders', () => {
   });
 });
 
-describe('amend 404 clears side without cancel+place', () => {
-  it('treats 404 as gone and does not throw into fallback churn when cooling', async () => {
+describe('amend 404 clears side only after exchange verify', () => {
+  it('verifies rem=0 via getOrder; clears only when truly gone', async () => {
     const mq = new MakerQuoter();
     mq.enabled = true;
     mq.dryRun = false;
@@ -374,6 +374,7 @@ describe('amend 404 clears side without cancel+place', () => {
     mq._lastLiveFillAt.set('T-404', Date.now());
 
     const amends = [];
+    const gets = [];
     const client = {
       amendOrder: async (id, body) => {
         amends.push({ id, body });
@@ -381,6 +382,11 @@ describe('amend 404 clears side without cancel+place', () => {
         err.status = 404;
         throw err;
       },
+      getOrder: async (id) => {
+        gets.push(id);
+        return null; // gone
+      },
+      fetchOpenOrders: async () => [],
     };
     mq.context = {
       registry: {
@@ -398,6 +404,9 @@ describe('amend 404 clears side without cancel+place', () => {
                 }],
               },
             };
+          }
+          if (name === 'order-executor') {
+            return { orderManager: { harvestOrderFills() {} } };
           }
           return null;
         },
@@ -425,10 +434,10 @@ describe('amend 404 clears side without cancel+place', () => {
       tick: 0.01,
       orderExecutor: {},
     });
-    // rem=0 → gone without calling exchange
     assert.equal(out.ok, false);
-    assert.equal(out.reason, 'amend_404_cleared');
+    assert.equal(out.reason, 'amend_gone_verified');
     assert.equal(amends.length, 0);
+    assert.ok(gets.includes('bid-gone'));
     assert.equal(existing.bidOrderId, null);
   });
 });

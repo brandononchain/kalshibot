@@ -114,6 +114,8 @@ class OrderExecutor extends BaseSkill {
     ticker = null,
     currentPositionContracts = null,
     increasesPosition = null,
+    /** Resting + in-flight same-direction qty (must count against MAX_POSITION_SIZE) */
+    restingSameDirection = 0,
   } = {}) {
     const {
       effectiveMaxPositionSize,
@@ -145,6 +147,7 @@ class OrderExecutor extends BaseSkill {
       && maxPos > 0
       && Number.isFinite(currentPositionContracts)
     ) {
+      const resting = Math.max(0, Number(restingSameDirection) || 0);
       const increases = increasesPosition == null
         ? orderIncreasesAbsPosition({
           currentPositionContracts,
@@ -154,13 +157,15 @@ class OrderExecutor extends BaseSkill {
         })
         : Boolean(increasesPosition);
       if (increases) {
-        const afterAbs = Math.abs(Number(currentPositionContracts)) + contracts;
+        // |pos| + resting same-dir + new order must stay ≤ max
+        const afterAbs = Math.abs(Number(currentPositionContracts)) + resting + contracts;
         if (afterAbs > maxPos + 1e-9) {
           return {
             blocked: true,
             reason: 'max_position_size',
             max: maxPos,
             current: currentPositionContracts,
+            restingSameDirection: resting,
             requested: contracts,
             ticker,
           };
