@@ -3,6 +3,7 @@
  */
 
 const { extractFillCount } = require('../lib/kalshi-v2');
+const { FillDedupe, fillKeyFromEvent } = require('../lib/live-maker-safety');
 
 class OrderManager {
   constructor(kalshi, state, db, config = {}, tradingStore = null) {
@@ -12,12 +13,22 @@ class OrderManager {
     this.tradingStore = tradingStore;
     this.pollIntervalMs = config.ORDER_POLL_INTERVAL || 5000;
     this.staleTimeoutMs = config.ORDER_STALE_TIMEOUT || 30000;
+    this.fillsPollIntervalMs = Number(config.FILLS_POLL_INTERVAL_MS) || 10000;
     this._interval = null;
+    this._fillsInterval = null;
     this._polling = false;
+    this._fillsPolling = false;
+    this.fillDedupe = new FillDedupe();
+    /** Optional (pending, newFills, source, fillMeta) => void */
+    this.onMakerFill = null;
   }
 
   start() {
     this._interval = setInterval(() => this.poll(), this.pollIntervalMs);
+    this._fillsInterval = setInterval(
+      () => this.pollPortfolioFills(),
+      this.fillsPollIntervalMs
+    );
   }
 
   stop() {
@@ -25,10 +36,20 @@ class OrderManager {
       clearInterval(this._interval);
       this._interval = null;
     }
+    if (this._fillsInterval) {
+      clearInterval(this._fillsInterval);
+      this._fillsInterval = null;
+    }
   }
 
   addPendingOrder(orderInfo) {
-    this.state.addPendingOrder(orderInfo);
+    // Replace any existing pending with same orderId (re-register safe)
+    const existing = this.state.pendingOrders.find((o) => o.orderId === orderInfo.orderId);
+    if (existing) {
+      Object.assign(existing, orderInfo);
+    } else {
+      this.state.addPendingOrder(orderInfo);
+    }
     if (this.tradingStore) this.tradingStore.saveOrder(orderInfo);
 
     if (orderInfo.fillCount > 0) {
@@ -38,16 +59,48 @@ class OrderManager {
 
   /** Apply a WebSocket fill event to pending / exit orders. */
   handleFillEvent(fill) {
+    const key = fillKeyFromEvent(fill);
+    if (key && !this.fillDedupe.accept(key)) return { applied: false, reason: 'duplicate' };
+
     const orderId = fill.order_id || fill.orderId;
-    if (!orderId) return;
+    if (!orderId) return { applied: false, reason: 'no_order_id' };
     const pending = this.state.pendingOrders.find((o) => o.orderId === orderId);
-    if (!pending) return;
-    const fillCount = extractFillCount({
+    if (!pending) return { applied: false, reason: 'unknown_order' };
+
+    const delta = Number(fill.count ?? fill.count_fp ?? fill.fill_count_fp);
+    let fillCount = extractFillCount({
       fill_count_fp: fill.fill_count_fp ?? fill.count_fp ?? fill.count,
       fill_count: fill.fill_count,
-    }) || (pending.fillCount || 0) + Number(fill.count || fill.count_fp || 0);
+    });
+    if (!Number.isFinite(fillCount) || fillCount <= 0) {
+      fillCount = (pending.fillCount || 0) + (Number.isFinite(delta) ? delta : 0);
+    }
     if (fillCount > (pending.fillCount || 0)) {
-      this._processFill(pending, fillCount, 'ws');
+      this._processFill(pending, fillCount, 'ws', {
+        tradeId: key,
+        price: fill.yes_price_dollars ?? fill.price ?? fill.yes_price,
+        count: fillCount - (pending.fillCount || 0),
+      });
+      return { applied: true, orderId, fillCount };
+    }
+    return { applied: false, reason: 'no_new_fills' };
+  }
+
+  /**
+   * REST backstop: pull recent portfolio fills and apply idempotently.
+   */
+  async pollPortfolioFills() {
+    if (this._fillsPolling || !this.kalshi?.fetchFills) return;
+    this._fillsPolling = true;
+    try {
+      const { fills } = await this.kalshi.fetchFills({ limit: 100 });
+      for (const fill of fills || []) {
+        this.handleFillEvent(fill);
+      }
+    } catch (err) {
+      console.error(`[OrderMgr] Fills poll error: ${err.message}`);
+    } finally {
+      this._fillsPolling = false;
     }
   }
 
@@ -117,7 +170,14 @@ class OrderManager {
     }
 
     const age = Date.now() - pendingOrder.placedAt;
-    if (status === 'resting' && currentFills === 0 && age > this.staleTimeoutMs) {
+    const isMaker = String(pendingOrder.signalType || '').startsWith('maker');
+    // Maker quotes are actively managed by MakerQuoter — do not auto-cancel as "stale".
+    if (
+      !isMaker
+      && status === 'resting'
+      && currentFills === 0
+      && age > this.staleTimeoutMs
+    ) {
       await this._cancelStaleOrder(pendingOrder);
       return;
     }
@@ -126,7 +186,7 @@ class OrderManager {
     if (this.tradingStore) this.tradingStore.saveOrder(pendingOrder);
   }
 
-  _processFill(pendingOrder, currentFills, source) {
+  _processFill(pendingOrder, currentFills, source, fillMeta = null) {
     const prevFills = pendingOrder.fillCount || 0;
     const newFills = currentFills - prevFills;
     if (newFills <= 0) return;
@@ -143,6 +203,22 @@ class OrderManager {
     }
 
     pendingOrder.fillCount = currentFills;
+
+    // Notify maker quoter for live inventory sync (maker_* signal types)
+    const sig = String(pendingOrder.signalType || '');
+    if (typeof this.onMakerFill === 'function' && sig.startsWith('maker')) {
+      try {
+        this.onMakerFill({
+          pendingOrder,
+          newFills,
+          currentFills,
+          source,
+          fillMeta,
+        });
+      } catch (err) {
+        console.error(`[OrderMgr] onMakerFill error: ${err.message}`);
+      }
+    }
 
     // Exit / take-profit orders reduce remaining quantity on the parent position
     if (pendingOrder.exitOfOrderId) {
