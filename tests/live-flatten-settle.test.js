@@ -429,7 +429,8 @@ describe('live settlement → settlements + risk_daily (Chicago day)', () => {
     assert.ok(out.settled >= 1, `expected settlement, got ${JSON.stringify(out)}`);
     assert.equal(mq._inv('KXBTC15M-SETTLE').qty, 0);
 
-    const settleRow = store.getSettlement('settle-KXBTC15M-SETTLE-yes');
+    const settleRow = store.getSettlement('settle-KXBTC15M-SETTLE')
+      || store.getSettlement('settle-KXBTC15M-SETTLE-yes');
     assert.ok(settleRow, 'settlements row missing');
     assert.ok(Math.abs(Number(settleRow.pnl) - (-1.65)) < 1e-9, settleRow.pnl);
 
@@ -455,23 +456,25 @@ describe('live settlement → settlements + risk_daily (Chicago day)', () => {
     });
     // Local empty (the desync that bit run #3)
     mq._inv('KXBTC15M-MISS').qty = 0;
+    const { normalizeSettlement } = require('../lib/kalshi-v2');
     client.fetchSettlements = async () => ({
-      settlements: [{
+      settlements: [normalizeSettlement({
         ticker: 'KXBTC15M-MISS',
         market_result: 'yes',
         yes_count: 0,
         no_count: 5,
-        revenue: 0,
-        yes_total_cost: 0,
-        no_total_cost: 1.65,
-        cost: 1.65,
-        pnl: -1.65,
-      }],
+        revenue_dollars: '0.0000',
+        yes_total_cost_dollars: '0.0000',
+        no_total_cost_dollars: '1.6500',
+        fee_cost: '0.0000',
+        settled_time: new Date().toISOString(),
+      })],
     });
 
     const out = await mq.reconcilePaperSettlements({ now: Date.now() });
     assert.ok(out.settled >= 1);
-    const row = store.getSettlement('settle-KXBTC15M-MISS-yes');
+    const row = store.getSettlement('settle-KXBTC15M-MISS')
+      || store.getSettlement('settle-KXBTC15M-MISS-yes');
     assert.ok(row);
     assert.ok(Math.abs(Number(row.pnl) - (-1.65)) < 1e-6);
     const day = riskDayKey(Date.now(), tz);

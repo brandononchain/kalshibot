@@ -252,11 +252,12 @@ class RiskManager extends BaseSkill {
     return { ok: true };
   }
 
-  recordPnL(pnl, state) {
+  recordPnL(pnl, state, { now = Date.now() } = {}) {
     const equity = (state?.balance?.total || 0) + (state?.stats?.unrealizedPnL || 0);
     if (this.dailyGuard) {
       const out = this.dailyGuard.recordRealized(pnl, {
         peakEquityHint: Math.max(equity, state?.startingBalance || 0),
+        now,
       });
       this.quotesPausedUntilUtcDay = this.dailyGuard.quotesPausedUntilDay;
       if (out.tripped) {
@@ -269,7 +270,7 @@ class RiskManager extends BaseSkill {
       return out;
     }
     if (!this.tradingStore) return { recorded: false };
-    const day = this._utcDay();
+    const day = this._utcDay(now);
     const row = this.tradingStore.getDailyRisk(day);
     row.realized_pnl = (row.realized_pnl || 0) + (Number(pnl) || 0);
     row.peak_equity = Math.max(row.peak_equity || 0, equity, state?.startingBalance || 0);
@@ -279,7 +280,7 @@ class RiskManager extends BaseSkill {
     row.halted = this.halted ? 1 : 0;
     row.halt_reason = this.haltReason;
     this.tradingStore.saveDailyRisk(row);
-    return { recorded: true, dailyPnL: row.realized_pnl };
+    return { recorded: true, dailyPnL: row.realized_pnl, day };
   }
 
   getDailyLossStatus({ unrealizedPnL = 0 } = {}) {

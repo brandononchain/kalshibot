@@ -339,15 +339,38 @@ class TradingStore {
     return this._listOpenOrders.all();
   }
 
-  recordSettlement({ orderId, ticker, side, filled, won, pnl, payout, cost, result }) {
+  recordSettlement({
+    orderId, ticker, side, filled, won, pnl, payout, cost, result, settledAt,
+  }) {
     this._insertSettlement.run(
-      orderId, ticker, side, filled, won ? 1 : 0, pnl, payout, cost, result, Date.now()
+      orderId,
+      ticker,
+      side,
+      filled,
+      won ? 1 : 0,
+      pnl,
+      payout,
+      cost,
+      result,
+      Number.isFinite(settledAt) ? settledAt : Date.now()
     );
     this.removePosition(orderId);
   }
 
   getSettlement(orderId) {
     return this._getSettlement.get(orderId) || null;
+  }
+
+  listSettlements() {
+    return this.db.prepare('SELECT * FROM settlements ORDER BY settled_at ASC').all();
+  }
+
+  deleteSettlement(orderId) {
+    this.db.prepare('DELETE FROM settlements WHERE order_id = ?').run(orderId);
+  }
+
+  deleteSettlementsForTicker(ticker) {
+    return this.db.prepare('DELETE FROM settlements WHERE ticker = ?').run(ticker);
   }
 
   positionsDueForSettlement(now = Date.now()) {

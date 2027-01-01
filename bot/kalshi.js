@@ -9,6 +9,7 @@ const {
   normalizeMarket,
   normalizeOrder,
   normalizePosition,
+  normalizeSettlement,
   buildCreateOrderV2,
   extractFillCount,
   formatDollars,
@@ -286,6 +287,56 @@ class KalshiClient {
     return resp.data;
   }
 
+  /**
+   * Amend resting order price and/or max fillable count (1 write vs cancel+place).
+   * POST /portfolio/events/orders/{order_id}/amend
+   * `count` = already-filled + desired remaining.
+   */
+  async amendOrder(orderId, {
+    ticker,
+    side,
+    price,
+    count,
+    clientOrderId,
+    updatedClientOrderId,
+    exchangeIndex,
+  } = {}) {
+    const body = {
+      ticker,
+      side, // bid | ask
+      price: typeof price === 'string' ? price : formatDollars(Number(price)),
+      count: typeof count === 'string' ? count : formatFixedPointCount(Number(count)),
+    };
+    if (clientOrderId) body.client_order_id = clientOrderId;
+    if (updatedClientOrderId) body.updated_client_order_id = updatedClientOrderId;
+    if (exchangeIndex !== undefined && exchangeIndex !== null) {
+      body.exchange_index = exchangeIndex;
+    }
+    const resp = await this.post(
+      `/trade-api/v2/portfolio/events/orders/${orderId}/amend`,
+      body
+    );
+    const order = resp.data.order || resp.data;
+    return normalizeOrder(order) || order;
+  }
+
+  /**
+   * Decrease remaining size without full cancel+replace.
+   * POST /portfolio/events/orders/{order_id}/decrease
+   */
+  async decreaseOrder(orderId, { reduceBy, reduceTo } = {}) {
+    const body = {};
+    if (reduceTo != null) body.reduce_to = formatFixedPointCount(Number(reduceTo));
+    else if (reduceBy != null) body.reduce_by = formatFixedPointCount(Number(reduceBy));
+    else throw new TypeError('decreaseOrder requires reduceBy or reduceTo');
+    const resp = await this.post(
+      `/trade-api/v2/portfolio/events/orders/${orderId}/decrease`,
+      body
+    );
+    const order = resp.data.order || resp.data;
+    return normalizeOrder(order) || order;
+  }
+
   async fetchOpenOrders({ ticker, eventTicker, limit = 100 } = {}) {
     const params = new URLSearchParams({ status: 'resting', limit: String(limit) });
     if (ticker) params.set('ticker', ticker);
@@ -350,8 +401,9 @@ class KalshiClient {
         || resp.data.market_settlements
         || resp.data.data
         || [];
+      const list = Array.isArray(rows) ? rows : [];
       return {
-        settlements: Array.isArray(rows) ? rows : [],
+        settlements: list.map((r) => normalizeSettlement(r) || r),
         cursor: resp.data.cursor || null,
       };
     } catch (error) {
