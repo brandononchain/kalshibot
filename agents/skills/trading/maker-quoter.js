@@ -1944,7 +1944,18 @@ class MakerQuoter extends BaseSkill {
       };
     }
 
-    // Hard daily stop (realized + MTM) — cancel, flatten, block until risk-day reset.
+    // Equity daily stop sync (primary live) before gating
+    if (!this.shadowConfigName && !this.dryRun) {
+      try {
+        const risk = this.context.registry.get('risk-manager');
+        const st = this.context.registry.get('state-manager')?.botState;
+        if (risk?.syncEquityDailyRisk && st) {
+          risk.syncEquityDailyRisk(st, { mark: 'cost' });
+        }
+      } catch (_) { /* ignore */ }
+    }
+
+    // Hard daily stop (equity drawdown) — cancel, flatten, block until risk-day reset.
     // Shadow configs use an isolated DailyLossGuard; primary uses RiskManager.
     const dailyStop = await this._gateDailyLossStop({ source: 'refreshAll' });
     if (dailyStop) return dailyStop;
@@ -2936,6 +2947,14 @@ class MakerQuoter extends BaseSkill {
       });
     }
     this._recordDailyRealized(pnl);
+    // Equity stop: open inventory marked at cost drops off after settle
+    try {
+      const risk = this.context?.registry?.get?.('risk-manager');
+      const state = this.context?.registry?.get?.('state-manager')?.botState;
+      if (risk?.syncEquityDailyRisk && state && !this.shadowConfigName) {
+        risk.syncEquityDailyRisk(state, { mark: 'cost' });
+      }
+    } catch (_) { /* ignore */ }
     this.settledMarkets += 1;
     this.metrics.lastChangeAt = Date.now();
     this._maybeSummaryLog('settlement');
@@ -3132,21 +3151,36 @@ class MakerQuoter extends BaseSkill {
   }
 
   /**
-   * Book Kalshi /portfolio/settlements into settlements + risk_daily.
-   * Uses normalizeSettlement (dollars, not cents). Dedupe by ticker.
-   * Assigns PnL to the Chicago day of settled_time. Skips zero/untouched rows.
+   * Book Kalshi /portfolio/settlements into settlements table.
+   * Per-market PnL = fill cash flows + settlement revenue − fees (NOT revenue−turnover).
+   * Daily stop is equity-based via RiskManager.syncEquityDailyRisk — fill/settle
+   * deltas only update display realized.
    */
   async _reconcileExchangeSettlements({ client, state, now = Date.now() } = {}) {
     const { normalizeSettlement } = require('../../../lib/kalshi-v2');
+    const { marketCashFlowPnL, normalizeFill } = require('../../../lib/cash-flow-pnl');
     const results = [];
     let settled = 0;
     if (!client?.fetchSettlements) {
       return { settled: 0, results };
     }
     const { settlements: rows } = await client.fetchSettlements({ limit: 200 });
+    let fills = [];
+    if (client.fetchFills) {
+      try {
+        const fr = await client.fetchFills({ limit: 200 });
+        fills = (fr.fills || []).map((f) => normalizeFill(f)).filter(Boolean);
+      } catch (_) { /* optional */ }
+    }
+    const fillsByTicker = new Map();
+    for (const f of fills) {
+      if (!fillsByTicker.has(f.ticker)) fillsByTicker.set(f.ticker, []);
+      fillsByTicker.get(f.ticker).push(f);
+    }
+
     const seen = new Set();
     for (const raw of rows || []) {
-      const row = raw.pnl != null && raw.revenue != null && raw.traded != null
+      const row = raw.settlementCashIn != null && raw.revenue != null && raw.traded != null
         ? raw
         : (normalizeSettlement(raw) || raw);
       const ticker = row.ticker;
@@ -3178,30 +3212,44 @@ class MakerQuoter extends BaseSkill {
       const traded = row.traded === true
         || yesCount > 0
         || noCount > 0
-        || (Number(row.cost) || 0) > 0;
+        || (Number(row.cost) || 0) > 0
+        || (fillsByTicker.get(ticker) || []).length > 0;
       if (!traded) {
         results.push({ ticker, settled: false, reason: 'untouched', source: 'exchange' });
         continue;
       }
-      // Prefer markets we actually touched; still accept exchange rows with counts
-      // so downtime settlements (e.g. 12:30 AM −$1.65) are booked after restart.
-      if (!this._locallyTradedTicker(ticker, state) && yesCount + noCount <= 0) {
+      if (!this._locallyTradedTicker(ticker, state)
+        && yesCount + noCount <= 0
+        && !(fillsByTicker.get(ticker) || []).length) {
         results.push({ ticker, settled: false, reason: 'not_our_trade', source: 'exchange' });
         continue;
       }
 
       const revenue = Number(row.revenue) || 0;
-      const cost = Number(row.cost) || 0;
+      const cost = Number(row.cost) || 0; // turnover — stored for diagnostics only
       const fees = Number(row.fees) || 0;
-      let pnl = Number(row.pnl);
-      if (!Number.isFinite(pnl)) pnl = revenue - cost - fees;
+      const marketFills = fillsByTicker.get(ticker) || [];
+      const cf = marketCashFlowPnL({ fills: marketFills, settlement: row });
+      let pnl = cf.pnl;
+      // Without fills: never use revenue−turnover (double-counts round-trips).
+      // settlementCashIn = revenue − fees only; held cost must come from fills.
+      if (!marketFills.length) {
+        pnl = Number(row.settlementCashIn);
+        if (!Number.isFinite(pnl)) pnl = revenue - fees;
+      }
 
-      // Sanity: |pnl| should be O(contracts), never hundreds from mis-scaled cents
-      const contracts = Math.max(yesCount, noCount, Math.abs(Number(row.signedQty) || 0), 1);
+      // Sanity: cash-flow |pnl| should be O(contracts), never hundreds from mis-scaled cents
+      const contracts = Math.max(
+        yesCount,
+        noCount,
+        Math.abs(Number(row.signedQty) || 0),
+        marketFills.reduce((s, f) => s + (f.count || 0), 0),
+        1
+      );
       if (Math.abs(pnl) > contracts * 1.05 + 0.01) {
         console.error(
           `[MakerQuoter] SETTLEMENT SUSPECT ticker=${ticker} pnl=${pnl} `
-          + `revenue=${revenue} cost=${cost} fees=${fees} contracts=${contracts} — skipping`
+          + `revenue=${revenue} cost_turnover=${cost} fees=${fees} contracts=${contracts} — skipping`
         );
         results.push({ ticker, settled: false, reason: 'suspect_units', pnl, source: 'exchange' });
         continue;
@@ -3214,7 +3262,6 @@ class MakerQuoter extends BaseSkill {
       const won = side === result;
       const payout = revenue;
 
-      // Clear residual local inventory; book exchange dollar PnL once on settled_time day
       const inv = this._inv(ticker);
       if (inv.qty !== 0) {
         inv.realizedPnL += pnl;
@@ -3226,9 +3273,9 @@ class MakerQuoter extends BaseSkill {
       } else {
         this.metrics.realizedPnL += pnl;
       }
+      // Display-only when equity daily stop is active
       this._recordDailyRealized(pnl, { now: settledAt });
 
-      // Net away any YES+NO openPositions for this ticker
       const om = this.context?.registry?.get?.('order-executor')?.orderManager;
       if (om?.netOpenPositionsForTicker) om.netOpenPositionsForTicker(ticker);
       if (state?.openPositions) {
@@ -3259,11 +3306,31 @@ class MakerQuoter extends BaseSkill {
         revenue,
         cost,
         fees,
+        fillCash: cf.fillCash,
         result,
         settledAt,
         source: 'exchange',
       });
     }
+
+    // Equity-based daily stop (exchange truth)
+    try {
+      const risk = this.context?.registry?.get?.('risk-manager');
+      if (risk?.syncEquityDailyRisk && state) {
+        const norms = (rows || []).map((r) => (
+          r.settlementCashIn != null ? r : normalizeSettlement(r)
+        )).filter(Boolean);
+        risk.syncEquityDailyRisk(state, {
+          now,
+          fills,
+          settlements: norms,
+          mark: 'cost',
+        });
+      }
+    } catch (err) {
+      results.push({ settled: false, reason: `equity_sync:${err.message}`, source: 'exchange' });
+    }
+
     return { settled, results };
   }
 

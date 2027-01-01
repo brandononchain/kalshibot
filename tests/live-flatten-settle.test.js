@@ -425,6 +425,8 @@ describe('live settlement → settlements + risk_daily (Chicago day)', () => {
       result: 'yes',
     });
 
+    // SOD equity includes open cost; after settle position is gone → equity drawdown
+    risk.dailyGuard.ensureStartEquity(300 + 1.65, { force: true });
     const out = await mq.reconcilePaperSettlements({ now: Date.now() });
     assert.ok(out.settled >= 1, `expected settlement, got ${JSON.stringify(out)}`);
     assert.equal(mq._inv('KXBTC15M-SETTLE').qty, 0);
@@ -437,9 +439,15 @@ describe('live settlement → settlements + risk_daily (Chicago day)', () => {
     const day = riskDayKey(Date.now(), tz);
     const daily = store.getDailyRisk(day);
     assert.equal(daily.day_utc, day);
-    assert.ok(Math.abs(Number(daily.realized_pnl) - (-1.65)) < 1e-9, daily.realized_pnl);
+    // Display fill/settle PnL; equity stop uses balance+positions vs SOD
+    assert.ok(
+      Math.abs(Number(daily.display_realized_pnl) - (-1.65)) < 1e-9
+      || Math.abs(Number(daily.realized_pnl) - (-1.65)) < 1e-9,
+      `daily=${JSON.stringify(daily)}`
+    );
 
-    // Cumulative loss exceeds $1.50 limit → daily stop
+    // Equity drawdown vs SOD exceeds $1.50 limit → daily stop
+    risk.syncEquityDailyRisk(state, { mark: 'cost' });
     assert.equal(risk.dailyGuard.isPaused(), true);
     const status = risk.getDailyLossStatus({ unrealizedPnL: 0 });
     assert.equal(status.tripped, true);
@@ -449,7 +457,7 @@ describe('live settlement → settlements + risk_daily (Chicago day)', () => {
   it('exchange /portfolio/settlements backstop books PnL when local qty is 0', async () => {
     const store = tmpStore();
     const tz = 'America/Chicago';
-    const { mq, client, risk } = makeLiveHarness({
+    const { mq, client, risk, state } = makeLiveHarness({
       store,
       dailyLossLimit: 15,
       dailyRiskTz: tz,
@@ -470,6 +478,17 @@ describe('live settlement → settlements + risk_daily (Chicago day)', () => {
         settled_time: new Date().toISOString(),
       })],
     });
+    client.fetchFills = async () => ({
+      fills: [{
+        ticker: 'KXBTC15M-MISS',
+        action: 'buy',
+        side: 'no',
+        count: 5,
+        no_price_dollars: '0.3300',
+        fee_cost: '0',
+        created_time: new Date().toISOString(),
+      }],
+    });
 
     const out = await mq.reconcilePaperSettlements({ now: Date.now() });
     assert.ok(out.settled >= 1);
@@ -478,8 +497,13 @@ describe('live settlement → settlements + risk_daily (Chicago day)', () => {
     assert.ok(row);
     assert.ok(Math.abs(Number(row.pnl) - (-1.65)) < 1e-6);
     const day = riskDayKey(Date.now(), tz);
-    assert.ok(Math.abs(Number(store.getDailyRisk(day).realized_pnl) - (-1.65)) < 1e-6);
-    assert.equal(risk.dailyGuard.getRealized(), -1.65);
+    assert.ok(
+      Math.abs(Number(store.getDailyRisk(day).display_realized_pnl) - (-1.65)) < 1e-6
+    );
+    // Equity stop: seed SOD above current cash so −1.65 drawdown is visible
+    risk.dailyGuard.ensureStartEquity(state.balance.total + 1.65, { force: true });
+    risk.syncEquityDailyRisk(state, { mark: 'cost' });
+    assert.ok(Math.abs(risk.dailyGuard.getRealized() - (-1.65)) < 1e-6);
   });
 
   it('closing trade (buy YES then cover via NO buy) realizes into risk_daily', async () => {
@@ -531,9 +555,13 @@ describe('live settlement → settlements + risk_daily (Chicago day)', () => {
     });
     assert.equal(mq._inv('KXBTC15M-T1').qty, 0);
     // Exit yesPx = 1 - 0.55 = 0.45; pnl = (0.45 - 0.40) * 5 = 0.25
+    // Fill-based PnL is display-only under equity daily stop
     const day = riskDayKey(Date.now(), tz);
     const daily = store.getDailyRisk(day);
-    assert.ok(Math.abs(Number(daily.realized_pnl) - 0.25) < 1e-9, daily.realized_pnl);
+    assert.ok(
+      Math.abs(Number(daily.display_realized_pnl) - 0.25) < 1e-9,
+      `display_realized_pnl=${daily.display_realized_pnl}`
+    );
     void state;
   });
 });

@@ -176,7 +176,7 @@ describe('daily-loss-guard', () => {
 });
 
 describe('RiskManager maker PnL wiring', () => {
-  it('recordPnL from maker losses trips daily_loss_stop', async () => {
+  it('equity drawdown from maker losses trips daily_loss_stop', async () => {
     const store = tmpStore();
     const risk = new RiskManager();
     await risk.initialize({
@@ -192,8 +192,14 @@ describe('RiskManager maker PnL wiring', () => {
       pendingOrders: [],
       btcPrice: { lastUpdate: Date.now() },
     };
+    // Fill-based recordPnL is display-only; stop trips on equity vs SOD
+    risk.dailyGuard.ensureStartEquity(300, { force: true });
     risk.recordPnL(-10, state);
     risk.recordPnL(-6, state);
+    assert.equal(risk.isTradingAllowed().allowed, true);
+    state.balance.total = 284;
+    state.balance.available = 284;
+    risk.syncEquityDailyRisk(state);
     const gate = risk.isTradingAllowed();
     assert.equal(gate.allowed, false);
     assert.equal(gate.reason, 'daily_loss_stop');
@@ -202,7 +208,7 @@ describe('RiskManager maker PnL wiring', () => {
     assert.equal(br.shouldFlatten, true);
   });
 
-  it('MTM unrealized alone can trip the breaker', async () => {
+  it('equity drawdown (open marked at cost) trips without fill PnL', async () => {
     const store = tmpStore();
     const risk = new RiskManager();
     await risk.initialize({
@@ -210,14 +216,11 @@ describe('RiskManager maker PnL wiring', () => {
       tradingStore: store,
       registry: { get: () => null },
     });
-    risk.recordPnL(-5, {
-      balance: { total: 300 },
-      stats: { unrealizedPnL: 0 },
-      startingBalance: 300,
-    });
+    risk.dailyGuard.ensureStartEquity(300, { force: true });
     const br = risk._checkCircuitBreakers(
       {
-        balance: { total: 300 },
+        balance: { total: 280, available: 280 },
+        openPositions: [],
         stats: { unrealizedPnL: 0 },
         startingBalance: 300,
         btcPrice: { lastUpdate: Date.now() },
@@ -286,10 +289,12 @@ describe('MakerQuoter daily stop behavior', () => {
       closeTime: Date.now() + 600_000,
       openedAt: Date.now() - 10_000,
     });
-    // Record prior realized loss near the limit
-    risk.recordPnL(-4, mq.context.registry.get('state-manager').botState);
+    const state = mq.context.registry.get('state-manager').botState;
+    risk.dailyGuard.ensureStartEquity(300, { force: true });
+    // Display fill noise near the limit (does not trip under equity mode)
+    risk.recordPnL(-4, state);
 
-    // Emit a closing fill that pushes over the limit
+    // Emit a closing fill that would push fill-PnL over the limit
     mq._emitFill({
       ticker: 'T1',
       side: 'yes',
@@ -305,6 +310,10 @@ describe('MakerQuoter daily stop behavior', () => {
     mq.inventory.get('T1').qty = 0;
     mq.inventory.get('T1').realizedPnL = -2;
 
+    // Equity drawdown trips the primary stop
+    state.balance.total = 293;
+    state.balance.available = 293;
+    risk.syncEquityDailyRisk(state);
     assert.equal(risk.isTradingAllowed().allowed, false);
 
     const stop = await mq._enforceDailyLossStop();
@@ -407,11 +416,14 @@ describe('OrderExecutor live caps', () => {
       tradingStore: store,
       registry: { get: () => null },
     });
-    risk.recordPnL(-6, {
-      balance: { total: 300 },
+    const st = {
+      balance: { total: 294, available: 294 },
+      openPositions: [],
       stats: { unrealizedPnL: 0 },
       startingBalance: 300,
-    });
+    };
+    risk.dailyGuard.ensureStartEquity(300, { force: true });
+    risk.syncEquityDailyRisk(st);
     assert.equal(risk.isTradingAllowed().allowed, false);
 
     const ex = new OrderExecutor();
@@ -621,7 +633,11 @@ describe('daily-stop gate on ALL quote/fill paths (bug + fix)', () => {
       },
     };
 
-    risk.recordPnL(-6, mq.context.registry.get('state-manager').botState);
+    const botState = mq.context.registry.get('state-manager').botState;
+    risk.dailyGuard.ensureStartEquity(300, { force: true });
+    botState.balance.total = 294;
+    botState.balance.available = 294;
+    risk.syncEquityDailyRisk(botState);
     assert.equal(risk.isTradingAllowed().reason, 'daily_loss_stop');
     const st = risk.getDailyLossStatus();
     assert.ok(st.pausedUntil);
