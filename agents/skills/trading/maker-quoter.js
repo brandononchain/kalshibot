@@ -68,6 +68,11 @@ const {
   DEFAULTS: LIVE_RATE_DEFAULTS,
   numConfig: liveNumConfig,
 } = require('../../../lib/live-rate-limit');
+const {
+  effectiveMaxPositionSize,
+  positionIncreasingRoom,
+  restingSameDirectionQty,
+} = require('../../../lib/live-position-cap');
 
 const TICK = 0.01;
 const DEFAULT_SUMMARY_LOG_MS = 30000;
@@ -796,12 +801,11 @@ class MakerQuoter extends BaseSkill {
    */
   async ensureDailyStopAfterRestore({ now = Date.now() } = {}) {
     let settlements = null;
-    if (this.dryRun) {
-      try {
-        settlements = await this.reconcilePaperSettlements({ now });
-      } catch (err) {
-        settlements = { error: err.message };
-      }
+    try {
+      // Paper + live: book settlements into risk_daily and clear held inventory
+      settlements = await this.reconcilePaperSettlements({ now });
+    } catch (err) {
+      settlements = { error: err.message };
     }
 
     const guard = this.shadowConfigName
@@ -1471,21 +1475,57 @@ class MakerQuoter extends BaseSkill {
     return n;
   }
 
+  /** Absolute |net| contract cap: min(MAX_POSITION_SIZE, MAX_NET_INVENTORY, adaptive). */
+  _hardMaxContracts() {
+    return effectiveMaxPositionSize(
+      this.context?.config || {},
+      this._adaptiveMaxInventory
+    );
+  }
+
   _maxContractsForPrice(price) {
-    const configured = Number(this.context?.config?.MAX_POSITION_SIZE) || 15;
-    const maxPos = Number.isFinite(this._adaptiveMaxInventory)
-      ? Math.max(0, this._adaptiveMaxInventory)
-      : configured;
+    const maxPos = this._hardMaxContracts();
     const px = Math.max(Number(price) || TICK, TICK);
     // Cap contracts by dollar notional AND by a hard contract ceiling of maxPos
     // so a 12¢ bid cannot open 125 contracts on a $15 pilot limit.
-    const byNotional = Math.max(1, Math.floor(maxPos / px));
-    const byContracts = Math.max(1, Math.floor(maxPos));
+    const byNotional = Math.max(0, Math.floor(maxPos / px));
+    const byContracts = Math.max(0, Math.floor(maxPos));
     let cap = Math.min(byNotional, byContracts);
     if (this.maxContractsPerOrder != null) {
       cap = Math.min(cap, this.maxContractsPerOrder);
     }
-    return cap;
+    return Math.max(0, cap);
+  }
+
+  /**
+   * Room to increase |net| on the long (YES bid) or short (NO bid / YES ask) side.
+   * Live place sizing counts resting same-direction qty. Fill matching / paper
+   * must exclude the active quote's own remaining (converting rest→pos).
+   * Returns 0 at/over the hard cap.
+   */
+  _increasingRoom(ticker, direction, opts = {}) {
+    const excludeActiveResting = opts.excludeActiveResting != null
+      ? Boolean(opts.excludeActiveResting)
+      : Boolean(this.dryRun); // paper fills: never count own resting against itself
+    const qty = this._signedQty(ticker);
+    const absPos = Math.abs(qty);
+    const state = this.context?.registry?.get?.('state-manager')?.botState;
+    const active = excludeActiveResting ? null : (this.activeQuotes.get(ticker) || null);
+    let resting = restingSameDirectionQty({
+      direction,
+      activeQuote: active,
+      // Paper / fill paths: ignore pending too (active quote is source of truth)
+      pendingOrders: excludeActiveResting ? [] : (state?.pendingOrders || []),
+      ticker,
+    });
+    // Place sizing applies per-order cap; fill matching uses only the hard |net| cap
+    // so a resting 10-lot can still fill up to MAX_POSITION_SIZE.
+    return positionIncreasingRoom({
+      absPosition: absPos,
+      restingSameDirection: resting,
+      maxPositionSize: this._hardMaxContracts(),
+      maxContractsPerOrder: excludeActiveResting ? null : this.maxContractsPerOrder,
+    });
   }
 
   /**
@@ -1516,31 +1556,27 @@ class MakerQuoter extends BaseSkill {
     return this._inv(ticker).qty;
   }
 
-  _buyRoom(ticker, price) {
+  _buyRoom(ticker, price, opts = {}) {
     const qty = this._signedQty(ticker);
     // Keep paper ledger qty in sync for live so flatten/daily-stop see it
     if (!this.dryRun) this._inv(ticker).qty = qty;
-    const maxPos = this._maxContractsForPrice(price);
-    const perMarketRoom = Math.max(0, maxPos - qty);
-    const maxNet = Number(this.context?.config?.MAX_NET_INVENTORY) || 45;
-    // When covering a short, abs exposure falls — don't burn net room on closes.
+    // When covering a short, abs exposure falls — cover up to |qty|, then
+    // only open long with increasing-room (hard cap − resting).
     if (qty < 0) {
-      const coverRoom = Math.min(perMarketRoom, -qty);
-      const openLongRoom = Math.max(0, perMarketRoom + qty); // = maxPos after flat
-      const netRoom = Math.max(0, maxNet - this._netInventoryContracts());
-      return coverRoom + Math.min(openLongRoom, netRoom);
+      const coverRoom = Math.min(Math.max(0, -qty), this._maxContractsForPrice(price));
+      const openLongRoom = this._increasingRoom(ticker, 'long', opts);
+      return coverRoom + openLongRoom;
     }
-    const netRoom = Math.max(0, maxNet - this._netInventoryContracts());
-    return Math.min(perMarketRoom, netRoom);
+    return this._increasingRoom(ticker, 'long', opts);
   }
 
   /**
    * Room on the ask / short-YES side:
    *  - qty > 0: sell YES up to held inventory (reduce long)
-   *  - qty <= 0 (non-legacy): buy NO / short YES up to maxPosition
+   *  - qty <= 0 (non-legacy): buy NO / short YES up to hard |net| cap − resting
    *  - legacyLongOnly: long-only — cannot sell without inventory
    */
-  _sellRoom(ticker, yesPrice = null) {
+  _sellRoom(ticker, yesPrice = null, opts = {}) {
     const qty = this._signedQty(ticker);
     if (!this.dryRun) this._inv(ticker).qty = qty;
     if (this._longOnlyFlat()) {
@@ -1549,17 +1585,12 @@ class MakerQuoter extends BaseSkill {
     if (qty > 0) {
       return qty;
     }
-    const px = Number.isFinite(yesPrice) ? yesPrice : (1 - TICK);
-    const maxPos = this._maxContractsForPrice(Math.max(TICK, Math.min(1 - TICK, px)));
-    const perMarketRoom = Math.max(0, maxPos - Math.abs(qty));
-    const maxNet = Number(this.context?.config?.MAX_NET_INVENTORY) || 45;
-    const netRoom = Math.max(0, maxNet - this._netInventoryContracts());
-    return Math.min(perMarketRoom, netRoom);
+    return this._increasingRoom(ticker, 'short', opts);
   }
 
   /** Alias used by quote sizing for clarity */
-  _askRoom(ticker, yesPrice = null) {
-    return this._sellRoom(ticker, yesPrice);
+  _askRoom(ticker, yesPrice = null, opts = {}) {
+    return this._sellRoom(ticker, yesPrice, opts);
   }
 
   _markMid(ticker) {
@@ -2764,15 +2795,20 @@ class MakerQuoter extends BaseSkill {
   }
 
   /**
-   * DRY_RUN reconciler: settle expired paper positions via Kalshi V2 market
-   * status/result, clear stale quotes, and free the global inventory cap.
+   * Reconcile expired maker positions (paper + live) via Kalshi market
+   * status/result. Clears inventory/openPositions, records risk_daily PnL,
+   * and frees the position cap so a stop-before-settlement still books the
+   * settlement into daily realized.
    */
   async reconcilePaperSettlements({ now = Date.now() } = {}) {
-    if (!this.dryRun) return { checked: 0, settled: 0, pending: 0 };
-
     const state = this.context?.registry?.get?.('state-manager')?.botState;
     for (const market of state?.activeMarkets || []) {
       if (market?.ticker && market.closeTime) this._touchCloseTime(market.ticker, market.closeTime);
+    }
+
+    // Also adopt closeTimes from openPositions / bot_positions
+    for (const p of state?.openPositions || []) {
+      if (p?.ticker && Number(p.closeTime) > 0) this._touchCloseTime(p.ticker, Number(p.closeTime));
     }
 
     // Cancel quotes on expired markets immediately (do not wait for finalized)
@@ -2788,11 +2824,23 @@ class MakerQuoter extends BaseSkill {
     const results = [];
     let settled = 0;
 
-    for (const [ticker, inv] of [...this.inventory.entries()]) {
-      if (inv.qty === 0) continue;
-      const closeTime = inv.closeTime;
+    const tickers = new Set([
+      ...this.inventory.keys(),
+      ...(state?.openPositions || []).map((p) => p.ticker).filter(Boolean),
+    ]);
+
+    for (const ticker of tickers) {
+      const inv = this._inv(ticker);
+      const posLegs = (state?.openPositions || []).filter((p) => p.ticker === ticker && !p.dryRun);
+      const signedFromPos = signedContractsFromPositions(posLegs, ticker);
+      if (inv.qty === 0 && !(Math.abs(signedFromPos) > 0)) continue;
+
+      const closeTime = inv.closeTime
+        || posLegs.map((p) => Number(p.closeTime)).find((t) => t > 0);
       const expired = Number.isFinite(closeTime) && closeTime <= now;
-      if (!expired) continue;
+      // Skip markets still open; if closeTime missing, still probe (stale held)
+      if (Number.isFinite(closeTime) && closeTime > now) continue;
+      if (!expired && !Number.isFinite(closeTime) && this.dryRun) continue;
 
       if (!client?.fetchMarket) {
         results.push({ ticker, settled: false, reason: 'no_client' });
@@ -2807,19 +2855,59 @@ class MakerQuoter extends BaseSkill {
           || status === 'finalized'
           || status === 'settled';
         if (!done || (result !== 'yes' && result !== 'no')) {
-          results.push({
-            ticker,
-            settled: false,
-            reason: 'not_settled_yet',
-            status: market?.status ?? null,
-            result: market?.result ?? null,
-          });
+          if (expired || !this.dryRun) {
+            results.push({
+              ticker,
+              settled: false,
+              reason: 'not_settled_yet',
+              status: market?.status ?? null,
+              result: market?.result ?? null,
+            });
+          }
           continue;
         }
+        // Sync inventory from openPositions if maker ledger was flat but state held
+        if (inv.qty === 0 && Math.abs(signedFromPos) > 0) {
+          this.adoptLivePositions(posLegs, { clear: false });
+        }
         const settlementPrice = result === 'yes' ? 1 : 0;
+        const qtyBefore = this._inv(ticker).qty;
         const out = this.settlePaper({ ticker, settlementPrice, result });
-        if (out.settled && out.qty !== 0) settled += 1;
-        results.push({ ticker, ...out });
+        // Clear live openPositions + SQLite so dashboard stops showing held
+        if (state?.openPositions) {
+          const removed = state.openPositions.filter((p) => p.ticker === ticker);
+          state.openPositions = state.openPositions.filter((p) => p.ticker !== ticker);
+          if (this.tradingStore) {
+            for (const p of removed) {
+              const oid = p.orderId || p.id;
+              if (!oid) continue;
+              try {
+                if (!this.tradingStore.getSettlement(oid)) {
+                  const won = String(p.side).toLowerCase() === result;
+                  const filled = Number(p.remainingContracts ?? p.filledContracts ?? p.contracts) || 0;
+                  const cost = Number(p.totalCost) || 0;
+                  const payout = won ? filled : 0;
+                  const pnl = payout - cost;
+                  this.tradingStore.recordSettlement({
+                    orderId: oid,
+                    ticker,
+                    side: p.side,
+                    filled,
+                    won,
+                    pnl,
+                    payout,
+                    cost,
+                    result,
+                  });
+                } else {
+                  this.tradingStore.removePosition(oid);
+                }
+              } catch (_) { /* ignore */ }
+            }
+          }
+        }
+        if (out.settled && qtyBefore !== 0) settled += 1;
+        results.push({ ticker, ...out, live: !this.dryRun });
       } catch (err) {
         results.push({ ticker, settled: false, reason: err.message });
       }
@@ -2830,6 +2918,7 @@ class MakerQuoter extends BaseSkill {
       settled,
       pending: this._expiredPendingCount(now),
       results,
+      live: !this.dryRun,
     };
   }
 
@@ -3230,6 +3319,25 @@ class MakerQuoter extends BaseSkill {
       return { ok: true, cancelled: 0, dry: true };
     }
 
+    const markCanceled = (orderId, status = 'canceled') => {
+      if (state) {
+        const pending = (state.pendingOrders || []).find((p) => p.orderId === orderId);
+        state.pendingOrders = (state.pendingOrders || [])
+          .filter((p) => p.orderId !== orderId);
+        if (this.tradingStore) {
+          try {
+            this.tradingStore.saveOrder({
+              ...(pending || { orderId, ticker }),
+              orderId,
+              ticker,
+              status,
+              orderStatus: status,
+            });
+          } catch (_) { /* ignore */ }
+        }
+      }
+    };
+
     for (const orderId of ids) {
       try {
         await client.cancelOrder(orderId, { marketTicker: ticker });
@@ -3245,14 +3353,14 @@ class MakerQuoter extends BaseSkill {
           const st = String(o?.status || '').toLowerCase();
           if (!o || st === 'canceled' || st === 'cancelled' || st === 'executed') {
             remaining.delete(orderId);
-            // Drop from pendingOrders when fully done
-            if (state && (st === 'canceled' || st === 'cancelled' || !o)) {
-              state.pendingOrders = (state.pendingOrders || [])
-                .filter((p) => p.orderId !== orderId);
-            }
+            markCanceled(orderId, st === 'executed' ? 'executed' : 'canceled');
           }
-        } catch (_) {
-          remaining.delete(orderId);
+        } catch (err) {
+          const code = err?.response?.status ?? err?.status;
+          if (code === 404 || !code) {
+            remaining.delete(orderId);
+            markCanceled(orderId, 'canceled');
+          }
         }
       }
       if (remaining.size) await this._sleep(120);
@@ -3274,6 +3382,9 @@ class MakerQuoter extends BaseSkill {
             remaining: still.map((o) => o.orderId),
           };
         }
+        // Open-orders says gone — mark any leftover ids canceled
+        for (const orderId of remaining) markCanceled(orderId, 'canceled');
+        remaining.clear();
       } catch (err) {
         console.error(`[MakerQuoter] cancel confirm re-query failed: ${err.message}`);
         return { ok: false, reason: 'cancel_requery_failed', error: err.message };
@@ -3955,9 +4066,28 @@ class MakerQuoter extends BaseSkill {
       };
     }
 
-    // LIVE: min re-quote interval + price hysteresis — do not cancel/replace
-    // unless the interval elapsed AND target price moved ≥ hysteresis (1¢)
-    // or a missing side needs to be (re)placed.
+    // Preview live sizes for hysteresis / cap enforcement (resting counts against room)
+    const previewBidPx = quotes.bid;
+    const previewAskPx = quotes.ask;
+    const previewBidSize = previewBidPx != null && !askOnly
+      ? Math.min(
+        inventory >= 0
+          ? this._openingSizeCap(previewBidPx, secondsUntilClose)
+          : this._maxContractsForPrice(previewBidPx),
+        Math.max(0, this._buyRoom(ticker, previewBidPx))
+      )
+      : 0;
+    const previewAskSize = previewAskPx != null && !bidOnly
+      ? Math.min(
+        inventory <= 0
+          ? this._openingSizeCap(previewAskPx, secondsUntilClose)
+          : this._maxContractsForPrice(previewAskPx),
+        Math.max(0, this._sellRoom(ticker, previewAskPx))
+      )
+      : 0;
+
+    // LIVE: min re-quote interval + price/size hysteresis — cancel/replace when
+    // price moved ≥1¢ OR target size changed (esp. cap shrink), or a side is missing.
     if (!this.dryRun && existing && (existing.bidOrderId || existing.askOrderId)) {
       const lastQ = this._lastLiveQuoteAt.get(ticker) || 0;
       const withinMinInterval = this.liveMinRequoteMs > 0
@@ -3969,9 +4099,21 @@ class MakerQuoter extends BaseSkill {
       const askNear = (quotes.ask == null && existing.ask == null)
         || (quotes.ask != null && existing.ask != null
           && Math.abs(quotes.ask - existing.ask) + 1e-12 < hyst);
-      const needBid = quotes.bid != null && !existing.bidOrderId;
-      const needAsk = quotes.ask != null && !existing.askOrderId;
-      if (withinMinInterval && !needBid && !needAsk) {
+      const needBid = quotes.bid != null && !existing.bidOrderId && previewBidSize > 0;
+      const needAsk = quotes.ask != null && !existing.askOrderId && previewAskSize > 0;
+      const existingBidSz = Math.max(0, Number(existing.bidRemaining ?? existing.bidSize) || 0);
+      const existingAskSz = Math.max(0, Number(existing.askRemaining ?? existing.askSize) || 0);
+      const wantBidSz = quotes.bid != null ? previewBidSize : 0;
+      const wantAskSz = quotes.ask != null ? previewAskSize : 0;
+      const sizeChanged = (existing.bidOrderId && Math.abs(existingBidSz - wantBidSz) > 1e-9)
+        || (existing.askOrderId && Math.abs(existingAskSz - wantAskSz) > 1e-9)
+        || (existing.bidOrderId && wantBidSz <= 0)
+        || (existing.askOrderId && wantAskSz <= 0);
+      // Cap hit: cancel increasing-side resting immediately (do not wait for interval)
+      if (sizeChanged && (wantBidSz <= 0 || wantAskSz <= 0
+        || wantBidSz < existingBidSz - 1e-9 || wantAskSz < existingAskSz - 1e-9)) {
+        // fall through to cancel/replace
+      } else if (withinMinInterval && !needBid && !needAsk && !sizeChanged) {
         existing.pFair = fair.probUp;
         existing.inventory = inventory;
         existing.closeTime = market.closeTime;
@@ -3984,8 +4126,7 @@ class MakerQuoter extends BaseSkill {
           quotes,
           inventory,
         };
-      }
-      if (bidNear && askNear && !needBid && !needAsk) {
+      } else if (bidNear && askNear && !needBid && !needAsk && !sizeChanged) {
         existing.pFair = fair.probUp;
         existing.inventory = inventory;
         existing.closeTime = market.closeTime;
@@ -4073,6 +4214,7 @@ class MakerQuoter extends BaseSkill {
     const liveBid = quotes.bid;
     const liveAsk = quotes.ask;
     // Ramp only limits inventory-increasing size; exits use full held inventory.
+    // After cancel, exclude active resting so room reflects post-cancel capacity.
     const bidOpeningCap = liveBid != null
       ? (inventory >= 0
         ? this._openingSizeCap(liveBid, secondsUntilClose)
@@ -4083,28 +4225,17 @@ class MakerQuoter extends BaseSkill {
         ? this._openingSizeCap(liveAsk, secondsUntilClose)
         : this._maxContractsForPrice(liveAsk))
       : 0;
-    const bidSize = liveBid != null
-      ? Math.min(
-        bidOpeningCap,
-        this._buyRoom(ticker, liveBid) || bidOpeningCap
-      )
-      : 0;
-    const askSize = liveAsk != null
-      ? Math.min(
-        askOpeningCap,
-        Math.max(this._longOnlyFlat() ? 0 : 1, this._sellRoom(ticker, liveAsk))
-      )
-      : 0;
+    // Never floor a zero room up to 1 — that is what blew past MAX_POSITION_SIZE.
+    const bidRoom = liveBid != null ? Math.max(0, this._buyRoom(ticker, liveBid)) : 0;
+    const askRoom = liveAsk != null ? Math.max(0, this._sellRoom(ticker, liveAsk)) : 0;
+    const bidSize = liveBid != null ? Math.min(bidOpeningCap, bidRoom) : 0;
+    const askSize = liveAsk != null ? Math.min(askOpeningCap, askRoom) : 0;
     // Two-sided when flat: paper ask size uses short-YES / NO-buy room
     const paperAskSize = this.dryRun
-      ? (liveAsk != null
-        ? Math.min(askOpeningCap, Math.max(0, this._sellRoom(ticker, liveAsk)))
-        : 0)
+      ? (liveAsk != null ? Math.min(askOpeningCap, askRoom) : 0)
       : askSize;
     const paperBidSize = this.dryRun
-      ? (liveBid != null
-        ? Math.min(bidOpeningCap, Math.max(0, this._buyRoom(ticker, liveBid)))
-        : 0)
+      ? (liveBid != null ? Math.min(bidOpeningCap, bidRoom) : 0)
       : bidSize;
 
     // Live mismatch: only allow reducing/flattening quotes, not new inventory
@@ -4126,25 +4257,40 @@ class MakerQuoter extends BaseSkill {
       return { quoted: false, reason: 'no_inventory_room', shield };
     }
     if (!this.dryRun && liveBidSize <= 0 && liveAskSize <= 0) {
+      // Cap or room exhausted — ensure no resting increasing-side orders remain
+      if (existing && (existing.bidOrderId || existing.askOrderId)) {
+        await this._cancelLiveQuotesConfirmed(ticker);
+      }
       return {
         quoted: false,
-        reason: blockAdd ? 'live_reconcile_mismatch' : 'post_only_no_size',
+        reason: blockAdd ? 'live_reconcile_mismatch' : 'position_cap_no_room',
         shield,
         liveReconcile,
+        inventory,
+        hardMax: this._hardMaxContracts(),
       };
     }
 
     const client = kalshi.getClient();
-    const size = this.dryRun ? Math.max(paperBidSize, paperAskSize, 1) : Math.max(1, liveBidSize, liveAskSize);
+    const size = this.dryRun
+      ? Math.max(paperBidSize, paperAskSize, 1)
+      : Math.max(liveBidSize, liveAskSize, 0);
     const restGen = this._marketEventGeneration;
 
-    const bidIntent = liveBid != null && (this.dryRun ? paperBidSize > 0 : liveBidSize > 0)
+    const bidCount = this.dryRun
+      ? Math.max(0, Math.floor(paperBidSize))
+      : Math.max(0, Math.floor(liveBidSize));
+    const askCount = this.dryRun
+      ? Math.max(0, Math.floor(paperAskSize))
+      : Math.max(0, Math.floor(liveAskSize));
+
+    const bidIntent = liveBid != null && bidCount > 0
       ? buildCreateOrderV2({
       ticker,
       outcomeSide: 'yes',
       action: 'buy',
       priceDecimal: liveBid,
-      count: this.dryRun ? Math.max(1, paperBidSize) : Math.max(1, liveBidSize),
+      count: bidCount,
       clientOrderId: `maker-bid-${Date.now()}`,
       postOnly: true,
       timeInForce: 'good_till_canceled',
@@ -4152,13 +4298,13 @@ class MakerQuoter extends BaseSkill {
     // LIVE ask when flat/short: post NO bid at (1 - ask) — economically short YES.
     // When long: sell YES at ask. Paper path tracks YES-ask price and fills as NO when flat.
     const askIsNoBid = !this._longOnlyFlat() && inventory <= 0 && liveAsk != null;
-    const askIntent = liveAsk != null && (this.dryRun ? paperAskSize > 0 : liveAskSize > 0)
+    const askIntent = liveAsk != null && askCount > 0
       ? buildCreateOrderV2({
       ticker,
       outcomeSide: askIsNoBid ? 'no' : 'yes',
       action: askIsNoBid ? 'buy' : 'sell',
       priceDecimal: askIsNoBid ? roundTick(1 - liveAsk, tick) : liveAsk,
-      count: this.dryRun ? Math.max(1, paperAskSize || 1) : Math.max(1, liveAskSize),
+      count: askCount,
       clientOrderId: `maker-ask-${Date.now()}`,
       postOnly: true,
       timeInForce: 'good_till_canceled',
@@ -4170,12 +4316,13 @@ class MakerQuoter extends BaseSkill {
       if (orderExecutor.canSubmitLive()) {
         const stateForCaps = this.context.registry.get('state-manager')?.botState;
         // Never more than one resting order per side (cancel confirmed above)
-        if (bidIntent && liveBidSize > 0) {
+        if (bidIntent && bidCount > 0) {
           const cap = orderExecutor.enforceLiveOrderCaps?.({
-            count: liveBidSize,
+            count: bidCount,
             priceDecimal: liveBid,
             state: stateForCaps,
             action: 'buy',
+            outcomeSide: 'yes',
             ticker,
             currentPositionContracts: inventory,
           });
@@ -4190,18 +4337,19 @@ class MakerQuoter extends BaseSkill {
             side: 'yes',
             action: 'buy',
             priceDecimal: liveBid,
-            contracts: liveBidSize,
+            contracts: bidCount,
             signalType: 'maker_bid',
             closeTime: market.closeTime,
           });
         }
-        if (askIntent && liveAskSize > 0) {
+        if (askIntent && askCount > 0) {
           const askPx = askIsNoBid ? roundTick(1 - liveAsk, tick) : liveAsk;
           const cap = orderExecutor.enforceLiveOrderCaps?.({
-            count: liveAskSize,
+            count: askCount,
             priceDecimal: askPx,
             state: stateForCaps,
             action: askIsNoBid ? 'buy' : 'sell',
+            outcomeSide: askIsNoBid ? 'no' : 'yes',
             ticker,
             currentPositionContracts: inventory,
           });
@@ -4225,7 +4373,7 @@ class MakerQuoter extends BaseSkill {
             side: askIsNoBid ? 'no' : 'yes',
             action: askIsNoBid ? 'buy' : 'sell',
             priceDecimal: askPx,
-            contracts: liveAskSize,
+            contracts: askCount,
             signalType: askIsNoBid ? 'maker_no_bid' : 'maker_ask',
             closeTime: market.closeTime,
           });
@@ -4244,7 +4392,7 @@ class MakerQuoter extends BaseSkill {
       const bidRest = liveBid != null
         ? restSideState({
           price: liveBid,
-          size: this.dryRun ? paperBidSize : (liveBidSize || 0),
+          size: this.dryRun ? paperBidSize : bidCount,
           side: 'bid',
           bookQuotes,
           now: placedAt,
@@ -4256,7 +4404,7 @@ class MakerQuoter extends BaseSkill {
       const askRest = liveAsk != null
         ? restSideState({
           price: liveAsk,
-          size: this.dryRun ? paperAskSize : (liveAskSize || 0),
+          size: this.dryRun ? paperAskSize : askCount,
           side: 'ask',
           bookQuotes,
           now: placedAt,
@@ -4273,20 +4421,20 @@ class MakerQuoter extends BaseSkill {
         askOrderId: askOrder?.orderId || askOrder?.order_id || null,
         bid: liveBid,
         ask: liveAsk,
-        bidSize: this.dryRun ? paperBidSize : (liveBidSize || 0),
-        askSize: this.dryRun ? paperAskSize : (liveAskSize || 0),
-        bidRemaining: this.dryRun ? paperBidSize : (liveBidSize || 0),
-        askRemaining: this.dryRun ? paperAskSize : (liveAskSize || 0),
+        bidSize: this.dryRun ? paperBidSize : bidCount,
+        askSize: this.dryRun ? paperAskSize : askCount,
+        bidRemaining: this.dryRun ? paperBidSize : bidCount,
+        askRemaining: this.dryRun ? paperAskSize : askCount,
         bidQueue: bidRest.queueAhead,
         askQueue: askRest.queueAhead,
         bidDisplayedSize: bidRest.displayedSize,
         askDisplayedSize: askRest.displayedSize,
         bidPendingTradeVol: 0,
         askPendingTradeVol: 0,
-        bidRestingAt: (paperBidSize > 0 || liveBidSize > 0) ? placedAt : null,
-        askRestingAt: (paperAskSize > 0 || liveAskSize > 0) ? placedAt : null,
-        bidEligibleAt: (paperBidSize > 0 || liveBidSize > 0) ? bidRest.eligibleAt : null,
-        askEligibleAt: (paperAskSize > 0 || liveAskSize > 0) ? askRest.eligibleAt : null,
+        bidRestingAt: bidCount > 0 ? placedAt : null,
+        askRestingAt: askCount > 0 ? placedAt : null,
+        bidEligibleAt: bidCount > 0 ? bidRest.eligibleAt : null,
+        askEligibleAt: askCount > 0 ? askRest.eligibleAt : null,
         bidGhost: null,
         askGhost: null,
         bidRestGeneration: restGen,

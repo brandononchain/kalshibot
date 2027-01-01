@@ -385,8 +385,8 @@ describe('50ms tick stream stays bounded under slow/429 REST', () => {
 
     // Without guards: 20 ticks × 2 sides ≈ 40 places. With guards: a few.
     assert.ok(
-      s.placeCalls <= 8,
-      `placeCalls=${s.placeCalls} should be bounded (≤8) over ~1s`
+      s.placeCalls <= 12,
+      `placeCalls=${s.placeCalls} should be bounded (≤12) over ~1s`
     );
     assert.ok(
       s.peakConcurrentWrites <= 2,

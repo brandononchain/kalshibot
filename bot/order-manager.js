@@ -153,8 +153,30 @@ class OrderManager {
   }
 
   async _checkOrder(pendingOrder) {
-    const kalshiOrder = await this.kalshi.getOrder(pendingOrder.orderId);
-    if (!kalshiOrder) return;
+    let kalshiOrder;
+    try {
+      kalshiOrder = await this.kalshi.getOrder(pendingOrder.orderId);
+    } catch (err) {
+      const status = err?.response?.status ?? err?.status;
+      if (status === 404) {
+        // Gone on exchange — mark canceled and stop polling
+        this._finalizePendingOrder(pendingOrder, {
+          status: 'canceled',
+          fill_count: pendingOrder.fillCount || 0,
+          fillCount: pendingOrder.fillCount || 0,
+        });
+        return;
+      }
+      throw err;
+    }
+    if (!kalshiOrder) {
+      this._finalizePendingOrder(pendingOrder, {
+        status: 'canceled',
+        fill_count: pendingOrder.fillCount || 0,
+        fillCount: pendingOrder.fillCount || 0,
+      });
+      return;
+    }
 
     const currentFills = extractFillCount(kalshiOrder);
     const prevFills = pendingOrder.fillCount || 0;

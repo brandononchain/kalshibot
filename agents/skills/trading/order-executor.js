@@ -102,7 +102,7 @@ class OrderExecutor extends BaseSkill {
 
   /**
    * Hard caps before any live order. Returns null if ok, else { blocked, reason }.
-   * @param {{ action?: string, ticker?: string, currentPositionContracts?: number }} [opts]
+   * @param {{ action?: string, outcomeSide?: string, ticker?: string, currentPositionContracts?: number, increasesPosition?: boolean }} [opts]
    */
   enforceLiveOrderCaps({
     count,
@@ -110,9 +110,15 @@ class OrderExecutor extends BaseSkill {
     state,
     additionalCost = null,
     action = 'buy',
+    outcomeSide = 'yes',
     ticker = null,
     currentPositionContracts = null,
+    increasesPosition = null,
   } = {}) {
+    const {
+      effectiveMaxPositionSize,
+      orderIncreasesAbsPosition,
+    } = require('../../../lib/live-position-cap');
     const contracts = Number(count);
     if (this.maxContractsPerOrder != null) {
       if (!Number.isFinite(contracts) || contracts <= 0) {
@@ -128,30 +134,49 @@ class OrderExecutor extends BaseSkill {
       }
     }
 
-    // Per-market position cap (MAX_POSITION_SIZE) when we know current position
-    const maxPos = Number(this.maxPositionSize);
+    // Absolute per-ticker |net| cap (YES/NO netted). Prefer tighter of
+    // MAX_POSITION_SIZE and MAX_NET_INVENTORY when both are configured.
+    const maxPos = effectiveMaxPositionSize({
+      MAX_POSITION_SIZE: this.maxPositionSize,
+      MAX_NET_INVENTORY: this.context?.config?.MAX_NET_INVENTORY,
+    });
     if (
       Number.isFinite(maxPos)
       && maxPos > 0
       && Number.isFinite(currentPositionContracts)
-      && String(action).toLowerCase() === 'buy'
     ) {
-      const after = Math.abs(currentPositionContracts) + contracts;
-      // Only bind when opening/adding inventory in the same direction
-      if (currentPositionContracts >= 0 && after > maxPos + 1e-9) {
-        return {
-          blocked: true,
-          reason: 'max_position_size',
-          max: maxPos,
-          current: currentPositionContracts,
-          requested: contracts,
-          ticker,
-        };
-      }
-      if (currentPositionContracts < 0) {
-        // Buying YES covers short; only block open-long remainder beyond max
-        const openLong = Math.max(0, contracts + currentPositionContracts);
-        if (openLong > maxPos + 1e-9) {
+      const increases = increasesPosition == null
+        ? orderIncreasesAbsPosition({
+          currentPositionContracts,
+          action,
+          outcomeSide,
+          count: contracts,
+        })
+        : Boolean(increasesPosition);
+      if (increases) {
+        const afterAbs = Math.abs(Number(currentPositionContracts)) + contracts;
+        if (afterAbs > maxPos + 1e-9) {
+          return {
+            blocked: true,
+            reason: 'max_position_size',
+            max: maxPos,
+            current: currentPositionContracts,
+            requested: contracts,
+            ticker,
+          };
+        }
+      } else {
+        // Covering / reducing: still block flipping past max in the other direction
+        const qty = Number(currentPositionContracts) || 0;
+        const act = String(action || 'buy').toLowerCase();
+        const side = String(outcomeSide || 'yes').toLowerCase();
+        let delta = 0;
+        if (act === 'buy' && side === 'yes') delta = contracts;
+        else if (act === 'buy' && side === 'no') delta = -contracts;
+        else if (act === 'sell' && side === 'yes') delta = -contracts;
+        else if (act === 'sell' && side === 'no') delta = contracts;
+        const next = qty + delta;
+        if (Math.abs(next) > maxPos + 1e-9) {
           return {
             blocked: true,
             reason: 'max_position_size',
