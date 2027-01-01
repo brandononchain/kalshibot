@@ -275,15 +275,20 @@ class KalshiMarketData extends BaseSkill {
     try {
       const beforePrune = state.openPositions.length;
       state.openPositions = state.openPositions.filter((p) => {
-        if ((p.filledContracts || 0) === 0 && p.type !== 'RECONCILED') return false;
+        if ((p.filledContracts || 0) === 0 && p.type !== 'RECONCILED' && p.type !== 'RESTORED') {
+          return false;
+        }
         return true;
       });
       const pruned = beforePrune - state.openPositions.length;
 
-      // Cancel exchange-side stale bot orders instead of only clearing local state
+      // Startup order reconcile: cancel orphaned maker quotes; adopt other bot orders.
       const orderExecutor = this.context.registry.get('order-executor');
-      if (orderExecutor) {
-        await orderExecutor.cancelStaleOpenOrders(this);
+      let orders = { cancelled: 0, adopted: 0 };
+      if (orderExecutor?.reconcileOpenOrders) {
+        orders = await orderExecutor.reconcileOpenOrders(this);
+      } else if (orderExecutor) {
+        orders = await orderExecutor.cancelStaleOpenOrders(this);
       } else {
         state.pendingOrders = [];
       }
@@ -314,51 +319,92 @@ class KalshiMarketData extends BaseSkill {
 
       let added = 0;
       let removed = 0;
+      let updated = 0;
 
-      for (const [key, kp] of kalshiMap) {
-        if (!localMap.has(key)) {
-          const pos = {
-            orderId: `reconciled-${kp.ticker}-${kp.side}-${Date.now()}`,
-            clientOrderId: 'reconciled',
-            ticker: kp.ticker,
-            type: 'RECONCILED',
-            side: kp.side,
-            contracts: kp.contracts,
-            filledContracts: kp.contracts,
-            remainingContracts: kp.contracts,
-            priceCents: 0,
-            priceDecimal: 0,
-            totalCost: 0,
-            edge: 0,
-            modelProb: 0,
-            reason: 'Reconciled from Kalshi portfolio',
-            entryTime: Date.now(),
-            closeTime: 0,
-            status: 'executed',
-            isDualSide: false,
-          };
-          state.openPositions.push(pos);
-          if (this.context.tradingStore) this.context.tradingStore.savePosition(pos);
-          added++;
+      const buildReconciledPos = (kp) => {
+        const contracts = Number(kp.contracts) || 0;
+        const exposure = Number(kp.marketExposure);
+        let priceDecimal = 0;
+        let totalCost = 0;
+        if (Number.isFinite(exposure) && exposure > 0 && contracts > 0) {
+          totalCost = exposure;
+          // market_exposure is premium locked (YES cost or NO cost)
+          priceDecimal = Math.min(0.99, Math.max(0.01, exposure / contracts));
+          if (kp.side === 'no') {
+            // Store YES-equivalent entry for maker inventory adoption
+            priceDecimal = Math.min(0.99, Math.max(0.01, 1 - priceDecimal));
+          }
         }
-      }
+        let closeTime = 0;
+        const market = (state.activeMarkets || []).find((m) => m.ticker === kp.ticker);
+        if (Number.isFinite(market?.closeTime)) closeTime = market.closeTime;
+        return {
+          orderId: `reconciled-${kp.ticker}-${kp.side}`,
+          clientOrderId: 'reconciled',
+          ticker: kp.ticker,
+          type: 'RECONCILED',
+          side: kp.side,
+          contracts,
+          filledContracts: contracts,
+          remainingContracts: contracts,
+          priceCents: Math.round(priceDecimal * 100),
+          priceDecimal,
+          totalCost,
+          edge: 0,
+          modelProb: 0,
+          reason: 'Reconciled from Kalshi portfolio',
+          entryTime: Date.now(),
+          closeTime,
+          status: 'executed',
+          isDualSide: false,
+          realizedPnl: kp.realizedPnl ?? null,
+        };
+      };
 
-      const tickersToRemove = [];
+      // Authoritative replace from exchange: drop live locals missing on Kalshi,
+      // upsert every Kalshi position so caps see real size + cost basis.
       for (const [key, lp] of localMap) {
         if (!kalshiMap.has(key)) {
           for (const pos of lp.positions) {
             if (pos.dryRun) continue;
-            tickersToRemove.push(pos.orderId);
+            state.openPositions = state.openPositions.filter((p) => p.orderId !== pos.orderId);
+            removed += 1;
           }
-          removed += lp.positions.filter((p) => !p.dryRun).length;
         }
       }
-      if (tickersToRemove.length > 0) {
-        state.openPositions = state.openPositions.filter((p) => !tickersToRemove.includes(p.orderId));
+
+      for (const [, kp] of kalshiMap) {
+        const key = `${kp.ticker}:${kp.side}`;
+        const existing = state.openPositions.find(
+          (p) => !p.dryRun && p.ticker === kp.ticker && p.side === kp.side
+        );
+        const pos = buildReconciledPos(kp);
+        if (existing) {
+          existing.contracts = pos.contracts;
+          existing.filledContracts = pos.filledContracts;
+          existing.remainingContracts = pos.remainingContracts;
+          if (!(Number(existing.totalCost) > 0) && pos.totalCost > 0) {
+            existing.totalCost = pos.totalCost;
+            existing.priceDecimal = pos.priceDecimal;
+            existing.priceCents = pos.priceCents;
+          }
+          if (!existing.closeTime && pos.closeTime) existing.closeTime = pos.closeTime;
+          existing.type = existing.type || 'RECONCILED';
+          if (this.context.tradingStore) this.context.tradingStore.savePosition(existing);
+          updated += 1;
+        } else {
+          state.openPositions.push(pos);
+          if (this.context.tradingStore) this.context.tradingStore.savePosition(pos);
+          added += 1;
+        }
       }
 
-      // Restore from SQLite on empty local after restart
-      if (this.context.tradingStore && state.openPositions.length === 0) {
+      // SQLite fallback only when exchange returned nothing (offline / dry)
+      if (
+        this.context.tradingStore
+        && kalshiPositions.length === 0
+        && state.openPositions.filter((p) => !p.dryRun).length === 0
+      ) {
         for (const row of this.context.tradingStore.listOpenPositions()) {
           state.openPositions.push({
             orderId: row.order_id || row.id,
@@ -375,11 +421,29 @@ class KalshiMarketData extends BaseSkill {
             status: row.status || 'open',
             exitOrderId: row.exit_order_id,
           });
+          added += 1;
         }
       }
 
-      if (added > 0 || removed > 0 || pruned > 0) state.saveNow();
-      return { added, removed, pruned, total: state.openPositions.length };
+      // Sync maker inventory so daily-stop flatten / inventory limits see exposure.
+      const maker = this.context.registry.get('maker-quoter');
+      let adopted = null;
+      if (maker?.adoptLivePositions && !maker.dryRun) {
+        adopted = maker.adoptLivePositions(
+          state.openPositions.filter((p) => !p.dryRun)
+        );
+      }
+
+      if (added > 0 || removed > 0 || pruned > 0 || updated > 0) state.saveNow();
+      return {
+        added,
+        removed,
+        pruned,
+        updated,
+        orders,
+        adopted,
+        total: state.openPositions.length,
+      };
     } catch (err) {
       return { error: err.message, added: 0, removed: 0 };
     }

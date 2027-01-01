@@ -256,6 +256,35 @@ class MasterAgent extends EventEmitter {
         this.log(`Tracking ${stateManager.botState.activeMarkets.length} markets (${this.config.SERIES_TICKER})`);
       }
 
+      // After portfolio reconcile: settle expired paper + flatten restored daily trips.
+      try {
+        const maker = this.registry.get('maker-quoter');
+        if (maker?.ensureDailyStopAfterRestore) {
+          const primaryStop = await maker.ensureDailyStopAfterRestore();
+          if (primaryStop?.gated) {
+            this.log(
+              `Primary daily stop after restore: hasOpen=${Boolean(primaryStop.hasOpen)} `
+              + `reason=${primaryStop.stop?.reason || 'paused'}`,
+              'WARN'
+            );
+          }
+        }
+        const shadow = this.registry.get('shadow-paper-manager');
+        if (shadow?.ensureDailyStopsAfterRestore) {
+          const shadowStops = await shadow.ensureDailyStopsAfterRestore();
+          for (const row of shadowStops || []) {
+            if (row?.gated) {
+              this.log(
+                `Shadow ${row.name} daily stop after restore: hasOpen=${Boolean(row.hasOpen)}`,
+                'WARN'
+              );
+            }
+          }
+        }
+      } catch (err) {
+        this.log(`Post-restore daily stop failed: ${err.message}`, 'WARN');
+      }
+
       stateManager.botState.updateIntent({
         status: 'waiting',
         message: 'Waiting for Binance price feed...',

@@ -266,6 +266,9 @@ class TradingStore {
       SELECT COUNT(*) AS fills, COALESCE(SUM(pnl), 0) AS pnl
       FROM paper_fills WHERE mode = ?
     `);
+    this._listPaperFills = this.db.prepare(`
+      SELECT * FROM paper_fills WHERE mode = ? ORDER BY filled_at ASC, id ASC
+    `);
   }
 
   saveOrder(order) {
@@ -419,6 +422,10 @@ class TradingStore {
 
   paperFillStats(mode = 'DRY_RUN') {
     return this._paperFillStats.get(mode) || { fills: 0, pnl: 0 };
+  }
+
+  listPaperFills(mode = 'DRY_RUN') {
+    return this._listPaperFills.all(mode);
   }
 
   close() {
