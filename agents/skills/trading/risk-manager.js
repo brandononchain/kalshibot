@@ -68,6 +68,7 @@ class RiskManager extends BaseSkill {
       dailyLossLimit: this.dailyLossLimit,
       timeZone: this.dailyRiskTz,
       label: 'primary',
+      equityBased: true,
     });
     this.quotesPausedUntilUtcDay = this.dailyGuard.quotesPausedUntilDay;
     this._restoreDailyState();
@@ -210,6 +211,12 @@ class RiskManager extends BaseSkill {
 
     const positionUnreal = Number(state.stats?.unrealizedPnL) || 0;
     const unrealized = positionUnreal + (Number(extraUnrealized) || 0);
+    // Keep equity daily P&L current before evaluating the stop
+    if (this.dailyGuard?.equityBased) {
+      try {
+        this.syncEquityDailyRisk(state, { mark: 'cost' });
+      } catch (_) { /* ignore sync errors in breaker path */ }
+    }
     const dailyEval = this.dailyGuard
       ? this.dailyGuard.evaluate({ unrealizedPnL: unrealized })
       : null;
@@ -252,6 +259,77 @@ class RiskManager extends BaseSkill {
     return { ok: true };
   }
 
+  /**
+   * Sync daily stop from exchange equity (balance + open marked at cost).
+   * On mid-day startup with no start_equity, reconstruct from fills+settlements.
+   */
+  syncEquityDailyRisk(state, {
+    now = Date.now(),
+    fills = null,
+    settlements = null,
+    netDeposits = 0,
+    mark = 'cost',
+  } = {}) {
+    const {
+      computeEquity,
+      reconstructStartOfDayEquity,
+    } = require('../../../lib/cash-flow-pnl');
+    if (!this.dailyGuard) return { recorded: false };
+
+    const eq = computeEquity({
+      balanceTotal: state?.balance?.total || 0,
+      openPositions: state?.openPositions || [],
+      mark,
+    });
+
+    const day = this._utcDay(now);
+    let start = this.dailyGuard.getStartEquity(now);
+
+    // New risk day → snapshot current equity as SOD (Chicago midnight rollover)
+    if (this._lastEquitySyncDay && this._lastEquitySyncDay !== day) {
+      this.dailyGuard.ensureStartEquity(eq.equity, { now, force: true });
+      start = eq.equity;
+    }
+    this._lastEquitySyncDay = day;
+
+    if (start == null || !Number.isFinite(start)) {
+      if (fills || settlements) {
+        const recon = reconstructStartOfDayEquity({
+          equityNow: eq.equity,
+          cashNow: eq.cash,
+          openPositionValue: eq.positionValue,
+          fills: fills || [],
+          settlements: settlements || [],
+          dayKey: day,
+          timeZone: this.dailyRiskTz,
+          netDeposits,
+        });
+        this.dailyGuard.ensureStartEquity(recon.startEquity, { now, force: true });
+        start = recon.startEquity;
+      } else {
+        // First live observation today — provisional SOD until fills reconstruct
+        this.dailyGuard.ensureStartEquity(eq.equity, { now });
+        start = eq.equity;
+      }
+    }
+
+    const out = this.dailyGuard.syncEquityDailyPnL(eq.equity, {
+      now,
+      netDeposits,
+      startEquity: start,
+    });
+    this.quotesPausedUntilUtcDay = this.dailyGuard.quotesPausedUntilDay;
+    if (out.newlyTripped) {
+      console.error(
+        `[RiskManager] DAILY_LOSS_STOP (equity) day=${out.day} `
+        + `equityPnL=$${Number(out.dailyPnL).toFixed(2)} `
+        + `equity=$${eq.equity.toFixed(2)} start=$${Number(start).toFixed(2)} `
+        + `limit=-$${this.dailyLossLimit}`
+      );
+    }
+    return { ...out, ...eq };
+  }
+
   recordPnL(pnl, state, { now = Date.now() } = {}) {
     const equity = (state?.balance?.total || 0) + (state?.stats?.unrealizedPnL || 0);
     if (this.dailyGuard) {
@@ -260,7 +338,7 @@ class RiskManager extends BaseSkill {
         now,
       });
       this.quotesPausedUntilUtcDay = this.dailyGuard.quotesPausedUntilDay;
-      if (out.tripped) {
+      if (out.tripped && !this.dailyGuard.equityBased) {
         console.error(
           `[RiskManager] DAILY_LOSS_STOP tripped label=${this.dailyGuard.label} `
           + `day=${out.day} dailyPnL=$${Number(out.dailyPnL).toFixed(2)} `

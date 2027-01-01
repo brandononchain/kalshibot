@@ -141,11 +141,17 @@ class TradingStore {
       }
     } catch (_) { /* ignore */ }
 
-    // Soft-add trip_at on risk_daily (daily-loss HARD STOP timestamp)
+    // Soft-add trip_at / start_equity / display_realized on risk_daily
     try {
       const riskCols = this.db.prepare('PRAGMA table_info(risk_daily)').all();
       if (!riskCols.some((c) => c.name === 'trip_at')) {
         this.db.exec(`ALTER TABLE risk_daily ADD COLUMN trip_at INTEGER`);
+      }
+      if (!riskCols.some((c) => c.name === 'start_equity')) {
+        this.db.exec(`ALTER TABLE risk_daily ADD COLUMN start_equity REAL`);
+      }
+      if (!riskCols.some((c) => c.name === 'display_realized_pnl')) {
+        this.db.exec(`ALTER TABLE risk_daily ADD COLUMN display_realized_pnl REAL DEFAULT 0`);
       }
     } catch (_) { /* ignore */ }
 
@@ -221,14 +227,21 @@ class TradingStore {
         AND close_time > 0 AND close_time <= ?
     `);
     this._upsertDaily = this.db.prepare(`
-      INSERT INTO risk_daily (day_utc, realized_pnl, peak_equity, halted, halt_reason, trip_at, updated_at)
-      VALUES (@day_utc, @realized_pnl, @peak_equity, @halted, @halt_reason, @trip_at, @updated_at)
+      INSERT INTO risk_daily (
+        day_utc, realized_pnl, peak_equity, halted, halt_reason, trip_at,
+        start_equity, display_realized_pnl, updated_at
+      ) VALUES (
+        @day_utc, @realized_pnl, @peak_equity, @halted, @halt_reason, @trip_at,
+        @start_equity, @display_realized_pnl, @updated_at
+      )
       ON CONFLICT(day_utc) DO UPDATE SET
         realized_pnl=excluded.realized_pnl,
         peak_equity=excluded.peak_equity,
         halted=excluded.halted,
         halt_reason=excluded.halt_reason,
         trip_at=COALESCE(excluded.trip_at, risk_daily.trip_at),
+        start_equity=COALESCE(excluded.start_equity, risk_daily.start_equity),
+        display_realized_pnl=excluded.display_realized_pnl,
         updated_at=excluded.updated_at
     `);
     this._getDaily = this.db.prepare('SELECT * FROM risk_daily WHERE day_utc = ?');
@@ -385,17 +398,26 @@ class TradingStore {
       halted: 0,
       halt_reason: null,
       trip_at: null,
+      start_equity: null,
+      display_realized_pnl: 0,
     };
   }
 
   saveDailyRisk(row) {
+    const existing = this.getDailyRisk(row.day_utc);
     this._upsertDaily.run({
       day_utc: row.day_utc,
-      realized_pnl: row.realized_pnl || 0,
-      peak_equity: row.peak_equity || 0,
+      realized_pnl: row.realized_pnl ?? existing.realized_pnl ?? 0,
+      peak_equity: row.peak_equity ?? existing.peak_equity ?? 0,
       halted: row.halted ? 1 : 0,
       halt_reason: row.halt_reason || null,
       trip_at: row.trip_at ?? null,
+      start_equity: row.start_equity !== undefined
+        ? row.start_equity
+        : (existing.start_equity ?? null),
+      display_realized_pnl: row.display_realized_pnl !== undefined
+        ? row.display_realized_pnl
+        : (existing.display_realized_pnl ?? 0),
       updated_at: Date.now(),
     });
   }

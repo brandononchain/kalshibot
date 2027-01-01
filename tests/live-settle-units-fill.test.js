@@ -46,7 +46,9 @@ describe('settlement money units', () => {
     });
     assert.equal(n.revenue, 8);
     assert.equal(n.cost, 3.2);
-    assert.ok(Math.abs(n.pnl - (8 - 3.2)) < 1e-9);
+    assert.equal(n.pnl, null); // turnover formula removed
+    assert.equal(n.settlementCashIn, 8); // revenue − fees
+    assert.ok(Math.abs(n.legacyTurnoverPnl - (8 - 3.2)) < 1e-9);
     assert.equal(n.traded, true);
 
     const withDollars = normalizeSettlement({
@@ -62,7 +64,8 @@ describe('settlement money units', () => {
     });
     assert.equal(withDollars.revenue, 0);
     assert.equal(withDollars.cost, 1.65);
-    assert.ok(Math.abs(withDollars.pnl - (-1.65)) < 1e-9);
+    assert.equal(withDollars.settlementCashIn, 0);
+    assert.ok(Math.abs(withDollars.legacyTurnoverPnl - (-1.65)) < 1e-9);
   });
 });
 
@@ -74,7 +77,7 @@ describe('write rate defaults', () => {
 });
 
 describe('exchange settlement reconcile uses dollars + Chicago day', () => {
-  it('books −$1.65 downtime settlement and rejects cents-as-dollars 800', async () => {
+  it('books cash-flow PnL from fills+settlements (not turnover)', async () => {
     const store = tmpStore();
     const tz = 'America/Chicago';
     const mq = new MakerQuoter();
@@ -91,6 +94,7 @@ describe('exchange settlement reconcile uses dollars + Chicago day', () => {
       dailyLossLimit: 15,
       timeZone: tz,
       label: 'primary',
+      equityBased: true,
     });
 
     const state = {
@@ -108,7 +112,7 @@ describe('exchange settlement reconcile uses dollars + Chicago day', () => {
         market_result: 'yes',
         yes_count: 8,
         no_count: 0,
-        // Mis-scaled would be 800 dollars — normalizeSettlement must yield ~$8 pnl max
+        // Mis-scaled would be 800 dollars — normalizeSettlement must yield $8 revenue
         revenue: 800,
         yes_total_cost: 320,
         no_total_cost: 0,
@@ -137,10 +141,32 @@ describe('exchange settlement reconcile uses dollars + Chicago day', () => {
       },
     ];
 
+    const fills = [
+      {
+        ticker: 'KXBTC15M-27JAN010045-45',
+        action: 'buy',
+        side: 'yes',
+        count: 8,
+        yes_price_dollars: '0.4000',
+        fee_cost: '0',
+        created_time: '2027-01-01T18:30:00Z',
+      },
+      {
+        ticker: 'KXBTC15M-27JAN010130-30',
+        action: 'buy',
+        side: 'no',
+        count: 5,
+        no_price_dollars: '0.3300',
+        fee_cost: '0',
+        created_time: '2027-01-01T07:20:00Z',
+      },
+    ];
+
     const client = {
       fetchSettlements: async () => ({
         settlements: settlements.map((r) => normalizeSettlement(r) || r),
       }),
+      fetchFills: async () => ({ fills }),
     };
 
     mq.context = {
@@ -165,12 +191,12 @@ describe('exchange settlement reconcile uses dollars + Chicago day', () => {
     // Untouched skipped
     assert.equal(store.getSettlement('settle-UNTOUCHED-MARKET'), null);
 
-    // 12:30 loss booked
+    // 12:30: fill −1.65 + settle 0 → −1.65
     const miss = store.getSettlement('settle-KXBTC15M-27JAN010130-30');
     assert.ok(miss);
     assert.ok(Math.abs(Number(miss.pnl) - (-1.65)) < 1e-6);
 
-    // 0045-45: revenue 800 cents → $8, cost $3.20 → pnl $4.80 (NOT $800)
+    // 0045-45: fill −3.20 + revenue $8 → +4.80 (NOT $800, NOT revenue-only $8)
     const win = store.getSettlement('settle-KXBTC15M-27JAN010045-45');
     assert.ok(win);
     assert.ok(Math.abs(Number(win.pnl) - 4.8) < 1e-6, `got ${win.pnl}`);
@@ -178,8 +204,11 @@ describe('exchange settlement reconcile uses dollars + Chicago day', () => {
 
     const day = '2027-01-01';
     const daily = store.getDailyRisk(day);
-    // Both settlements on Chicago 2027-01-01
-    assert.ok(Math.abs(Number(daily.realized_pnl) - (4.8 - 1.65)) < 1e-5, daily.realized_pnl);
+    // Fill-based display only; equity stop uses balance snapshot (unchanged → ~0)
+    assert.ok(
+      Math.abs(Number(daily.display_realized_pnl) - (4.8 - 1.65)) < 1e-5,
+      `display ${daily.display_realized_pnl}`
+    );
   });
 });
 
