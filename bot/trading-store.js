@@ -215,6 +215,13 @@ class TradingStore {
     this._listOpenOrders = this.db.prepare(`
       SELECT * FROM bot_orders WHERE status IN ('resting', 'pending', 'partial', 'exit_pending')
     `);
+    this._getOrder = this.db.prepare('SELECT * FROM bot_orders WHERE order_id = ?');
+    this._listOrdersByTicker = this.db.prepare(`
+      SELECT * FROM bot_orders WHERE ticker = ? ORDER BY placed_at ASC
+    `);
+    this._listAllOrders = this.db.prepare(`
+      SELECT * FROM bot_orders ORDER BY placed_at ASC
+    `);
     this._insertSettlement = this.db.prepare(`
       INSERT OR IGNORE INTO settlements
         (order_id, ticker, side, filled, won, pnl, payout, cost, result, settled_at)
@@ -350,6 +357,20 @@ class TradingStore {
 
   listOpenOrders() {
     return this._listOpenOrders.all();
+  }
+
+  getOrder(orderId) {
+    if (!orderId) return null;
+    return this._getOrder.get(orderId) || null;
+  }
+
+  listOrdersByTicker(ticker) {
+    if (!ticker) return [];
+    return this._listOrdersByTicker.all(ticker);
+  }
+
+  listAllOrders() {
+    return this._listAllOrders.all();
   }
 
   recordSettlement({
