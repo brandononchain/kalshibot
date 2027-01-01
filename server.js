@@ -249,6 +249,39 @@ const config = {
   LIVE_TRADING_ACK,
 
   MAKER_QUOTING: process.env.MAKER_QUOTING !== 'false',
+  // Live maker REST pacing / re-quote guards (pilot safety after #32)
+  LIVE_MIN_REQUOTE_MS: (() => {
+    const v = parseInt(process.env.LIVE_MIN_REQUOTE_MS, 10);
+    return Number.isFinite(v) && v >= 0 ? v : 1000;
+  })(),
+  LIVE_REQUOTE_HYSTERESIS: (() => {
+    const v = parseFloat(process.env.LIVE_REQUOTE_HYSTERESIS);
+    return Number.isFinite(v) && v > 0 ? v : 0.01;
+  })(),
+  LIVE_REST_WRITE_RATE_PER_SEC: (() => {
+    const v = parseFloat(process.env.LIVE_REST_WRITE_RATE_PER_SEC);
+    return Number.isFinite(v) && v > 0 ? v : 5;
+  })(),
+  LIVE_REST_WRITE_BURST: (() => {
+    const v = parseInt(process.env.LIVE_REST_WRITE_BURST, 10);
+    return Number.isFinite(v) && v > 0 ? v : 8;
+  })(),
+  LIVE_429_TRIP_COUNT: (() => {
+    const v = parseInt(process.env.LIVE_429_TRIP_COUNT, 10);
+    return Number.isFinite(v) && v > 0 ? v : 5;
+  })(),
+  LIVE_429_PAUSE_MS: (() => {
+    const v = parseInt(process.env.LIVE_429_PAUSE_MS, 10);
+    return Number.isFinite(v) && v >= 0 ? v : 15000;
+  })(),
+  LIVE_TICKER_STACK_PAUSE_MS: (() => {
+    const v = parseInt(process.env.LIVE_TICKER_STACK_PAUSE_MS, 10);
+    return Number.isFinite(v) && v >= 0 ? v : 5000;
+  })(),
+  KALSHI_HTTP_WRITE_MAX_RETRIES: (() => {
+    const v = parseInt(process.env.KALSHI_HTTP_WRITE_MAX_RETRIES, 10);
+    return Number.isFinite(v) && v >= 0 ? v : 0;
+  })(),
   AS_GAMMA: parseFloat(process.env.AS_GAMMA) || 0.1,
   AS_DELTA: parseFloat(process.env.AS_DELTA)
     || parseFloat(process.env.BASE_HALF_SPREAD)

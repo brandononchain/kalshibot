@@ -18,11 +18,14 @@
  */
 
 const path = require('path');
+const https = require('https');
+const http = require('http');
+const { roundCentPrice } = require('../lib/kalshi-v2');
 
 async function main() {
   const args = process.argv.slice(2);
   const tickerArg = args.find((a) => a.startsWith('--ticker='))?.split('=')[1]
-    || args[args.indexOf('--ticker') + 1];
+    || (args.includes('--ticker') ? args[args.indexOf('--ticker') + 1] : null);
 
   // Soft-load config the same way the bot does when available
   let config = {};
@@ -30,14 +33,33 @@ async function main() {
     // eslint-disable-next-line import/no-dynamic-require, global-require
     config = require(path.join(__dirname, '..', 'config.js'));
   } catch (_) {
-    config = {
-      DRY_RUN: process.env.DRY_RUN !== 'false',
-      LIVE_TRADING_ACK: process.env.LIVE_TRADING_ACK === 'true',
-      MAX_CONTRACTS_PER_ORDER: Number(process.env.MAX_CONTRACTS_PER_ORDER) || null,
-      MAX_TOTAL_EXPOSURE_USD: Number(process.env.MAX_TOTAL_EXPOSURE_USD) || null,
-      SERIES_TICKER: process.env.SERIES_TICKER || 'KXBTC15M',
-    };
+    config = {};
   }
+
+  // Always allow env overrides for credentials / ack (fallback config had none)
+  config = {
+    ...config,
+    DRY_RUN: process.env.DRY_RUN !== undefined
+      ? process.env.DRY_RUN !== 'false'
+      : (config.DRY_RUN !== false),
+    LIVE_TRADING_ACK: process.env.LIVE_TRADING_ACK === 'true'
+      || config.LIVE_TRADING_ACK === true
+      || config.LIVE_TRADING_ACK === 'true',
+    MAX_CONTRACTS_PER_ORDER: Number(
+      process.env.MAX_CONTRACTS_PER_ORDER ?? config.MAX_CONTRACTS_PER_ORDER
+    ) || null,
+    MAX_TOTAL_EXPOSURE_USD: Number(
+      process.env.MAX_TOTAL_EXPOSURE_USD ?? config.MAX_TOTAL_EXPOSURE_USD
+    ) || null,
+    SERIES_TICKER: process.env.SERIES_TICKER || config.SERIES_TICKER || 'KXBTC15M',
+    KALSHI_API_KEY: process.env.KALSHI_API_KEY || config.KALSHI_API_KEY,
+    KALSHI_PRIVATE_KEY_PATH:
+      process.env.KALSHI_PRIVATE_KEY_PATH || config.KALSHI_PRIVATE_KEY_PATH,
+    KALSHI_API_BASE:
+      process.env.KALSHI_API_BASE
+      || config.KALSHI_API_BASE
+      || 'https://api.elections.kalshi.com',
+  };
 
   const dryRun = config.DRY_RUN !== false;
   const ack = config.LIVE_TRADING_ACK === true || config.LIVE_TRADING_ACK === 'true';
@@ -56,23 +78,34 @@ async function main() {
     console.error('Refusing: LIVE_KILL is set');
     process.exit(2);
   }
+  if (!config.KALSHI_API_KEY) {
+    console.error('Refusing: set KALSHI_API_KEY');
+    process.exit(2);
+  }
 
   const KalshiClient = require('../bot/kalshi');
   const { buildCreateOrderV2 } = require('../lib/kalshi-v2');
 
   const client = new KalshiClient(config);
   console.log('[live-smoke] Fetching balance…');
-  await client.fetchBalance?.().catch(() => {});
+  await client.fetchBalance?.().catch((err) => {
+    console.warn('[live-smoke] balance fetch failed:', err.message);
+  });
 
   let ticker = tickerArg;
   if (!ticker) {
-    // Discover one open market on the series
     const series = config.SERIES_TICKER || 'KXBTC15M';
     console.log(`[live-smoke] Discovering markets for ${series}…`);
-    const resp = await client.get?.(
-      `/trade-api/v2/markets?series_ticker=${encodeURIComponent(series)}&status=open&limit=5`
-    ).catch(() => null);
-    const markets = resp?.data?.markets || [];
+    // Prefer public discovery — authenticated client.get historically returned
+    // empty markets for this query path.
+    let markets = await discoverOpenMarketsPublic(config.KALSHI_API_BASE, series);
+    if (!markets.length) {
+      try {
+        markets = await client.discoverMarkets(series);
+      } catch (err) {
+        console.warn('[live-smoke] authenticated discover failed:', err.message);
+      }
+    }
     ticker = markets[0]?.ticker;
     if (!ticker) {
       console.error('No open market found; pass --ticker EXPLICIT');
@@ -89,8 +122,9 @@ async function main() {
     process.exit(1);
   }
 
-  // Far from market: at least 15¢ below bid, floored at 1¢
-  const farBid = Math.max(0.01, Math.min(yesBid - 0.15, yesBid - 0.05));
+  // Far from market: at least 15¢ below bid, floored at 1¢, rounded to a cent
+  const rawFar = Math.max(0.01, Math.min(yesBid - 0.15, yesBid - 0.05));
+  const farBid = roundCentPrice(rawFar, 'bid');
   console.log(
     `[live-smoke] Book ${yesBid}/${yesAsk} → placing 1-lot post-only YES bid @ ${farBid.toFixed(2)}`
   );
@@ -114,9 +148,8 @@ async function main() {
   }
   console.log(`[live-smoke] Placed orderId=${orderId} status=${placed.status}`);
 
-  await sleep(500);
-  const open1 = await client.fetchOpenOrders({ ticker, limit: 50 });
-  const found = open1.find((o) => o.orderId === orderId);
+  // Kalshi open-orders read can lag the write path — poll up to ~3s
+  const found = await pollOpenOrder(client, ticker, orderId, 3000);
   if (!found) {
     console.error('[live-smoke] FAIL: order not in open orders after place');
     process.exit(1);
@@ -151,6 +184,42 @@ async function main() {
 
   console.log('[live-smoke] OK — place→REST confirm→cancel→gone. Live plumbing works.');
   process.exit(0);
+}
+
+async function pollOpenOrder(client, ticker, orderId, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const open = await client.fetchOpenOrders({ ticker, limit: 50 });
+    const found = open.find((o) => o.orderId === orderId);
+    if (found) return found;
+    await sleep(200);
+  }
+  return null;
+}
+
+function discoverOpenMarketsPublic(baseUrl, series) {
+  const root = String(baseUrl || 'https://api.elections.kalshi.com').replace(/\/$/, '');
+  const url = `${root}/trade-api/v2/markets?series_ticker=${encodeURIComponent(series)}&status=open&limit=5`;
+  return new Promise((resolve) => {
+    const lib = url.startsWith('http://') ? http : https;
+    const req = lib.get(url, { timeout: 8000 }, (res) => {
+      let raw = '';
+      res.on('data', (c) => { raw += c; });
+      res.on('end', () => {
+        try {
+          const data = JSON.parse(raw);
+          resolve(data.markets || []);
+        } catch (_) {
+          resolve([]);
+        }
+      });
+    });
+    req.on('error', () => resolve([]));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve([]);
+    });
+  });
 }
 
 function sleep(ms) {
