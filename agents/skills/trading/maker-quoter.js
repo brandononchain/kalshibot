@@ -56,6 +56,7 @@ const {
 } = require('../../../lib/regime-adaptive');
 const {
   DailyLossGuard,
+  nextRiskDayStartMs,
   DEFAULT_TZ: DEFAULT_DAILY_RISK_TZ,
 } = require('../../../lib/daily-loss-guard');
 
@@ -535,23 +536,30 @@ class MakerQuoter extends BaseSkill {
   }
 
   /**
-   * Record maker realized PnL (fills/flattens/settlements; fees already netted)
+   * Record maker realized PnL (fills, flattens, settlements; fees already netted)
    * into the primary RiskManager or this shadow's DailyLossGuard.
+   * On trip, synchronously purge resting quotes so same-tick fills cannot continue.
    */
   _recordDailyRealized(pnl) {
     const delta = Number(pnl);
     if (!Number.isFinite(delta) || delta === 0) return { recorded: false };
     const state = this.context?.registry?.get?.('state-manager')?.botState;
+    let out;
     if (this.shadowConfigName) {
       const guard = this._shadowDailyGuard();
       if (!guard) return { recorded: false };
-      return guard.recordRealized(delta, {
+      out = guard.recordRealized(delta, {
         peakEquityHint: this.paperCash + this._totalUnrealized(),
       });
+    } else {
+      const risk = this.context?.registry?.get?.('risk-manager');
+      if (!risk?.recordPnL) return { recorded: false };
+      out = risk.recordPnL(delta, state || {});
     }
-    const risk = this.context?.registry?.get?.('risk-manager');
-    if (!risk?.recordPnL) return { recorded: false };
-    return risk.recordPnL(delta, state || {});
+    if (out?.tripped || out?.newlyTripped) {
+      this._purgeRestingQuotesSync('daily_loss_stop');
+    }
+    return out;
   }
 
   _dailyLossStatus() {
@@ -570,13 +578,53 @@ class MakerQuoter extends BaseSkill {
     };
   }
 
+  _isDailyLossPaused(now = Date.now()) {
+    if (this.shadowConfigName) {
+      return Boolean(this._shadowDailyGuard()?.isPaused(now));
+    }
+    const risk = this.context?.registry?.get?.('risk-manager');
+    if (!risk) return false;
+    if (typeof risk._dailyLossPaused === 'function') {
+      try {
+        if (risk._dailyLossPaused()) return true;
+      } catch (_) { /* stub */ }
+    }
+    if (typeof risk.isTradingAllowed !== 'function') return false;
+    const gate = risk.isTradingAllowed();
+    return Boolean(gate && !gate.allowed && gate.reason === 'daily_loss_stop');
+  }
+
+  /** Drop in-memory resting quotes immediately (blocks onBookUpdate/onTrade fills). */
+  _purgeRestingQuotesSync(reason = 'daily_loss_stop') {
+    const tickers = [...this.activeQuotes.keys()];
+    for (const ticker of tickers) {
+      this.invalidateRestingQuotes(ticker, reason);
+      if (this.tradingStore) {
+        try { this.tradingStore.removePaperQuote(`paper-${ticker}`); } catch (_) { /* ignore */ }
+      }
+    }
+    return tickers.length;
+  }
+
   /**
-   * Hard daily stop: cancel quotes, flatten inventory, block new quotes until
-   * the next risk-day reset.
+   * Single daily-loss gate for EVERY quoting / order / paper-fill path.
+   * - First trip of the risk-day: log HARD STOP once, flatten once, cancel, pause
+   * - Already paused: cancel any leftovers, block (no re-flatten / no re-log)
+   * - Auto-clears when DAILY_RISK_TZ day rolls
    */
-  async _enforceDailyLossStop({ now = Date.now() } = {}) {
+  async _gateDailyLossStop({ now = Date.now(), source = 'unknown' } = {}) {
+    return this._enforceDailyLossStop({ now, source });
+  }
+
+  /**
+   * Hard daily stop: cancel quotes, flatten inventory once, block new quotes until
+   * the next risk-day reset. Alias kept for refreshAll / tests.
+   */
+  async _enforceDailyLossStop({ now = Date.now(), source = 'unknown' } = {}) {
     const unrealized = this._totalUnrealized();
     let ev;
+    let nonDailyBreaker = null;
+
     if (this.shadowConfigName) {
       const guard = this._shadowDailyGuard();
       ev = guard
@@ -585,7 +633,11 @@ class MakerQuoter extends BaseSkill {
     } else {
       const risk = this.context?.registry?.get?.('risk-manager');
       if (!risk) return null;
-      const gate = risk.isTradingAllowed();
+      // Harness stubs may omit risk APIs — treat missing methods as not tripped.
+      if (typeof risk.isTradingAllowed !== 'function' && !risk.dailyGuard) return null;
+      const gate = typeof risk.isTradingAllowed === 'function'
+        ? risk.isTradingAllowed()
+        : { allowed: true };
       const breakers = risk._checkCircuitBreakers
         ? risk._checkCircuitBreakers(
           this.context.registry.get('state-manager')?.botState || {},
@@ -593,60 +645,106 @@ class MakerQuoter extends BaseSkill {
         )
         : { ok: true };
       const status = risk.getDailyLossStatus?.({ unrealizedPnL: unrealized }) || {};
-      const tripped = !gate.allowed && gate.reason === 'daily_loss_stop'
+      const dailyTripped = (!gate.allowed && gate.reason === 'daily_loss_stop')
         || breakers.reason === 'daily_loss_stop'
         || status.tripped
         || status.quotesPaused;
-      if (!tripped && breakers.ok !== false) return null;
-      if (!tripped && breakers.reason && breakers.reason !== 'daily_loss_stop') {
-        // Stale / drawdown: cancel only (flatten on drawdown too)
-        await this.cancelQuotes();
-        let flattened = null;
-        if (breakers.shouldFlatten) {
-          flattened = await this._flattenAllForDailyStop({ reason: breakers.reason });
-          risk.clearFlattenRequest?.();
-        }
-        return {
-          quoted: 0,
-          cancelled: true,
-          reason: breakers.reason || gate.reason || 'circuit_breaker',
-          shouldLog: true,
-          flattened,
+
+      if (!dailyTripped && breakers.ok !== false) return null;
+      if (!dailyTripped && breakers.reason && breakers.reason !== 'daily_loss_stop') {
+        nonDailyBreaker = breakers;
+      } else {
+        const day = status.day || risk.dailyGuard?.riskDay?.(now) || risk._utcDay?.(now);
+        ev = {
+          ...status,
+          ok: false,
+          tripped: true,
+          shouldCancel: true,
+          shouldFlatten: Boolean(
+            risk.dailyGuard
+              ? risk.dailyGuard.flattenDoneDay !== day
+              : true
+          ),
+          newlyTripped: !risk.dailyGuard?.hardStopLoggedDay
+            || risk.dailyGuard.hardStopLoggedDay !== day,
+          reason: 'daily_loss_stop',
+          pausedUntil: status.pausedUntil
+            || nextRiskDayStartMs(now, risk.dailyRiskTz || this.dailyRiskTz),
+          day,
         };
       }
-      ev = {
-        ok: false,
-        tripped: true,
-        shouldCancel: true,
-        shouldFlatten: true,
-        reason: 'daily_loss_stop',
-        ...status,
+    }
+
+    if (nonDailyBreaker) {
+      await this.cancelQuotes();
+      this._purgeRestingQuotesSync(nonDailyBreaker.reason || 'circuit_breaker');
+      let flattened = null;
+      if (nonDailyBreaker.shouldFlatten) {
+        flattened = await this._flattenAllForDailyStop({
+          reason: nonDailyBreaker.reason,
+        });
+        this.context?.registry?.get?.('risk-manager')?.clearFlattenRequest?.();
+      }
+      return {
+        quoted: false,
+        cancelled: true,
+        reason: nonDailyBreaker.reason || 'circuit_breaker',
+        shouldLog: true,
+        flattened,
+        source,
       };
     }
 
     if (ev.ok && !ev.tripped && !ev.paused) return null;
 
+    const day = ev.day || '?';
     const label = this.shadowConfigName || 'primary';
-    console.error(
-      `[DAILY_LOSS_STOP] HARD STOP config=${label} day=${ev.day || '?'} `
-      + `realized=$${Number(ev.realizedPnL || 0).toFixed(2)} `
-      + `unrealized=$${Number(ev.unrealizedPnL || unrealized).toFixed(2)} `
-      + `total=$${Number(ev.totalPnL || 0).toFixed(2)} `
-      + `limit=-$${Number(ev.dailyLossLimit || this.context?.config?.DAILY_LOSS_LIMIT || 24)}`
-    );
+    const guard = this.shadowConfigName
+      ? this._shadowDailyGuard()
+      : this.context?.registry?.get?.('risk-manager')?.dailyGuard;
+    const shouldLog = guard
+      ? guard.shouldLogHardStop(day)
+      : true;
 
+    // Always purge resting quotes so paper fills cannot continue while paused.
+    this._purgeRestingQuotesSync('daily_loss_stop');
     await this.cancelQuotes();
-    const flattened = await this._flattenAllForDailyStop({ reason: 'daily_loss_stop' });
-    if (this.shadowConfigName) this._shadowDailyGuard()?.clearFlattenRequest();
-    else this.context?.registry?.get?.('risk-manager')?.clearFlattenRequest?.();
+
+    if (shouldLog) {
+      console.error(
+        `[DAILY_LOSS_STOP] HARD STOP config=${label} day=${day} source=${source} `
+        + `realized=$${Number(ev.realizedPnL || 0).toFixed(2)} `
+        + `unrealized=$${Number(ev.unrealizedPnL || unrealized).toFixed(2)} `
+        + `total=$${Number(ev.totalPnL || 0).toFixed(2)} `
+        + `limit=-$${Number(ev.dailyLossLimit || this.context?.config?.DAILY_LOSS_LIMIT || 24)} `
+        + `pausedUntil=${ev.pausedUntil || nextRiskDayStartMs(now, this.dailyRiskTz)}`
+      );
+      guard?.markHardStopLogged?.(day);
+    }
+
+    let flattened = null;
+    const needsFlatten = guard
+      ? (guard.flattenDoneDay !== day && (ev.shouldFlatten || ev.newlyTripped || guard.flattenRequested))
+      : Boolean(ev.shouldFlatten || ev.newlyTripped);
+    if (needsFlatten) {
+      flattened = await this._flattenAllForDailyStop({ reason: 'daily_loss_stop' });
+      guard?.markFlattenDone?.(day);
+      if (this.shadowConfigName) this._shadowDailyGuard()?.clearFlattenRequest();
+      else this.context?.registry?.get?.('risk-manager')?.clearFlattenRequest?.();
+    }
 
     return {
-      quoted: 0,
+      quoted: false,
       cancelled: true,
       reason: 'daily_loss_stop',
-      shouldLog: true,
-      dailyLoss: ev,
+      shouldLog,
+      dailyLoss: {
+        ...ev,
+        pausedUntil: ev.pausedUntil
+          || nextRiskDayStartMs(now, this.dailyRiskTz || DEFAULT_DAILY_RISK_TZ),
+      },
       flattened,
+      source,
     };
   }
 
@@ -837,6 +935,17 @@ class MakerQuoter extends BaseSkill {
   async handleBookEvent({ ticker, quotes, book, ts } = {}) {
     if (!ticker) return { fills: 0 };
     const now = Number.isFinite(ts) ? ts : Date.now();
+
+    // Already paused: cancel leftovers, place nothing, allow no paper fills.
+    if (this._isDailyLossPaused(now)) {
+      const stop = await this._gateDailyLossStop({ now, source: 'handleBookEvent' });
+      return {
+        ...(stop || { reason: 'daily_loss_stop', cancelled: true }),
+        fills: 0,
+        repriced: false,
+      };
+    }
+
     const prev = this._lastBookTs.get(ticker);
     const gapMs = prev != null ? (now - prev) : 0;
     if (
@@ -855,6 +964,16 @@ class MakerQuoter extends BaseSkill {
     let fillResult = { fills: 0 };
     if (deepQuotes) {
       fillResult = this.onBookUpdate({ ticker, quotes: deepQuotes, ts: now });
+    }
+
+    // Re-check after fills: a trip mid-event must block reprice.
+    if (this._isDailyLossPaused(now)) {
+      const stop = await this._gateDailyLossStop({ now, source: 'handleBookEvent' });
+      return {
+        ...(stop || { reason: 'daily_loss_stop', cancelled: true }),
+        ...fillResult,
+        repriced: false,
+      };
     }
 
     try {
@@ -1263,7 +1382,7 @@ class MakerQuoter extends BaseSkill {
 
     // Hard daily stop (realized + MTM) — cancel, flatten, block until risk-day reset.
     // Shadow configs use an isolated DailyLossGuard; primary uses RiskManager.
-    const dailyStop = await this._enforceDailyLossStop();
+    const dailyStop = await this._gateDailyLossStop({ source: 'refreshAll' });
     if (dailyStop) return dailyStop;
 
     if (!this.shadowConfigName) {
@@ -1485,6 +1604,10 @@ class MakerQuoter extends BaseSkill {
     // Stale-gap cancel when called directly (backtest / fallback path).
     // handleBookEvent already applies this before reprice; idempotent here.
     const now = Number.isFinite(ts) ? ts : Date.now();
+    if (this._isDailyLossPaused(now)) {
+      this._purgeRestingQuotesSync('daily_loss_stop');
+      return { fills: 0, reason: 'daily_loss_stop', cancelled: true };
+    }
     const prev = this._lastBookTs.get(ticker);
     if (
       this.staleBookGapMs > 0
@@ -1689,6 +1812,10 @@ class MakerQuoter extends BaseSkill {
     const { ticker, price: px, count: sz } = trade;
     const now = Number.isFinite(raw.ts) ? Number(raw.ts)
       : (Number.isFinite(trade.ts) ? Number(trade.ts) : Date.now());
+    if (this._isDailyLossPaused(now)) {
+      this._purgeRestingQuotesSync('daily_loss_stop');
+      return { fills: 0, reason: 'daily_loss_stop', cancelled: true };
+    }
     const eventGen = this._nextMarketEvent();
     const q = this.activeQuotes.get(ticker);
     if (!q) return { fills: 0 };
@@ -2562,6 +2689,8 @@ class MakerQuoter extends BaseSkill {
   async quoteMarket({ ticker }) {
     if (!this.enabled || !ticker) return { quoted: false };
     const now = Date.now();
+    const dailyStop = await this._gateDailyLossStop({ now, source: 'quoteMarket' });
+    if (dailyStop) return { ...dailyStop, quoted: false };
     if (this.isToxicCooldownActive(ticker, now)) {
       return { quoted: false, reason: 'toxic_cooldown' };
     }

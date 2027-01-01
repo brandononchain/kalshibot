@@ -8,6 +8,7 @@ const os = require('os');
 const {
   DailyLossGuard,
   riskDayKey,
+  nextRiskDayStartMs,
   evaluateDailyStop,
 } = require('../lib/daily-loss-guard');
 const TradingStore = require('../bot/trading-store');
@@ -18,6 +19,105 @@ const OrderExecutor = require('../agents/skills/trading/order-executor');
 function tmpStore() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kalshi-daily-'));
   return new TradingStore(path.join(dir, 't.db'));
+}
+
+function restBid(mq, {
+  ticker = 'T1',
+  bid = 0.48,
+  bidRemaining = 5,
+  bidQueue = 0,
+} = {}) {
+  mq.activeQuotes.set(ticker, {
+    id: `paper-${ticker}`,
+    ticker,
+    bid,
+    ask: null,
+    bidSize: bidRemaining,
+    askSize: 0,
+    bidRemaining,
+    askRemaining: 0,
+    bidQueue,
+    askQueue: 0,
+    bidRestGeneration: 1,
+    askRestGeneration: 1,
+    bidEligibleAt: 0,
+    askEligibleAt: 0,
+    updatedAt: Date.now() - 1000,
+    closeTime: Date.now() + 600_000,
+  });
+}
+
+function makeShadowQuoter({
+  store,
+  label = 'baseline',
+  dailyLossLimit = 10,
+  book = { yesBid: { price: 0.47, quantity: 40 }, yesAsk: { price: 0.49, quantity: 40 } },
+} = {}) {
+  const mq = new MakerQuoter();
+  const now = Date.now();
+  const liveBook = { ...book };
+  mq.enabled = true;
+  mq.dryRun = true;
+  mq.paperCash = 300;
+  mq.tradingStore = store;
+  mq.shadowConfigName = label;
+  mq.paperLedgerMode = `SHADOW:${label}`;
+  mq.dailyRiskTz = 'UTC';
+  mq.flattenAllowTaker = true;
+  mq.staleBookGapMs = 0;
+  mq._dailyGuard = new DailyLossGuard({
+    tradingStore: store,
+    dailyLossLimit,
+    timeZone: 'UTC',
+    label,
+  });
+  mq.context = {
+    config: {
+      DAILY_LOSS_LIMIT: dailyLossLimit,
+      DAILY_RISK_TZ: 'UTC',
+      MAX_POSITION_SIZE: 15,
+      KALSHI_TAKER_FEE_RATE: 0.07,
+      PAPER_STARTING_CASH: 300,
+    },
+    registry: {
+      get: (name) => {
+        if (name === 'state-manager') {
+          return {
+            botState: {
+              activeMarkets: [{
+                ticker: 'T1',
+                yesBid: liveBook.yesBid?.price,
+                yesAsk: liveBook.yesAsk?.price,
+                closeTime: now + 600_000,
+                floorStrike: 100000,
+              }],
+              btcPrice: { lastUpdate: now, coinbase: 100000, binance: 100000 },
+              openPositions: [],
+              pendingOrders: [],
+              balance: { total: 300, available: 300 },
+              stats: { unrealizedPnL: 0 },
+              startingBalance: 300,
+              logTrade: () => {},
+            },
+          };
+        }
+        if (name === 'order-executor') return { canSubmitLive: () => false };
+        if (name === 'kalshi-market-data') {
+          return {
+            getWs: () => ({ getQuotes: () => liveBook }),
+            getClient: () => ({
+              placeOrder: async () => ({ order_id: 'dry-1' }),
+              cancelOrder: async () => ({}),
+            }),
+            getBrtiWindow: () => ({ count: () => 0 }),
+          };
+        }
+        if (name === 'risk-manager') return null;
+        return null;
+      },
+    },
+  };
+  return mq;
 }
 
 describe('daily-loss-guard', () => {
@@ -297,5 +397,318 @@ describe('OrderExecutor live caps', () => {
       additionalCost: 2,
     });
     assert.equal(ok, null);
+  });
+
+  it('place-order refuses when primary daily loss is tripped', async () => {
+    const store = tmpStore();
+    const risk = new RiskManager();
+    await risk.initialize({
+      config: { DAILY_LOSS_LIMIT: 5, DAILY_RISK_TZ: 'UTC', STALE_FEED_MS: 60_000 },
+      tradingStore: store,
+      registry: { get: () => null },
+    });
+    risk.recordPnL(-6, {
+      balance: { total: 300 },
+      stats: { unrealizedPnL: 0 },
+      startingBalance: 300,
+    });
+    assert.equal(risk.isTradingAllowed().allowed, false);
+
+    const ex = new OrderExecutor();
+    ex.dryRun = false;
+    ex.liveAck = true;
+    ex.maxContractsPerOrder = 5;
+    ex.maxTotalExposureUsd = 50;
+    const placed = [];
+    ex.context = {
+      registry: {
+        get: (name) => {
+          if (name === 'risk-manager') return risk;
+          if (name === 'state-manager') {
+            return {
+              botState: {
+                openPositions: [],
+                pendingOrders: [],
+                balance: { available: 300, total: 300 },
+              },
+            };
+          }
+          if (name === 'kalshi-market-data') {
+            return {
+              getClient: () => ({
+                placeOrder: async (od) => {
+                  placed.push(od);
+                  return { order_id: 'live-1', status: 'resting' };
+                },
+              }),
+            };
+          }
+          if (name === 'analytics-recorder') return { getDB: () => null, logOrderDirect: () => {} };
+          return null;
+        },
+      },
+    };
+
+    const out = await ex.handleTask({
+      action: 'place-order',
+      params: {
+        orderData: {
+          ticker: 'T1',
+          count: 1,
+          yes_price_dollars: 0.4,
+        },
+      },
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(out.reason, 'daily_loss_stop');
+    assert.equal(placed.length, 0);
+  });
+});
+
+describe('daily-stop gate on ALL quote/fill paths (bug + fix)', () => {
+  it('BUG REPRO then FIX: shadow trip blocks handleBookEvent / quoteMarket / onTrade fills', async () => {
+    const store = tmpStore();
+    const mq = makeShadowQuoter({ store, label: 'baseline', dailyLossLimit: 10 });
+
+    // Trip the shadow ledger (as /api/shadow lastTrip would show)
+    mq._dailyGuard.recordRealized(-12);
+    assert.equal(mq._dailyGuard.isPaused(), true);
+    const status = mq._dailyLossStatus();
+    assert.equal(status.tripped, true);
+    assert.ok(status.pausedUntil > Date.now());
+    assert.equal(store.getDailyRisk(mq._dailyGuard.riskDay()).halt_reason, 'daily_loss_stop');
+    assert.ok(store.getDailyRisk(mq._dailyGuard.riskDay()).trip_at);
+
+    // Resting quote that WOULD fill on a BBO cross / trade if gate missing
+    restBid(mq, { bid: 0.48, bidRemaining: 5, bidQueue: 0 });
+    assert.equal(mq.activeQuotes.has('T1'), true);
+
+    // Pre-fix behavior (without gate): onBookUpdate/onTrade would fill.
+    // With the fix they must not.
+    const bookFill = mq.onBookUpdate({
+      ticker: 'T1',
+      quotes: {
+        yesBid: { price: 0.46, quantity: 20 },
+        yesAsk: { price: 0.47, quantity: 20 }, // ask crosses our 0.48 bid
+      },
+      ts: Date.now(),
+    });
+    assert.equal(bookFill.fills, 0);
+    assert.equal(bookFill.reason, 'daily_loss_stop');
+    assert.equal(mq.activeQuotes.has('T1'), false, 'resting quotes purged');
+
+    restBid(mq, { bid: 0.48, bidRemaining: 5, bidQueue: 0 });
+    const tradeFill = mq.onTrade({
+      ticker: 'T1',
+      yes_price_dollars: '0.47',
+      count_fp: '5',
+      taker_side: 'yes',
+      ts: Date.now(),
+    });
+    assert.equal(tradeFill.fills, 0);
+    assert.equal(tradeFill.reason, 'daily_loss_stop');
+    assert.equal(mq.activeQuotes.has('T1'), false);
+
+    restBid(mq, { bid: 0.48, bidRemaining: 5 });
+    const hb = await mq.handleBookEvent({
+      ticker: 'T1',
+      quotes: {
+        yesBid: { price: 0.46, quantity: 20 },
+        yesAsk: { price: 0.47, quantity: 20 },
+      },
+      ts: Date.now(),
+    });
+    assert.equal(hb.fills, 0);
+    assert.equal(hb.reason, 'daily_loss_stop');
+    assert.equal(hb.repriced, false);
+    assert.equal(mq.activeQuotes.has('T1'), false);
+
+    const qm = await mq.quoteMarket({ ticker: 'T1' });
+    assert.equal(qm.quoted, false);
+    assert.equal(qm.reason, 'daily_loss_stop');
+
+    const refresh = await mq.refreshAll();
+    assert.equal(refresh.reason, 'daily_loss_stop');
+    assert.equal(refresh.cancelled, true);
+  });
+
+  it('HARD STOP logs once; flatten once; pausedUntil exposed', async () => {
+    const store = tmpStore();
+    const mq = makeShadowQuoter({ store, label: 'hs035', dailyLossLimit: 5 });
+    mq.inventory.set('T1', {
+      qty: 2,
+      avgEntry: 0.60,
+      realizedPnL: 0,
+      cash: 0,
+      closeTime: Date.now() + 600_000,
+      openedAt: Date.now() - 10_000,
+    });
+    mq._dailyGuard.recordRealized(-6);
+
+    const logs = [];
+    const orig = console.error;
+    console.error = (...args) => { logs.push(args.join(' ')); };
+    try {
+      const first = await mq._gateDailyLossStop({ source: 'test' });
+      assert.equal(first.reason, 'daily_loss_stop');
+      assert.equal(first.shouldLog, true);
+      assert.ok(first.dailyLoss?.pausedUntil);
+
+      const second = await mq._gateDailyLossStop({ source: 'test' });
+      assert.equal(second.reason, 'daily_loss_stop');
+      assert.equal(second.shouldLog, false);
+      assert.equal(second.flattened, null);
+    } finally {
+      console.error = orig;
+    }
+    const hard = logs.filter((l) => l.includes('HARD STOP') && l.includes('hs035'));
+    assert.equal(hard.length, 1);
+  });
+
+  it('primary path: trip then quoteMarket/handleBookEvent/onTrade blocked', async () => {
+    const store = tmpStore();
+    const risk = new RiskManager();
+    await risk.initialize({
+      config: { DAILY_LOSS_LIMIT: 5, DAILY_RISK_TZ: 'UTC', STALE_FEED_MS: 60_000 },
+      tradingStore: store,
+      registry: { get: () => null },
+    });
+    const mq = new MakerQuoter();
+    mq.enabled = true;
+    mq.dryRun = true;
+    mq.paperCash = 300;
+    mq.tradingStore = store;
+    mq.dailyRiskTz = 'UTC';
+    mq.staleBookGapMs = 0;
+    mq.flattenAllowTaker = true;
+    mq.context = {
+      config: { DAILY_LOSS_LIMIT: 5, DAILY_RISK_TZ: 'UTC' },
+      registry: {
+        get: (name) => {
+          if (name === 'risk-manager') return risk;
+          if (name === 'state-manager') {
+            return {
+              botState: {
+                activeMarkets: [{
+                  ticker: 'T1',
+                  yesBid: 0.40,
+                  yesAsk: 0.45,
+                  closeTime: Date.now() + 600_000,
+                }],
+                btcPrice: { lastUpdate: Date.now(), coinbase: 100000, binance: 100000 },
+                openPositions: [],
+                pendingOrders: [],
+                balance: { total: 300, available: 300 },
+                stats: { unrealizedPnL: 0 },
+                startingBalance: 300,
+                logTrade: () => {},
+              },
+            };
+          }
+          if (name === 'order-executor') return { canSubmitLive: () => false };
+          if (name === 'kalshi-market-data') {
+            return {
+              getWs: () => ({ getQuotes: () => ({
+                yesBid: { price: 0.40, quantity: 10 },
+                yesAsk: { price: 0.45, quantity: 10 },
+              }) }),
+              getClient: () => ({}),
+              getBrtiWindow: () => ({ count: () => 0 }),
+            };
+          }
+          return null;
+        },
+      },
+    };
+
+    risk.recordPnL(-6, mq.context.registry.get('state-manager').botState);
+    assert.equal(risk.isTradingAllowed().reason, 'daily_loss_stop');
+    const st = risk.getDailyLossStatus();
+    assert.ok(st.pausedUntil);
+
+    restBid(mq, { bid: 0.48, bidRemaining: 4 });
+    const trade = mq.onTrade({
+      ticker: 'T1',
+      price: 0.47,
+      count: 4,
+      side: 'yes',
+      ts: Date.now(),
+    });
+    assert.equal(trade.fills, 0);
+    assert.equal(trade.reason, 'daily_loss_stop');
+
+    const qm = await mq.quoteMarket({ ticker: 'T1' });
+    assert.equal(qm.reason, 'daily_loss_stop');
+  });
+
+  it('pause clears on next risk day; quoting resumes', async () => {
+    const store = tmpStore();
+    const mq = makeShadowQuoter({ store, label: 'rollover', dailyLossLimit: 10 });
+    const day0 = Date.parse('2026-12-29T12:00:00.000Z');
+    const day1 = Date.parse('2026-12-30T01:00:00.000Z');
+    mq._dailyGuard.recordRealized(-12, { now: day0 });
+    assert.equal(mq._dailyGuard.isPaused(day0), true);
+    assert.equal(mq._isDailyLossPaused(day0), true);
+    assert.equal(mq._dailyGuard.isPaused(day1), false);
+    assert.equal(mq._isDailyLossPaused(day1), false);
+
+    // After day roll, gate returns null (not paused) even with yesterday's loss
+    const gate = await mq._gateDailyLossStop({ now: day1, source: 'rollover' });
+    assert.equal(gate, null);
+  });
+
+  it('trip in one shadow config does not pause another', async () => {
+    const storeA = tmpStore();
+    const storeB = tmpStore();
+    const a = makeShadowQuoter({ store: storeA, label: 'A', dailyLossLimit: 10 });
+    const b = makeShadowQuoter({ store: storeB, label: 'B', dailyLossLimit: 10 });
+
+    a._dailyGuard.recordRealized(-15);
+    assert.equal(a._isDailyLossPaused(), true);
+    assert.equal(b._isDailyLossPaused(), false);
+
+    restBid(a, { bid: 0.48, bidRemaining: 3 });
+    restBid(b, { bid: 0.48, bidRemaining: 3 });
+
+    const aTrade = a.onTrade({
+      ticker: 'T1', price: 0.47, count: 3, side: 'yes', ts: Date.now(),
+    });
+    assert.equal(aTrade.fills, 0);
+    assert.equal(aTrade.reason, 'daily_loss_stop');
+
+    // B still eligible to fill
+    b._nextMarketEvent = () => 2;
+    const bFill = b.onBookUpdate({
+      ticker: 'T1',
+      quotes: {
+        yesBid: { price: 0.46, quantity: 10 },
+        yesAsk: { price: 0.47, quantity: 10 },
+      },
+      ts: Date.now(),
+    });
+    assert.ok(bFill.fills > 0, `expected B to fill, got ${JSON.stringify(bFill)}`);
+  });
+
+  it('nextRiskDayStartMs is after current risk day', () => {
+    const now = Date.parse('2026-12-30T18:00:00.000Z');
+    const next = nextRiskDayStartMs(now, 'UTC');
+    assert.equal(riskDayKey(next, 'UTC'), '2026-12-31');
+    assert.ok(next > now);
+  });
+
+  it('TradingStore persists trip_at on risk_daily', () => {
+    const store = tmpStore();
+    const day = '2026-12-31';
+    store.saveDailyRisk({
+      day_utc: day,
+      realized_pnl: -20,
+      peak_equity: 300,
+      halted: 1,
+      halt_reason: 'daily_loss_stop',
+      trip_at: 1735689600000,
+    });
+    const row = store.getDailyRisk(day);
+    assert.equal(row.trip_at, 1735689600000);
+    assert.equal(row.halt_reason, 'daily_loss_stop');
   });
 });

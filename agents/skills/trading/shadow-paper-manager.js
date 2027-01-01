@@ -175,6 +175,10 @@ class ShadowPaperManager extends BaseSkill {
           options: r.options,
           paper,
           dailyLoss,
+          pausedUntil: dailyLoss?.pausedUntil ?? null,
+          tripAt: dailyLoss?.tripAt ?? dailyLoss?.lastTrip?.at ?? null,
+          quotesPaused: Boolean(dailyLoss?.quotesPaused || dailyLoss?.tripped),
+          lastTrip: dailyLoss?.lastTrip ?? null,
         };
       }),
     };
@@ -198,9 +202,14 @@ class ShadowPaperManager extends BaseSkill {
   async quoteAll(params = {}) {
     if (!this.enabled) return [];
     const results = [];
+    const ticker = params?.ticker;
     for (const r of this.runners) {
       try {
-        const out = await r.mq.quoteMarket(params);
+        // No ticker → full refresh (daily-stop gate + multi-market quote).
+        // With ticker → single-market quoteMarket (also gated).
+        const out = ticker
+          ? await r.mq.quoteMarket({ ticker, ...params })
+          : await r.mq.refreshAll();
         results.push({ name: r.name, ...out });
       } catch (err) {
         results.push({ name: r.name, error: err.message });

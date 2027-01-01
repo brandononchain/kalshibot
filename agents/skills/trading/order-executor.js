@@ -186,6 +186,15 @@ class OrderExecutor extends BaseSkill {
       }
 
       case 'place-order': {
+        // Defense in depth: refuse new live orders when primary daily stop is tripped.
+        const gate = riskSkill?.isTradingAllowed?.();
+        if (gate && !gate.allowed) {
+          return {
+            blocked: true,
+            reason: gate.reason || 'risk_halted',
+            shouldFlatten: gate.shouldFlatten,
+          };
+        }
         if (!this.canSubmitLive()) {
           return { order: this._paperOrder(task.params?.orderData), dryRun: true };
         }
@@ -320,13 +329,26 @@ class OrderExecutor extends BaseSkill {
         `x${signal.contracts} @ ${(signal.priceDecimal * 100).toFixed(1)}c | Edge: ${signal.edge.toFixed(1)}% | post_only=${postOnly}`
       );
 
+      // Defense in depth: primary daily-loss / halt gate (also checked in risk skill).
+      const risk = this.context?.registry?.get?.('risk-manager');
+      const gate = risk?.isTradingAllowed?.();
+      if (gate && !gate.allowed) {
+        return {
+          signal: signal.ticker,
+          status: 'blocked',
+          reason: gate.reason || 'risk_halted',
+          shouldFlatten: gate.shouldFlatten,
+        };
+      }
+
       const cap = this.enforceLiveOrderCaps({
         count: signal.contracts,
         priceDecimal: signal.priceDecimal,
         state,
         additionalCost: cost,
       });
-      if (cap?.blocked && this.canSubmitLive()) {
+      // Enforce caps whenever configured — not only in live mode.
+      if (cap?.blocked) {
         return {
           signal: signal.ticker,
           status: 'blocked',

@@ -91,6 +91,7 @@ class TradingStore {
         peak_equity REAL DEFAULT 0,
         halted INTEGER DEFAULT 0,
         halt_reason TEXT,
+        trip_at INTEGER,
         updated_at INTEGER NOT NULL
       );
 
@@ -137,6 +138,14 @@ class TradingStore {
       const cols = this.db.prepare('PRAGMA table_info(bot_orders)').all();
       if (!cols.some((c) => c.name === 'mode')) {
         this.db.exec(`ALTER TABLE bot_orders ADD COLUMN mode TEXT DEFAULT 'LIVE'`);
+      }
+    } catch (_) { /* ignore */ }
+
+    // Soft-add trip_at on risk_daily (daily-loss HARD STOP timestamp)
+    try {
+      const riskCols = this.db.prepare('PRAGMA table_info(risk_daily)').all();
+      if (!riskCols.some((c) => c.name === 'trip_at')) {
+        this.db.exec(`ALTER TABLE risk_daily ADD COLUMN trip_at INTEGER`);
       }
     } catch (_) { /* ignore */ }
 
@@ -212,13 +221,14 @@ class TradingStore {
         AND close_time > 0 AND close_time <= ?
     `);
     this._upsertDaily = this.db.prepare(`
-      INSERT INTO risk_daily (day_utc, realized_pnl, peak_equity, halted, halt_reason, updated_at)
-      VALUES (@day_utc, @realized_pnl, @peak_equity, @halted, @halt_reason, @updated_at)
+      INSERT INTO risk_daily (day_utc, realized_pnl, peak_equity, halted, halt_reason, trip_at, updated_at)
+      VALUES (@day_utc, @realized_pnl, @peak_equity, @halted, @halt_reason, @trip_at, @updated_at)
       ON CONFLICT(day_utc) DO UPDATE SET
         realized_pnl=excluded.realized_pnl,
         peak_equity=excluded.peak_equity,
         halted=excluded.halted,
         halt_reason=excluded.halt_reason,
+        trip_at=COALESCE(excluded.trip_at, risk_daily.trip_at),
         updated_at=excluded.updated_at
     `);
     this._getDaily = this.db.prepare('SELECT * FROM risk_daily WHERE day_utc = ?');
@@ -348,6 +358,7 @@ class TradingStore {
       peak_equity: 0,
       halted: 0,
       halt_reason: null,
+      trip_at: null,
     };
   }
 
@@ -358,6 +369,7 @@ class TradingStore {
       peak_equity: row.peak_equity || 0,
       halted: row.halted ? 1 : 0,
       halt_reason: row.halt_reason || null,
+      trip_at: row.trip_at ?? null,
       updated_at: Date.now(),
     });
   }

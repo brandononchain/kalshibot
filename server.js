@@ -341,6 +341,9 @@ app.get('/api/status', (req, res) => {
       realizedPnL: dailyLoss?.realizedPnL ?? null,
       unrealizedPnL: dailyLoss?.unrealizedPnL ?? makerUnreal,
       totalPnL: dailyLoss?.totalPnL ?? null,
+      pausedUntil: dailyLoss?.pausedUntil ?? null,
+      tripAt: dailyLoss?.tripAt ?? dailyLoss?.lastTrip?.at ?? null,
+      lastTrip: dailyLoss?.lastTrip ?? null,
       maxContractsPerOrder: config.MAX_CONTRACTS_PER_ORDER,
       maxTotalExposureUsd: config.MAX_TOTAL_EXPOSURE_USD,
     }
