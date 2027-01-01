@@ -254,6 +254,10 @@ const config = {
     const v = parseInt(process.env.LIVE_MIN_REQUOTE_MS, 10);
     return Number.isFinite(v) && v >= 0 ? v : 1000;
   })(),
+  LIVE_POST_FILL_REQUOTE_MS: (() => {
+    const v = parseInt(process.env.LIVE_POST_FILL_REQUOTE_MS, 10);
+    return Number.isFinite(v) && v >= 0 ? v : 2000;
+  })(),
   LIVE_REQUOTE_HYSTERESIS: (() => {
     const v = parseFloat(process.env.LIVE_REQUOTE_HYSTERESIS);
     return Number.isFinite(v) && v > 0 ? v : 0.01;

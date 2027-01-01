@@ -14,6 +14,7 @@ const {
   extractFillCount,
   formatDollars,
   formatFixedPointCount,
+  roundCentPrice,
 } = require('../lib/kalshi-v2');
 const { withBackoff } = require('../lib/http-backoff');
 const {
@@ -290,7 +291,9 @@ class KalshiClient {
   /**
    * Amend resting order price and/or max fillable count (1 write vs cancel+place).
    * POST /portfolio/events/orders/{order_id}/amend
-   * `count` = already-filled + desired remaining.
+   * Required: ticker, side (bid|ask), price (fixed-point dollars), count
+   * where count = already-filled + desired resting remaining.
+   * @see https://docs.kalshi.com/api-reference/orders/amend-order-v2
    */
   async amendOrder(orderId, {
     ticker,
@@ -301,23 +304,100 @@ class KalshiClient {
     updatedClientOrderId,
     exchangeIndex,
   } = {}) {
+    if (!orderId) {
+      const err = new Error('amendOrder requires orderId');
+      err.status = 400;
+      throw err;
+    }
+    if (!ticker) {
+      const err = new Error('amendOrder requires ticker');
+      err.status = 400;
+      throw err;
+    }
+    const bookSide = String(side || '').toLowerCase();
+    if (bookSide !== 'bid' && bookSide !== 'ask') {
+      const err = new Error(`amendOrder side must be bid|ask, got ${side}`);
+      err.status = 400;
+      throw err;
+    }
+    // V2 amend: side is YES-leg book side (bid=buy YES, ask=sell YES); price is
+    // always the YES dollar price. Round to 1¢ like create to avoid invalid_price.
+    let yesPx = typeof price === 'string' ? Number(price) : Number(price);
+    if (!Number.isFinite(yesPx) || yesPx <= 0) {
+      const err = new Error(`amendOrder invalid price ${price}`);
+      err.status = 400;
+      throw err;
+    }
+    const rounded = roundCentPrice(yesPx, bookSide);
+    if (rounded == null) {
+      const err = new Error(`amendOrder invalid price ${price}`);
+      err.status = 400;
+      throw err;
+    }
+    const px = formatDollars(rounded);
+    const cntNum = typeof count === 'string' ? Number(count) : Number(count);
+    if (!Number.isFinite(cntNum) || cntNum < 0) {
+      const err = new Error(`amendOrder invalid count ${count}`);
+      err.status = 400;
+      throw err;
+    }
+    // Fully filled / gone orders cannot be amended — avoid a wasted 404 write
+    if (cntNum <= 0) {
+      const err = new Error('amendOrder count must be > 0 (order likely gone)');
+      err.status = 404;
+      throw err;
+    }
+    const cnt = formatFixedPointCount(cntNum);
     const body = {
       ticker,
-      side, // bid | ask
-      price: typeof price === 'string' ? price : formatDollars(Number(price)),
-      count: typeof count === 'string' ? count : formatFixedPointCount(Number(count)),
+      side: bookSide,
+      price: px,
+      count: cnt,
     };
     if (clientOrderId) body.client_order_id = clientOrderId;
     if (updatedClientOrderId) body.updated_client_order_id = updatedClientOrderId;
     if (exchangeIndex !== undefined && exchangeIndex !== null) {
       body.exchange_index = exchangeIndex;
     }
-    const resp = await this.post(
-      `/trade-api/v2/portfolio/events/orders/${orderId}/amend`,
-      body
-    );
-    const order = resp.data.order || resp.data;
-    return normalizeOrder(order) || order;
+    try {
+      const resp = await this.post(
+        `/trade-api/v2/portfolio/events/orders/${orderId}/amend`,
+        body
+      );
+      // V2 returns a flat amend result (not always wrapped in {order})
+      const raw = resp.data?.order || resp.data || {};
+      const normalized = normalizeOrder({
+        ...raw,
+        order_id: raw.order_id || raw.orderId || orderId,
+        client_order_id: raw.client_order_id || raw.clientOrderId
+          || updatedClientOrderId || clientOrderId,
+        // Amend result uses remaining_count / fill_count at top level
+        remaining_count_fp: raw.remaining_count_fp ?? raw.remaining_count
+          ?? raw.remainingCount,
+        fill_count_fp: raw.fill_count_fp ?? raw.fill_count ?? raw.fillCount,
+        yes_price_dollars: raw.yes_price_dollars || raw.price || px,
+        status: raw.status || 'resting',
+      });
+      return normalized || raw;
+    } catch (err) {
+      const status = err.response?.status || err.status;
+      if (status) err.status = status;
+      const code = err.response?.data?.code || err.code;
+      // Treat no-op amend as success-shaped so callers do not cancel+place
+      if (status === 400 && String(code || '').toUpperCase().includes('NO_OP')) {
+        return normalizeOrder({
+          order_id: orderId,
+          client_order_id: updatedClientOrderId || clientOrderId,
+          yes_price_dollars: px,
+          remaining_count_fp: cnt,
+          fill_count_fp: '0',
+          status: 'resting',
+          _amendNoOp: true,
+        }) || { orderId, status: 'resting', _amendNoOp: true };
+      }
+      err.amendBody = body;
+      throw err;
+    }
   }
 
   /**

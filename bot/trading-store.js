@@ -180,9 +180,13 @@ class TradingStore {
         @exit_of_order_id, @taker_fill_cost_cents, @taker_fees_cents, @mode
       )
       ON CONFLICT(order_id) DO UPDATE SET
+        client_order_id=COALESCE(excluded.client_order_id, bot_orders.client_order_id),
+        price_dollars=COALESCE(excluded.price_dollars, bot_orders.price_dollars),
+        count=COALESCE(excluded.count, bot_orders.count),
         fill_count=excluded.fill_count,
         remaining_count=excluded.remaining_count,
         status=excluded.status,
+        signal_type=COALESCE(excluded.signal_type, bot_orders.signal_type),
         taker_fill_cost_cents=excluded.taker_fill_cost_cents,
         taker_fees_cents=excluded.taker_fees_cents,
         mode=COALESCE(excluded.mode, bot_orders.mode),

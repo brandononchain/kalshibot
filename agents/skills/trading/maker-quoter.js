@@ -317,9 +317,14 @@ class MakerQuoter extends BaseSkill {
     this._quoteCoalesce = new Map();
     /** Last successful live quote/replace ms per ticker */
     this._lastLiveQuoteAt = new Map();
+    /** Per-side last quote/amend ms: ticker -> { bid, ask } */
+    this._lastLiveQuoteSideAt = new Map();
+    /** Last live fill ms per ticker (post-fill requote cooldown) */
+    this._lastLiveFillAt = new Map();
     /** Pause quoting a ticker after resting-stack cleanup */
     this._liveTickerPausedUntil = new Map();
     this.liveMinRequoteMs = LIVE_RATE_DEFAULTS.LIVE_MIN_REQUOTE_MS;
+    this.livePostFillRequoteMs = LIVE_RATE_DEFAULTS.LIVE_POST_FILL_REQUOTE_MS;
     this.liveRequoteHysteresis = LIVE_RATE_DEFAULTS.LIVE_REQUOTE_HYSTERESIS;
     this.liveTickerStackPauseMs = LIVE_RATE_DEFAULTS.LIVE_TICKER_STACK_PAUSE_MS;
     /** Per-ticker live flatten attempt bookkeeping (backoff / max attempts) */
@@ -572,6 +577,20 @@ class MakerQuoter extends BaseSkill {
     this.liveMinRequoteMs = Math.max(
       0,
       liveNumConfig(context.config, 'LIVE_MIN_REQUOTE_MS', LIVE_RATE_DEFAULTS.LIVE_MIN_REQUOTE_MS)
+    );
+    // Prefer LIVE_POST_FILL_REQUOTE_MS; fall back to POST_FILL_COOLDOWN_MS / paper cooldown
+    const livePostFill = liveNumConfig(
+      context.config,
+      'LIVE_POST_FILL_REQUOTE_MS',
+      NaN
+    );
+    this.livePostFillRequoteMs = Math.max(
+      0,
+      Number.isFinite(livePostFill)
+        ? livePostFill
+        : (Number.isFinite(this.fillsCooldownMs)
+          ? this.fillsCooldownMs
+          : LIVE_RATE_DEFAULTS.LIVE_POST_FILL_REQUOTE_MS)
     );
     this.liveRequoteHysteresis = Math.max(
       TICK,
@@ -3078,26 +3097,9 @@ class MakerQuoter extends BaseSkill {
               const oid = p.orderId || p.id;
               if (!oid) continue;
               try {
-                if (!this.tradingStore.getSettlement(oid)) {
-                  const won = String(p.side).toLowerCase() === result;
-                  const filled = Number(p.remainingContracts ?? p.filledContracts ?? p.contracts) || 0;
-                  const cost = Number(p.totalCost) || 0;
-                  const payout = won ? filled : 0;
-                  const pnl = payout - cost;
-                  this.tradingStore.recordSettlement({
-                    orderId: oid,
-                    ticker,
-                    side: p.side,
-                    filled,
-                    won,
-                    pnl,
-                    payout,
-                    cost,
-                    result,
-                  });
-                } else {
-                  this.tradingStore.removePosition(oid);
-                }
+                // Drop per-order payout−cost settle rows (turnover double-count).
+                // Cash-flow PnL lives on settle-${ticker} / exchange reconcile only.
+                this.tradingStore.removePosition(oid);
               } catch (_) { /* ignore */ }
             }
           }
@@ -3119,6 +3121,10 @@ class MakerQuoter extends BaseSkill {
       } catch (err) {
         results.push({ settled: false, reason: `exchange_settlements:${err.message}` });
       }
+    }
+
+    if (!this.dryRun && settled > 0) {
+      await this._refreshEquityAfterActivity({ reason: 'settlement' });
     }
 
     return {
@@ -3600,6 +3606,8 @@ class MakerQuoter extends BaseSkill {
   onLiveMakerFill({ pendingOrder, newFills, currentFills, source } = {}) {
     if (!pendingOrder || !(newFills > 0)) return;
     const ticker = pendingOrder.ticker;
+    const fillNow = Date.now();
+    this._lastLiveFillAt.set(ticker, fillNow);
     const side = String(pendingOrder.side || 'yes').toLowerCase();
     const action = String(pendingOrder.action || 'buy').toLowerCase();
     const px = Number(pendingOrder.priceDecimal) || 0;
@@ -3663,11 +3671,106 @@ class MakerQuoter extends BaseSkill {
       `[MakerQuoter] LIVE fill source=${source || '?'} ${ticker} ${side}/${action} `
       + `x${newFills} → qty=${inv.qty} order=${pendingOrder.orderId}`
     );
+    // Fresh balance → equity daily stop (avoid stale dashboard / stop PnL)
+    this._refreshEquityAfterActivity({ reason: 'fill', ticker }).catch(() => {});
+  }
+
+  /**
+   * Pull Kalshi balance (and optionally positions) then sync equity daily risk.
+   */
+  async _refreshEquityAfterActivity({ reason = 'activity', ticker = null } = {}) {
+    if (this.dryRun || this.shadowConfigName) return null;
+    const kalshi = this.context?.registry?.get?.('kalshi-market-data');
+    const client = kalshi?.getClient?.();
+    const state = this.context?.registry?.get?.('state-manager')?.botState;
+    const risk = this.context?.registry?.get?.('risk-manager');
+    if (!state || !risk?.syncEquityDailyRisk) return null;
+    try {
+      if (client?.fetchBalance) {
+        const bal = await client.fetchBalance();
+        if (bal && state.balance) {
+          state.balance.total = Number(bal.total);
+          state.balance.available = Number(bal.available);
+          if (bal.reserved != null) state.balance.reserved = Number(bal.reserved);
+        }
+      }
+      if (client?.fetchPositions && state.openPositions) {
+        // Prefer local openPositions cost mark; exchange positions refresh is optional
+      }
+      const out = risk.syncEquityDailyRisk(state, { mark: 'cost' });
+      if (out?.dailyPnL != null) {
+        console.log(
+          `[MakerQuoter] equity sync after ${reason}`
+          + (ticker ? ` ${ticker}` : '')
+          + ` dailyPnL=$${Number(out.dailyPnL).toFixed(2)}`
+          + ` equity=$${Number(out.equity).toFixed(2)}`
+        );
+      }
+      return out;
+    } catch (err) {
+      console.warn(`[MakerQuoter] equity sync failed after ${reason}: ${err.message}`);
+      return null;
+    }
+  }
+
+  _markLiveQuoteSide(ticker, side, now = Date.now()) {
+    const cur = this._lastLiveQuoteSideAt.get(ticker) || { bid: 0, ask: 0 };
+    if (side === 'bid') cur.bid = now;
+    if (side === 'ask') cur.ask = now;
+    this._lastLiveQuoteSideAt.set(ticker, cur);
+    this._lastLiveQuoteAt.set(ticker, now);
+  }
+
+  _sideWithinMinRequote(ticker, side, now = Date.now()) {
+    if (!(this.liveMinRequoteMs > 0)) return false;
+    const cur = this._lastLiveQuoteSideAt.get(ticker) || { bid: 0, ask: 0 };
+    const last = side === 'ask' ? cur.ask : cur.bid;
+    return last > 0 && (now - last) < this.liveMinRequoteMs;
+  }
+
+  _withinPostFillRequoteCooldown(ticker, now = Date.now()) {
+    if (!(this.livePostFillRequoteMs > 0)) return false;
+    const last = this._lastLiveFillAt.get(ticker) || 0;
+    return last > 0 && (now - last) < this.livePostFillRequoteMs;
+  }
+
+  _recordAmendInStore(pending, {
+    orderId,
+    ticker,
+    side,
+    action,
+    priceDecimal,
+    contracts,
+    fillCount,
+    signalType,
+    clientOrderId,
+  }) {
+    if (!this.tradingStore?.saveOrder || !orderId) return;
+    try {
+      this.tradingStore.saveOrder({
+        orderId,
+        clientOrderId: clientOrderId || pending?.clientOrderId || null,
+        ticker,
+        side,
+        action,
+        priceDecimal,
+        contracts,
+        fillCount: fillCount || 0,
+        remainingCount: Math.max(0, (contracts || 0) - (fillCount || 0)),
+        status: 'resting',
+        signalType: signalType || pending?.signalType || null,
+        closeTime: pending?.closeTime || null,
+        placedAt: pending?.placedAt || Date.now(),
+        botOwned: true,
+        mode: 'LIVE',
+      });
+    } catch (_) { /* ignore */ }
   }
 
   /**
    * Amend resting maker quotes in place (1 write per side) when price/size moves.
    * Falls back to cancel+place when amend unavailable or a side must be dropped/added.
+   * On 404 (order gone), clear that side locally instead of a wasted cancel+place.
    */
   async _tryAmendLiveQuotes({
     ticker,
@@ -3682,6 +3785,8 @@ class MakerQuoter extends BaseSkill {
     client,
     tick,
     orderExecutor,
+    amendBid = true,
+    amendAsk = true,
   } = {}) {
     if (!client?.amendOrder || !existing) return { ok: false };
     // Adding a missing side or dropping to zero still needs place/cancel
@@ -3692,74 +3797,170 @@ class MakerQuoter extends BaseSkill {
     if (needPlaceBid || needPlaceAsk || dropBid || dropAsk) {
       return { ok: false, reason: 'side_add_or_drop' };
     }
+    if (!amendBid && !amendAsk) {
+      return { ok: false, reason: 'nothing_amended' };
+    }
 
     const state = this.context?.registry?.get?.('state-manager')?.botState;
-    const om = orderExecutor?.orderManager;
     const askIsNoBid = !this._longOnlyFlat() && inventory <= 0 && quotes.ask != null;
     let bidAmended = false;
     let askAmended = false;
+    let clearedGoneSide = false;
+
+    const amendOne = async ({
+      orderId,
+      bookSide,
+      price,
+      wantSz,
+      pending,
+      localPrice,
+      signalType,
+      action,
+      outcomeSide,
+      updatedCid,
+    }) => {
+      const remKey = bookSide === 'bid' ? 'bidRemaining' : 'askRemaining';
+      const rem = Math.max(0, Number(existing[remKey]) || 0);
+      // Fully filled / zero remaining — do not call amend (wasted 404 write)
+      if (rem <= 0 || Math.floor(wantSz) <= 0) {
+        return { gone: true };
+      }
+      const filled = Number(pending?.fillCount) || 0;
+      const totalCount = filled + Math.floor(wantSz);
+      // Skip no-op amends (Kalshi returns 400 AMEND_ORDER_NO_OP)
+      const samePx = pending?.priceDecimal != null
+        && Math.abs(Number(pending.priceDecimal) - Number(localPrice)) < 1e-9;
+      const sameSz = Math.abs((Number(pending?.contracts) || 0) - totalCount) < 1e-9
+        && Math.abs(rem - Math.floor(wantSz)) < 1e-9;
+      if (samePx && sameSz) return { skipped: true };
+
+      try {
+        // V2: side bid|ask on YES book; price is always YES dollars
+        const amended = await client.amendOrder(orderId, {
+          ticker,
+          side: bookSide,
+          price,
+          count: totalCount,
+          clientOrderId: pending?.clientOrderId
+            || (bookSide === 'bid' ? existing.bidClientOrderId : existing.askClientOrderId),
+          updatedClientOrderId: updatedCid,
+          exchangeIndex: pending?.exchangeIndex ?? existing.exchangeIndex,
+        });
+        const newCid = amended?.clientOrderId || updatedCid;
+        const newFilled = extractFillCount(amended);
+        if (pending) {
+          pending.clientOrderId = newCid;
+          pending.priceDecimal = localPrice;
+          pending.contracts = totalCount;
+          if (Number.isFinite(newFilled) && newFilled > 0) {
+            pending.fillCount = Math.max(filled, newFilled);
+          }
+        }
+        this._recordAmendInStore(pending, {
+          orderId,
+          ticker,
+          side: outcomeSide,
+          action,
+          priceDecimal: localPrice,
+          contracts: totalCount,
+          fillCount: pending?.fillCount || filled,
+          signalType,
+          clientOrderId: newCid,
+        });
+        this._markLiveQuoteSide(ticker, bookSide, now);
+        return { amended: true, noOp: Boolean(amended?._amendNoOp) };
+      } catch (err) {
+        const status = err.status || err.response?.status;
+        if (status === 404) {
+          console.warn(
+            `[MakerQuoter] amend 404 ticker=${ticker} side=${bookSide} order=${orderId} — clearing gone side`
+          );
+          return { gone: true };
+        }
+        throw err;
+      }
+    };
 
     try {
-      if (existing.bidOrderId && quotes.bid != null && wantBidSz > 0) {
-        const pending = (state?.pendingOrders || [])
-          .find((p) => p.orderId === existing.bidOrderId);
-        const filled = Number(pending?.fillCount) || 0;
-        const totalCount = filled + Math.floor(wantBidSz);
-        const updatedCid = `maker-bid-${now}`;
-        const amended = await client.amendOrder(existing.bidOrderId, {
-          ticker,
-          side: 'bid',
-          price: quotes.bid,
-          count: totalCount,
-          clientOrderId: pending?.clientOrderId || existing.bidClientOrderId,
-          updatedClientOrderId: updatedCid,
-        });
-        if (pending) {
-          pending.clientOrderId = amended?.clientOrderId || updatedCid;
-          pending.priceDecimal = quotes.bid;
-          pending.contracts = totalCount;
-          pending.fillCount = extractFillCount(amended) || filled;
+      if (amendBid && existing.bidOrderId && quotes.bid != null && wantBidSz > 0) {
+        if (this._sideWithinMinRequote(ticker, 'bid', now)) {
+          // leave bid alone this cycle
+        } else {
+          const pending = (state?.pendingOrders || [])
+            .find((p) => p.orderId === existing.bidOrderId);
+          const out = await amendOne({
+            orderId: existing.bidOrderId,
+            bookSide: 'bid',
+            price: quotes.bid,
+            wantSz: wantBidSz,
+            pending,
+            localPrice: quotes.bid,
+            signalType: 'maker_bid',
+            action: 'buy',
+            outcomeSide: 'yes',
+            updatedCid: `maker-bid-${now}`,
+          });
+          if (out.gone) {
+            existing.bidOrderId = null;
+            existing.bid = null;
+            existing.bidRemaining = 0;
+            existing.bidSize = 0;
+            clearedGoneSide = true;
+          } else if (out.amended) {
+            existing.bid = quotes.bid;
+            existing.bidRemaining = Math.floor(wantBidSz);
+            existing.bidSize = Math.floor(wantBidSz);
+            bidAmended = true;
+          }
         }
-        existing.bid = quotes.bid;
-        existing.bidRemaining = Math.floor(wantBidSz);
-        existing.bidSize = Math.floor(wantBidSz);
-        bidAmended = true;
       }
 
-      if (existing.askOrderId && quotes.ask != null && wantAskSz > 0) {
-        const pending = (state?.pendingOrders || [])
-          .find((p) => p.orderId === existing.askOrderId);
-        const filled = Number(pending?.fillCount) || 0;
-        const totalCount = filled + Math.floor(wantAskSz);
-        // Event-order amend: side=ask, price=YES dollars (same for YES-sell and NO-bid)
-        const yesWirePx = quotes.ask;
-        const localPx = askIsNoBid ? roundTick(1 - quotes.ask, tick) : quotes.ask;
-        const updatedCid = `maker-ask-${now}`;
-        const amended = await client.amendOrder(existing.askOrderId, {
-          ticker,
-          side: 'ask',
-          price: yesWirePx,
-          count: totalCount,
-          clientOrderId: pending?.clientOrderId || existing.askClientOrderId,
-          updatedClientOrderId: updatedCid,
-        });
-        if (pending) {
-          pending.clientOrderId = amended?.clientOrderId || updatedCid;
-          pending.priceDecimal = localPx;
-          pending.contracts = totalCount;
-          pending.fillCount = extractFillCount(amended) || filled;
+      if (amendAsk && existing.askOrderId && quotes.ask != null && wantAskSz > 0) {
+        if (this._sideWithinMinRequote(ticker, 'ask', now)) {
+          // leave ask alone
+        } else {
+          const pending = (state?.pendingOrders || [])
+            .find((p) => p.orderId === existing.askOrderId);
+          const yesWirePx = quotes.ask;
+          const localPx = askIsNoBid ? roundTick(1 - quotes.ask, tick) : quotes.ask;
+          const out = await amendOne({
+            orderId: existing.askOrderId,
+            bookSide: 'ask',
+            price: yesWirePx,
+            wantSz: wantAskSz,
+            pending,
+            localPrice: localPx,
+            signalType: askIsNoBid ? 'maker_no_bid' : 'maker_ask',
+            action: askIsNoBid ? 'buy' : 'sell',
+            outcomeSide: askIsNoBid ? 'no' : 'yes',
+            updatedCid: `maker-ask-${now}`,
+          });
+          if (out.gone) {
+            existing.askOrderId = null;
+            existing.ask = null;
+            existing.askRemaining = 0;
+            existing.askSize = 0;
+            clearedGoneSide = true;
+          } else if (out.amended) {
+            existing.ask = quotes.ask;
+            existing.askRemaining = Math.floor(wantAskSz);
+            existing.askSize = Math.floor(wantAskSz);
+            askAmended = true;
+          }
         }
-        existing.ask = quotes.ask;
-        existing.askRemaining = Math.floor(wantAskSz);
-        existing.askSize = Math.floor(wantAskSz);
-        askAmended = true;
       }
     } catch (err) {
       console.warn(`[MakerQuoter] amend failed ticker=${ticker}: ${err.message} — fallback cancel+place`);
       return { ok: false, reason: err.message };
     }
 
-    if (!bidAmended && !askAmended) return { ok: false, reason: 'nothing_amended' };
+    if (!bidAmended && !askAmended) {
+      if (clearedGoneSide) {
+        this.activeQuotes.set(ticker, existing);
+        return { ok: false, reason: 'amend_404_cleared', clearedGoneSide: true };
+      }
+      return { ok: false, reason: 'nothing_amended' };
+    }
 
     existing.pFair = fair.probUp;
     existing.inventory = inventory;
@@ -3769,7 +3970,7 @@ class MakerQuoter extends BaseSkill {
     this._lastLiveQuoteAt.set(ticker, now);
     this.metrics.quotesPlaced += 1;
     this.metrics.lastChangeAt = now;
-    void om;
+    void orderExecutor;
     return {
       ok: true,
       result: {
@@ -4659,12 +4860,10 @@ class MakerQuoter extends BaseSkill {
       )
       : 0;
 
-    // LIVE: min re-quote interval + price/size hysteresis — cancel/replace when
-    // price moved ≥1¢ OR target size changed (esp. cap shrink), or a side is missing.
+    // LIVE: min re-quote interval (per side) + post-fill cooldown + hysteresis.
+    // Cancel/replace when price moved ≥1¢ OR target size changed (esp. cap shrink),
+    // or a side is missing — but not in a tight loop after fills.
     if (!this.dryRun && existing && (existing.bidOrderId || existing.askOrderId)) {
-      const lastQ = this._lastLiveQuoteAt.get(ticker) || 0;
-      const withinMinInterval = this.liveMinRequoteMs > 0
-        && (now - lastQ) < this.liveMinRequoteMs;
       const hyst = this.liveRequoteHysteresis || TICK;
       const bidNear = (quotes.bid == null && existing.bid == null)
         || (quotes.bid != null && existing.bid != null
@@ -4682,11 +4881,41 @@ class MakerQuoter extends BaseSkill {
         || (existing.askOrderId && Math.abs(existingAskSz - wantAskSz) > 1e-9)
         || (existing.bidOrderId && wantBidSz <= 0)
         || (existing.askOrderId && wantAskSz <= 0);
-      // Cap hit: cancel increasing-side resting immediately (do not wait for interval)
-      if (sizeChanged && (wantBidSz <= 0 || wantAskSz <= 0
-        || wantBidSz < existingBidSz - 1e-9 || wantAskSz < existingAskSz - 1e-9)) {
-        // fall through to cancel/replace
-      } else if (withinMinInterval && !needBid && !needAsk && !sizeChanged) {
+      const mustDropSide = (existing.bidOrderId && wantBidSz <= 0)
+        || (existing.askOrderId && wantAskSz <= 0);
+      const mustShrink = sizeChanged && (
+        wantBidSz < existingBidSz - 1e-9 || wantAskSz < existingAskSz - 1e-9
+      );
+      const mustDropOrShrink = sizeChanged && (mustDropSide
+        || wantBidSz <= 0 || wantAskSz <= 0
+        || mustShrink);
+      const postFillCool = this._withinPostFillRequoteCooldown(ticker, now);
+      const bidCool = this._sideWithinMinRequote(ticker, 'bid', now);
+      const askCool = this._sideWithinMinRequote(ticker, 'ask', now);
+      const bothSidesCool = (!existing.bidOrderId || bidCool) && (!existing.askOrderId || askCool);
+
+      // After a fill: hold ALL quote writes for LIVE_POST_FILL_REQUOTE_MS.
+      // Fill remaining drops look like sizeChanged / wantSz=0 (resting counts
+      // against room) and used to bypass min-requote → cancel/place every 0.5–1s.
+      if (postFillCool) {
+        existing.pFair = fair.probUp;
+        existing.inventory = inventory;
+        existing.closeTime = market.closeTime;
+        existing.updatedAt = now;
+        return {
+          quoted: true,
+          unchanged: true,
+          dryRun: false,
+          reason: 'live_post_fill_cooldown',
+          quotes,
+          inventory,
+        };
+      }
+
+      // Cap hit / side drop: cancel immediately (do not wait for interval)
+      if (mustDropOrShrink) {
+        // fall through to cancel/replace (or amend shrink)
+      } else if (bothSidesCool && !needBid && !needAsk && !sizeChanged) {
         existing.pFair = fair.probUp;
         existing.inventory = inventory;
         existing.closeTime = market.closeTime;
@@ -4729,10 +4958,74 @@ class MakerQuoter extends BaseSkill {
           client: liveClient,
           tick,
           orderExecutor,
+          amendBid: (!bidCool || mustDropSide) && !postFillCool,
+          amendAsk: (!askCool || mustDropSide) && !postFillCool,
         });
         if (amended?.ok) {
           return amended.result;
         }
+        // Recompute missing sides after 404 clears
+        const needBidAfter = quotes.bid != null && !existing.bidOrderId && wantBidSz > 0;
+        const needAskAfter = quotes.ask != null && !existing.askOrderId && wantAskSz > 0;
+        const holdForCooldown = !mustDropSide && (
+          (postFillCool && !needBidAfter && !needAskAfter)
+          || (
+            (!needBidAfter && !needAskAfter)
+            && (!existing.bidOrderId || this._sideWithinMinRequote(ticker, 'bid', now))
+            && (!existing.askOrderId || this._sideWithinMinRequote(ticker, 'ask', now))
+          )
+          || amended?.reason === 'nothing_amended'
+        );
+        // After fill / per-side cool: do not fall back to cancel+place churn
+        if (holdForCooldown && !needBidAfter && !needAskAfter) {
+          existing.pFair = fair.probUp;
+          existing.inventory = inventory;
+          existing.closeTime = market.closeTime;
+          existing.updatedAt = now;
+          this.activeQuotes.set(ticker, existing);
+          return {
+            quoted: true,
+            unchanged: true,
+            dryRun: false,
+            reason: postFillCool
+              ? 'live_post_fill_cooldown'
+              : (amended?.reason || 'live_min_requote'),
+            quotes,
+            inventory,
+          };
+        }
+        // Missing side after 404 clear during post-fill cool: wait, don't cancel peers
+        if (postFillCool && !mustDropSide && (needBidAfter || needAskAfter)) {
+          existing.pFair = fair.probUp;
+          existing.inventory = inventory;
+          existing.closeTime = market.closeTime;
+          existing.updatedAt = now;
+          this.activeQuotes.set(ticker, existing);
+          return {
+            quoted: true,
+            unchanged: true,
+            dryRun: false,
+            reason: 'live_post_fill_cooldown',
+            quotes,
+            inventory,
+            missingSide: needBidAfter ? 'bid' : 'ask',
+          };
+        }
+      } else if (!mustDropSide && (postFillCool || bothSidesCool)
+        && !needBid && !needAsk) {
+        // No amend client: still honor cooldowns before cancel+place fallback
+        existing.pFair = fair.probUp;
+        existing.inventory = inventory;
+        existing.closeTime = market.closeTime;
+        existing.updatedAt = now;
+        return {
+          quoted: true,
+          unchanged: true,
+          dryRun: false,
+          reason: postFillCool ? 'live_post_fill_cooldown' : 'live_min_requote',
+          quotes,
+          inventory,
+        };
       }
     }
 
@@ -5048,7 +5341,11 @@ class MakerQuoter extends BaseSkill {
       this.activeQuotes.set(ticker, quoteState);
       this.metrics.quotesPlaced += 1;
       this.metrics.lastChangeAt = Date.now();
-      if (!this.dryRun) this._lastLiveQuoteAt.set(ticker, placedAt);
+      if (!this.dryRun) {
+        if (quoteState.bidOrderId) this._markLiveQuoteSide(ticker, 'bid', placedAt);
+        if (quoteState.askOrderId) this._markLiveQuoteSide(ticker, 'ask', placedAt);
+        else this._lastLiveQuoteAt.set(ticker, placedAt);
+      }
 
       if (this.dryRun && this.tradingStore) {
         this.tradingStore.savePaperQuote(quoteState);
