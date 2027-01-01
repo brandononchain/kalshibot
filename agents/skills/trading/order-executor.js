@@ -259,39 +259,93 @@ class OrderExecutor extends BaseSkill {
   }
 
   async cancelStaleOpenOrders(kalshiSkill) {
+    // Legacy: cancel all bot-owned resting. Prefer reconcileOpenOrders on startup.
+    return this.reconcileOpenOrders(kalshiSkill, { cancelAllBotOwned: true });
+  }
+
+  /**
+   * Reconcile exchange resting orders on startup:
+   *  - cancel orphaned maker quotes (will be re-placed by quoter)
+   *  - adopt bot-/sell- working orders into pendingOrders so exposure caps count them
+   */
+  async reconcileOpenOrders(kalshiSkill, { cancelAllBotOwned = false } = {}) {
     const client = kalshiSkill.getClient();
     let open = [];
     try {
       open = await client.fetchOpenOrders({ limit: 200 });
     } catch (err) {
-      return { cancelled: 0, error: err.message };
+      return { cancelled: 0, adopted: 0, error: err.message };
     }
 
     const series = this.context.config.SERIES_TICKER || 'KXBTC15M';
+    const state = this.context.registry.get('state-manager').botState;
     const botOwned = open.filter((o) => {
       const ticker = o.ticker || '';
-      const cid = o.clientOrderId || '';
+      const cid = String(o.clientOrderId || '');
       return ticker.startsWith(series) && (
         cid.startsWith('bot-') || cid.startsWith('maker-') || cid.startsWith('sell-')
       );
     });
 
     let cancelled = 0;
+    let adopted = 0;
+    const adoptedPending = [];
+
     for (const order of botOwned) {
-      try {
-        if (this.canSubmitLive()) {
-          await client.cancelOrder(order.orderId, { marketTicker: order.ticker });
+      const cid = String(order.clientOrderId || '');
+      const isMakerQuote = cid.startsWith('maker-') && !cid.startsWith('maker-dailystop-');
+      const shouldCancel = cancelAllBotOwned || isMakerQuote;
+      if (shouldCancel) {
+        try {
+          if (this.canSubmitLive()) {
+            await client.cancelOrder(order.orderId, { marketTicker: order.ticker });
+          }
+          cancelled += 1;
+        } catch (err) {
+          console.error(`[OrderExecutor] Failed cancel ${order.orderId}: ${err.message}`);
         }
-        cancelled++;
-      } catch (err) {
-        console.error(`[OrderExecutor] Failed cancel ${order.orderId}: ${err.message}`);
+        continue;
       }
+
+      const remaining = Number(order.remainingCount ?? order.remaining_count) || 0;
+      const fillCount = Number(order.fillCount ?? order.fill_count) || 0;
+      const contracts = remaining > 0 ? remaining : (Number(order.count) || fillCount || 0);
+      const priceDecimal = Number(order.yesPrice ?? order.priceDecimal) || 0;
+      const reservedCost = priceDecimal * contracts;
+      adoptedPending.push({
+        orderId: order.orderId,
+        clientOrderId: order.clientOrderId,
+        ticker: order.ticker,
+        signalType: 'RECONCILED_ORDER',
+        side: order.outcomeSide || order.side || 'yes',
+        contracts,
+        fillCount,
+        priceCents: Math.round(priceDecimal * 100),
+        priceDecimal,
+        reservedCost,
+        edge: 0,
+        modelProb: 0,
+        reason: 'reconciled_open_order',
+        placedAt: Date.now(),
+        closeTime: 0,
+        orderStatus: order.status || 'resting',
+        postOnly: Boolean(order.postOnly),
+        dryRun: !this.canSubmitLive(),
+      });
+      adopted += 1;
     }
 
-    const state = this.context.registry.get('state-manager').botState;
-    state.pendingOrders = [];
-    console.log(`[OrderExecutor] Cancelled ${cancelled} stale open order(s) (live=${this.canSubmitLive()})`);
-    return { cancelled, scanned: open.length };
+    // Replace pending with adopted working orders (clears stale ghosts).
+    state.pendingOrders = adoptedPending;
+    for (const p of adoptedPending) {
+      if (this.tradingStore) this.tradingStore.saveOrder(p);
+    }
+
+    console.log(
+      `[OrderExecutor] Reconciled open orders: cancelled=${cancelled} adopted=${adopted} `
+      + `scanned=${open.length} live=${this.canSubmitLive()}`
+    );
+    return { cancelled, adopted, scanned: open.length, pending: adoptedPending.length };
   }
 
   async _executeSignal(signal, state, kalshiSkill, analyticsSkill) {

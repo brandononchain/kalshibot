@@ -128,6 +128,10 @@ class ShadowPaperManager extends BaseSkill {
       applyShadowOptions(mq, entry.options, baseConfig);
       mq.summaryLogMs = 1e12;
       mq.metrics.lastSummaryAt = Number.MAX_SAFE_INTEGER;
+      mq.enabled = true;
+      mq.flattenAllowTaker = primary?.flattenAllowTaker !== false;
+      mq.dailyStopFlattenSlippage = primary?.dailyStopFlattenSlippage ?? 0.03;
+      mq.dailyStopFlattenRetries = primary?.dailyStopFlattenRetries ?? 3;
       // Isolated daily-loss guard (never shares primary RiskManager ledger)
       const { DailyLossGuard } = require('../../../lib/daily-loss-guard');
       mq._dailyGuard = new DailyLossGuard({
@@ -137,6 +141,9 @@ class ShadowPaperManager extends BaseSkill {
         label: entry.name,
       });
       mq.dailyRiskTz = baseConfig.DAILY_RISK_TZ || 'UTC';
+
+      // Rebuild cumulative cash / inventory / realized from this shadow's DB.
+      mq.restorePaperStateFromStore();
 
       this.runners.push({
         name: entry.name,
@@ -226,14 +233,35 @@ class ShadowPaperManager extends BaseSkill {
   }
 
   async reconcileAll() {
-    if (!this.enabled) return;
+    if (!this.enabled) return [];
+    const out = [];
     for (const r of this.runners) {
       try {
         if (typeof r.mq.reconcilePaperSettlements === 'function') {
-          await r.mq.reconcilePaperSettlements();
+          out.push({ name: r.name, ...(await r.mq.reconcilePaperSettlements()) });
         }
-      } catch (_) { /* ignore */ }
+      } catch (err) {
+        out.push({ name: r.name, error: err.message });
+      }
     }
+    return out;
+  }
+
+  /** Settle expired + flatten restored daily trips after startup restore. */
+  async ensureDailyStopsAfterRestore() {
+    if (!this.enabled) return [];
+    const out = [];
+    for (const r of this.runners) {
+      try {
+        out.push({
+          name: r.name,
+          ...(await r.mq.ensureDailyStopAfterRestore()),
+        });
+      } catch (err) {
+        out.push({ name: r.name, error: err.message });
+      }
+    }
+    return out;
   }
 
   stop() {

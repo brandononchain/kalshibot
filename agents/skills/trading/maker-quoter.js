@@ -516,6 +516,11 @@ class MakerQuoter extends BaseSkill {
         label: this.shadowConfigName,
       });
     }
+
+    // Rebuild cumulative paper cash / inventory / realized from ledger DB.
+    if (this.dryRun && this.tradingStore) {
+      this.restorePaperStateFromStore();
+    }
   }
 
   _paperMode() {
@@ -533,6 +538,234 @@ class MakerQuoter extends BaseSkill {
       label: this.shadowConfigName,
     });
     return this._dailyGuard;
+  }
+
+  /**
+   * Replay paper_fills into in-memory inventory + cash (no re-persist, no daily
+   * risk double-count). Cash is derived from conservation:
+   *   paperCash = startingCash + realizedPnL - openCostBasis
+   */
+  restorePaperStateFromStore() {
+    if (!this.tradingStore) {
+      return { restored: false, reason: 'no_store' };
+    }
+    const mode = this._paperMode();
+    const fills = this.tradingStore.listPaperFills?.(mode) || [];
+    this.inventory.clear();
+    this.activeQuotes.clear();
+    this.metrics.realizedPnL = 0;
+    this.metrics.virtualFills = 0;
+    this.settledMarkets = 0;
+
+    for (const f of fills) {
+      this._replayPaperFillRow(f);
+    }
+
+    const realized = this._totalRealized();
+    this.metrics.realizedPnL = realized;
+    this.metrics.virtualFills = fills.length;
+    this.paperCash = this.startingPaperCash() + realized - this.openCostBasis();
+
+    // Drop stale resting quotes from prior process — will re-quote if still active.
+    for (const q of this.tradingStore.listPaperQuotes?.(mode) || []) {
+      try { this.tradingStore.removePaperQuote(q.id); } catch (_) { /* ignore */ }
+    }
+
+    const openTickers = [...this.inventory.entries()]
+      .filter(([, inv]) => inv.qty !== 0)
+      .map(([t]) => t);
+
+    console.log(
+      `[MakerQuoter] Restored paper ledger mode=${mode} fills=${fills.length} `
+      + `cash=$${this.paperCash.toFixed(2)} realized=$${realized.toFixed(2)} `
+      + `openTickers=${openTickers.length}`
+    );
+
+    return {
+      restored: true,
+      mode,
+      fills: fills.length,
+      paperCash: this.paperCash,
+      realizedPnL: realized,
+      openTickers,
+      openCostBasis: this.openCostBasis(),
+    };
+  }
+
+  /**
+   * Apply one persisted paper fill to qty/avgEntry/realized only (no cash mid-path).
+   */
+  _replayPaperFillRow(f) {
+    const ticker = f.ticker;
+    if (!ticker) return;
+    const inv = this._inv(ticker);
+    const action = String(f.action || 'buy').toLowerCase();
+    const side = String(f.side || 'yes').toLowerCase();
+    const px = Number(f.price);
+    const size = Math.floor(Number(f.size) || 0);
+    const pnl = Number(f.pnl) || 0;
+    if (!(size > 0) || !Number.isFinite(px)) {
+      if (pnl !== 0) {
+        inv.realizedPnL += pnl;
+      }
+      return;
+    }
+
+    if (action === 'settle') {
+      inv.realizedPnL += pnl;
+      inv.qty = 0;
+      inv.avgEntry = 0;
+      inv.openedAt = null;
+      this.settledMarkets += 1;
+      return;
+    }
+
+    if (action === 'buy' && side === 'no') {
+      const yesPx = Math.max(TICK, Math.min(1 - TICK, 1 - px));
+      const absOld = Math.abs(inv.qty);
+      const absNew = absOld + size;
+      inv.avgEntry = absNew > 0
+        ? ((inv.avgEntry * absOld) + (yesPx * size)) / absNew
+        : 0;
+      inv.qty -= size;
+      if (pnl !== 0) inv.realizedPnL += pnl;
+      this._markPositionOpened(inv);
+      return;
+    }
+
+    if (action === 'buy' && side === 'yes') {
+      let remaining = size;
+      if (inv.qty < 0 && remaining > 0) {
+        const cover = Math.min(remaining, -inv.qty);
+        inv.qty += cover;
+        remaining -= cover;
+        if (inv.qty === 0) inv.avgEntry = 0;
+      }
+      if (remaining > 0) {
+        const newQty = inv.qty + remaining;
+        inv.avgEntry = newQty > 0
+          ? ((inv.avgEntry * inv.qty) + (px * remaining)) / newQty
+          : 0;
+        inv.qty = newQty;
+      }
+      if (pnl !== 0) inv.realizedPnL += pnl;
+      this._markPositionOpened(inv);
+      return;
+    }
+
+    if (action === 'sell') {
+      const fillQty = Math.min(size, Math.max(0, inv.qty));
+      inv.qty -= fillQty;
+      if (inv.qty <= 0) {
+        inv.qty = 0;
+        inv.avgEntry = 0;
+      }
+      if (pnl !== 0) inv.realizedPnL += pnl;
+      this._markPositionOpened(inv);
+    }
+  }
+
+  /**
+   * Adopt live (or reconciled) openPositions into maker inventory so daily-stop
+   * flatten / inventory caps see real exposure after restart.
+   */
+  adoptLivePositions(positions = [], { clear = true } = {}) {
+    if (clear) {
+      // Keep realized PnL rows; zero qty for tickers we will rewrite
+      for (const inv of this.inventory.values()) {
+        inv.qty = 0;
+        inv.avgEntry = 0;
+        inv.openedAt = null;
+      }
+    }
+    let adopted = 0;
+    for (const p of positions || []) {
+      const ticker = p.ticker;
+      if (!ticker || p.dryRun) continue;
+      const contracts = Number(p.remainingContracts ?? p.filledContracts ?? p.contracts) || 0;
+      if (!(contracts > 0)) continue;
+      const side = String(p.side || 'yes').toLowerCase();
+      const signed = side === 'no' ? -contracts : contracts;
+      const inv = this._inv(ticker);
+      const absOld = Math.abs(inv.qty);
+      const absAdd = Math.abs(signed);
+      const cost = Number(p.totalCost);
+      let px = Number(p.priceDecimal);
+      if (!Number.isFinite(px) || px <= 0) {
+        if (Number.isFinite(cost) && cost > 0 && absAdd > 0) {
+          // For NO legs totalCost is NO premium; YES-equivalent avg = 1 - noPx
+          px = side === 'no' ? (1 - cost / absAdd) : (cost / absAdd);
+        } else {
+          px = 0.5;
+        }
+      }
+      px = Math.max(TICK, Math.min(1 - TICK, px));
+      if (inv.qty !== 0 && Math.sign(inv.qty) !== Math.sign(signed)) {
+        // Netting opposite sides on same ticker
+        const net = inv.qty + signed;
+        if (net === 0) {
+          inv.qty = 0;
+          inv.avgEntry = 0;
+        } else if (Math.sign(net) === Math.sign(inv.qty)) {
+          inv.qty = net;
+        } else {
+          inv.qty = net;
+          inv.avgEntry = px;
+        }
+      } else {
+        const absNew = absOld + absAdd;
+        inv.avgEntry = absNew > 0
+          ? ((inv.avgEntry * absOld) + (px * absAdd)) / absNew
+          : px;
+        inv.qty += signed;
+      }
+      if (Number.isFinite(Number(p.closeTime)) && Number(p.closeTime) > 0) {
+        inv.closeTime = Number(p.closeTime);
+      }
+      this._markPositionOpened(inv);
+      adopted += 1;
+    }
+    return { adopted, openContracts: this._netInventoryContracts({ includeExpired: true }) };
+  }
+
+  /**
+   * After ledger/portfolio restore: settle expired paper, then if a restored
+   * daily trip still has open inventory, flatten + HARD STOP (restored).
+   */
+  async ensureDailyStopAfterRestore({ now = Date.now() } = {}) {
+    let settlements = null;
+    if (this.dryRun) {
+      try {
+        settlements = await this.reconcilePaperSettlements({ now });
+      } catch (err) {
+        settlements = { error: err.message };
+      }
+    }
+
+    const guard = this.shadowConfigName
+      ? this._shadowDailyGuard()
+      : this.context?.registry?.get?.('risk-manager')?.dailyGuard;
+
+    const paused = this._isDailyLossPaused(now)
+      || Boolean(guard?.restoredTrip)
+      || Boolean(guard?.isPaused?.(now));
+
+    if (!paused) {
+      return { settlements, gated: false };
+    }
+
+    const hasOpen = [...this.inventory.values()].some((inv) => inv.qty !== 0);
+    // Even if flat, re-arm cancel so we don't place quotes while paused.
+    const stop = await this._gateDailyLossStop({
+      now,
+      source: guard?.restoredTrip ? 'restore' : 'startup',
+    });
+    if (guard?.restoredTrip && !hasOpen) {
+      guard.markFlattenDone(guard.riskDay(now));
+      guard.markHardStopLogged(guard.riskDay(now));
+      guard.clearRestoredTrip();
+    }
+    return { settlements, gated: true, hasOpen, stop };
   }
 
   /**
@@ -711,8 +944,9 @@ class MakerQuoter extends BaseSkill {
     await this.cancelQuotes();
 
     if (shouldLog) {
+      const restoredTag = guard?.restoredTrip ? ' (restored)' : '';
       console.error(
-        `[DAILY_LOSS_STOP] HARD STOP config=${label} day=${day} source=${source} `
+        `[DAILY_LOSS_STOP] HARD STOP${restoredTag} config=${label} day=${day} source=${source} `
         + `realized=$${Number(ev.realizedPnL || 0).toFixed(2)} `
         + `unrealized=$${Number(ev.unrealizedPnL || unrealized).toFixed(2)} `
         + `total=$${Number(ev.totalPnL || 0).toFixed(2)} `

@@ -106,6 +106,8 @@ class RiskManager extends BaseSkill {
       peak_equity: peak,
       halted: this.halted ? 1 : 0,
       halt_reason: this.haltReason,
+      // Preserve trip_at; never substitute updated_at
+      trip_at: existing.trip_at ?? this.dailyGuard?.lastTrip?.at ?? null,
     });
   }
 
